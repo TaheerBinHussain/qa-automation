@@ -446,3 +446,145 @@ def test_failure_analysis_clusters_and_guards_ai_conclusions(client, app_map, mo
         assert sorted(dev[0].related_test_keys) == sorted([k[sorts[0].id], k[sorts[1].id]])
         assert any(r.audience == "test" and k[loc.id] in r.related_test_keys for r in recs)
         assert not any("Restart the backend" in r.title for r in recs)
+
+
+def _mixed_run_report(client, app_map):
+    """A run with every outcome: load-only pass, behaviour pass, confirmed defect, test issue, needs review,
+    environment, blocked, plus a hypothesis test. Analysed by rules and built into report data."""
+    from app.db.session import SessionLocal
+    from app.models import StepResult, TestCase, TestResult, TestRun
+    from app.services.analysis.analyzer import analyze_failures
+    from app.services.reports.builder import build_report_data
+
+    h, pid, target, env, dr_id, org_id = _seed_project_with_map(client, app_map)
+    specs = [
+        ("Home loads", "P1", [{"action": "goto", "value": "/"}, {"action": "assert_http_ok"}]),
+        ("Search shows results", "P1", [{"action": "goto", "value": "/search"}, {"action": "assert_text", "value": "Results"}]),
+        ("Cart add works", "P0", [{"action": "goto", "value": "/products/1"}, {"action": "assert_http_ok"}]),
+        ("Pause slideshow", "P0", [{"action": "goto", "value": "/"}, {"action": "click", "locator": {"strategy": "text", "value": "Pause"}},
+                                   {"action": "assert_http_ok"}]),
+        ("Duplicate signup message", "P2", [{"action": "goto", "value": "/"}, {"action": "assert_text", "value": "already subscribed"}]),
+        ("About page loads", "P2", [{"action": "goto", "value": "/about"}, {"action": "assert_http_ok"}]),
+        ("Login works", "P0", [{"action": "goto", "value": "/login"}, {"action": "assert_url", "value": "/dashboard"}]),
+    ]
+    ids = []
+    for title, prio, steps in specs:
+        r = client.post(f"/api/v1/projects/{pid}/tests", headers=h, json={"title": title, "priority": prio,
+                                                                          "expected_result": "works", "steps": steps})
+        ids.append(r.json()["id"])
+        assert client.post(f"/api/v1/tests/{r.json()['id']}/approve", headers=h).status_code == 200
+    run_id = client.post(f"/api/v1/projects/{pid}/runs", headers=h, json={}).json()["id"]
+    now = datetime.now(timezone.utc)
+    long_error = ("4 console error(s): Suppressed error while exporting metrics: TypeError: Failed to fetch at window2.fetch "
+                  "(https://www.zahrun.com/cdn/shopifycloud/storefront/assets/shop_events_listener-4e26a9ce.js:1:7379)"
+                  "_https://www.zahrun.com/cdn/shopifycloud/storefront/assets/very/long/path/without/any/spaces/" + "x" * 300)
+    with SessionLocal() as db:
+        run = db.get(TestRun, run_id)
+        planned = {p["test_case_id"]: p for p in run.config["tests"]}
+
+        def res(i, status, steps, **kw):
+            p = planned[ids[i]]
+            r = TestResult(run_id=run.id, test_case_id=ids[i], test_case_version_id=p["version_id"], test_key=p["test_key"],
+                           test_version=1, status=status, expected="works", started_at=now, finished_at=now, finalized=True,
+                           environment={"platform": "shopify"}, **kw)
+            db.add(r)
+            db.flush()
+            for n, (action, st, err, details) in enumerate(steps, start=1):
+                db.add(StepResult(test_result_id=r.id, step_index=n, action=action, status=st, error=err, details=details or {},
+                                  description=f"{action} {{{{unique.email}}}}" if n == 1 else action, created_at=now))
+            return r
+
+        res(0, "PASSED", [("goto", "passed", "", None), ("assert_http_ok", "passed", "", None)], checks_total=1, checks_passed=1)
+        res(1, "PASSED", [("goto", "passed", "", None), ("assert_text", "passed", "", None)], checks_total=1, checks_passed=1)
+        failed = [
+            res(2, "FAILED", [("goto", "passed", "", None), ("assert_http_ok", "failed", "HTTP error observed: POST http://localhost:8088/cart/add.js -> 500", None)],
+                error_type="Application", error_message="HTTP error observed: POST http://localhost:8088/cart/add.js -> 500",
+                failed_step_index=2, checks_total=1, checks_failed=1, severity="Critical", url="http://localhost:8088/products/1",
+                network_failures=[{"method": "POST", "url": "http://localhost:8088/cart/add.js", "status": 500}]),
+            res(3, "FAILED", [("goto", "passed", "", None), ("click", "failed", long_error, {"reason": "covered"})],
+                error_type="Locator", error_message="click failed: another element covers it", failed_step_index=2,
+                severity="High", checks_total=1),
+            res(4, "FAILED", [("goto", "passed", "", None), ("assert_text", "failed", "Unverified expectation: Expected page to contain 'already subscribed'", None)],
+                error_type="Unverified", error_message="Unverified expectation (never observed during discovery): Expected page to contain 'already subscribed'",
+                actual="Skip to content Pause slideshow FREE SHIPPING " * 20, failed_step_index=2, checks_total=1, checks_failed=1),
+            res(5, "ENVIRONMENT", [("goto", "failed", "Site refused the automated session: HTTP 429", None)], error_type="Environment",
+                error_message="Site refused the automated session: HTTP 429 Too Many Requests (rate limited)", failed_step_index=1),
+            res(6, "BLOCKED", [("goto", "passed", "", None)], error_type="Environment", failed_step_index=2,
+                error_message="Blocked by a CAPTCHA challenge (newassets.hcaptcha.com): automated browsers cannot pass human verification."),
+        ]
+        db.commit()
+        analyze_failures(db, run, failed, org_id=org_id, job_id=None)
+        db.commit()
+        return build_report_data(db, run)
+
+
+def test_report_numbers_come_from_one_source(client, app_map):
+    """Audit items 19-22, 24, 25, 27, 29, 30."""
+    from app.services.reports.builder import SECTIONS, render_html
+
+    data = _mixed_run_report(client, app_map)
+    hc = data["headline"]
+    assert data["consistency_errors"] == []
+    assert hc["total"] == 7 and hc["by_bucket"] == {"passed": 2, "application_defect": 1, "needs_review": 1, "test_issue": 1,
+                                                     "blocked": 1, "environment": 1, "skipped": 0}
+    assert hc["smoke_only_passes"] == 1 and hc["critical_defects"] == 1 and hc["p0_defects"] == 1
+    inv = {t["test_id"]: t for t in data["test_inventory"]}
+    # Severity is derived: only the confirmed defect has one (the P0 locator failure stored 'High' and now has none).
+    assert [t["severity"] for t in inv.values() if t["severity"]] == ["Critical"]
+    # Key findings are confirmed defects only, and the verdict cites the same numbers.
+    assert [f["tests"] for f in data["overview"]["key_findings"]] == [[t["test_id"] for t in inv.values() if t["bucket"] == "application_defect"]]
+    assert data["overview"]["verdict"]["level"] == "blocked"
+    assert "1 critical defect(s) and 1 P0 defect(s)" in data["overview"]["verdict"]["reason"]
+    # Detailed cards only for the defect and the open question; ACTUAL is concise; placeholders are readable.
+    cards = data["observed_facts"]["failures"]
+    assert sorted(c["bucket"] for c in cards) == ["application_defect", "needs_review"]
+    review = next(c for c in cards if c["bucket"] == "needs_review")
+    assert len(review["actual"]) <= 230 and review["actual"].startswith("Not shown: 'already subscribed'")
+    log = data["execution_log"]
+    assert not any("{{" in st["description"] for t in log for st in t["step_log"])
+    assert any("a unique test email address" in st["description"] for t in log for st in t["step_log"])
+    # Logs are printed once in the appendix and referenced by id.
+    assert data["logs"] and all(c["log_refs"] for c in cards if c["bucket"] == "application_defect")
+    # The table of contents equals the body headings, in order.
+    html = render_html(data, include_images=False)
+    toc = html.split('<ul class="toc"', 1)[1].split("</ul>", 1)[0]
+    import re as _re
+
+    toc_items = [_re.sub(r"\s+", " ", x).strip() for x in _re.findall(r"<li>(.*?)</li>", toc, _re.S)]
+    body = [_re.sub(r"<span.*", "", x).strip() for x in _re.findall(r"<h2>(.*?)</h2>", html, _re.S) if "Contents" not in x]
+    unescape = lambda t: t.replace("&amp;", "&")
+    assert [unescape(t) for t in toc_items] == [s["heading"] for s in SECTIONS] == [unescape(b) for b in body]
+
+
+@pytest.mark.browser
+def test_report_layout_never_clips_a_column(client, app_map):
+    """Page 106 of the RUN-2026-000021 report: a long unbroken error pushed the RESULT column off the page."""
+    import asyncio
+
+    from playwright.async_api import async_playwright
+
+    from app.services.reports.builder import render_html
+
+    html = render_html(_mixed_run_report(client, app_map), include_images=False)
+
+    async def overflow():
+        async with async_playwright() as pw:
+            b = await pw.chromium.launch()
+            page = await b.new_page(viewport={"width": 794, "height": 1123})  # A4 at 96 dpi
+            await page.set_content(html)
+            out = await page.evaluate("""() => {
+                const bad = [];
+                for (const card of document.querySelectorAll('.card, .kf, section, .page')) {
+                    const cr = card.getBoundingClientRect();
+                    for (const cell of card.querySelectorAll('td, th')) {
+                        const r = cell.getBoundingClientRect();
+                        if (r.right > cr.right + 1) bad.push(cell.textContent.trim().slice(0, 60));
+                    }
+                }
+                return {bad, docWidth: document.documentElement.scrollWidth};
+            }""")
+            await b.close()
+            return out
+
+    out = asyncio.run(overflow())
+    assert out["bad"] == [] and out["docWidth"] <= 794

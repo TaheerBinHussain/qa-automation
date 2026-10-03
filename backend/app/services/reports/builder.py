@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session
 
 from app.core.redaction import redact_obj
 from app.models import (
+    DiscoveryRun,
     AIAnalysis,
     AIGeneration,
     Environment as EnvModel,
@@ -41,6 +42,16 @@ from app.services.reports.insights import (
     fix_guidance,
     noise_summary,
     reproduce_steps,
+)
+from app.services.reports.summary import (
+    DEFECT,
+    NEEDS_REVIEW,
+    annotate,
+    clip,
+    concise_actual,
+    consistency_errors,
+    headline_counts,
+    humanize,
 )
 from app.services.storage import get_storage
 
@@ -98,6 +109,10 @@ def build_report_data(db: Session, run: TestRun) -> dict:
     per_failure = {a.test_result_id: a for a in analyses if a.scope == "failure"}
     run_analysis = next((a for a in sorted(analyses, key=lambda x: x.created_at, reverse=True) if a.scope == "run"), None)
     recs = list(db.scalars(select(Recommendation).where(Recommendation.run_id == run.id)))
+    dr = db.scalars(select(DiscoveryRun).where(DiscoveryRun.project_id == run.project_id,
+                                               DiscoveryRun.status.in_(["completed", "partial"]))
+                    .order_by(DiscoveryRun.created_at.desc()).limit(1)).first()
+    app_map = dr.app_map if dr else {"pages": []}
 
     executed_tests = [tests[r.test_case_id] for r in finals if r.test_case_id in tests]
     active_tests = [t for t in tests.values() if t.deleted_at is None]
@@ -129,38 +144,56 @@ def build_report_data(db: Session, run: TestRun) -> dict:
         a = per_failure.get(r.id)
         snap = versions[r.test_case_version_id].snapshot if r.test_case_version_id in versions else {}
         step_log = []
+        test_data = snap.get("test_data") or {}
         for st in steps_by_result.get(r.id, []):
             inner = (st.details or {}).get("checks") or {}
-            step_log.append({"n": st.step_index, "action": st.action, "description": st.description, "status": st.status,
-                             "is_check": st.action.startswith(("assert_", "audit_")), "error": st.error[:300],
+            step_log.append({"n": st.step_index, "action": st.action, "description": humanize(st.description, test_data),
+                             "status": st.status, "is_check": st.action.startswith(("assert_", "audit_")),
+                             "error": clip(st.error, 300),
                              "inner": {"total": inner.get("total", 0), "passed": inner.get("passed", 0), "failed": inner.get("failed", 0),
                                        "warnings": inner.get("warnings", 0),
                                        "issues": [i for i in inner.get("items", []) if i["status"] != "passed"][:15]} if inner else None})
         human_rows.append({
             "test_condition": (t.test_condition if t else "") or "Verify application behaviour",
             "checks_total": r.checks_total, "checks_passed": r.checks_passed, "checks_failed": r.checks_failed,
-            "checks_not_run": r.checks_not_run, "check_failures": r.check_failures, "step_log": step_log,
-            "test_data": (snap.get("test_data") or {}), "preconditions": snap.get("preconditions") or [],
+            "checks_not_run": r.checks_not_run, "check_failures": [c | {"error": clip(c.get("error"), 300)} for c in r.check_failures],
+            "step_log": step_log, "test_data": {k: humanize(v, test_data) for k, v in test_data.items()},
+            "preconditions": snap.get("preconditions") or [],
             "test_id": r.test_key, "title": t.title if t else r.test_key, "category": t.category if t else "functional",
             "priority": t.priority if t else "P2", "origin": t.origin if t else "", "status": r.status, "severity": r.severity,
             "error_type": r.error_type, "error_message": r.error_message, "url": r.url, "target_url": t.target_url if t else "",
             "risk": t.risk if t else "", "signature": r.failure_signature, "duration_ms": r.duration_ms, "audit": audit_of(r),
-            "reproduce": reproduce_steps(snap, r.failed_step_index), "expected": r.expected,
+            "reproduce": [humanize(s, test_data) for s in reproduce_steps(snap, r.failed_step_index)],
+            "expected": r.expected, "actual": concise_actual(r.actual, r.error_message),
             "ai": {"classification": a.classification, "hypothesis": a.root_cause_hypothesis, "confidence": a.confidence,
                    "uncertain": a.is_uncertain, "provider": a.provider, "model": a.model,
                    "bucket": (a.details or {}).get("bucket", ""), "evidence": (a.details or {}).get("evidence", [])[:4],
                    "developer_actions": (a.details or {}).get("developer_actions", []),
                    "test_actions": (a.details or {}).get("test_actions", []),
                    "security_finding": bool((a.details or {}).get("security_finding")),
-                   "ai_status": (a.details or {}).get("ai_status", ""), "rule_based": a.provider == "rules"} if a else None,
+                   "ai_status": (a.details or {}).get("ai_status", ""), "rule_based": a.provider == "rules",
+                   "cluster_key": a.cluster_key, "cluster_size": (a.details or {}).get("cluster_size", 1)} if a else None,
         })
-    insights = build_insights(human_rows)
+    # One annotation and one set of counts feed every number in the report (audit items 19-22).
+    annotate(human_rows)
+    headline = headline_counts(human_rows)
+    pages_discovered = len(app_map.get("pages", []))
+    insights = build_insights(human_rows, counts=headline, pages_discovered=pages_discovered)
     rows_by_key = {h["test_id"]: h for h in human_rows}
+    log_index: dict[str, str] = {}
+
+    def log_ref(line: str) -> str:
+        """Each distinct log line is printed once, in the logs appendix; findings refer to it (audit item 30)."""
+        if line not in log_index:
+            log_index[line] = f"L{len(log_index) + 1}"
+        return log_index[line]
     quality_metrics = _quality_metrics(human_rows)
 
     failures = []
     for r in finals:
-        if r.status not in ("FAILED", "BLOCKED"):
+        # Full cards only where a person needs the detail: confirmed defects and open questions. Test issues, blocked
+        # and environment outcomes are listed compactly in their own section.
+        if rows_by_key[r.test_key]["bucket"] not in (DEFECT, NEEDS_REVIEW):
             continue
         t = tests.get(r.test_case_id)
         evs = ev_by_result.get(r.id, [])
@@ -177,12 +210,13 @@ def build_report_data(db: Session, run: TestRun) -> dict:
                            or fix_guidance(h["audit"], h["category"], r.error_type)),
             "ai": h["ai"], "origin": h["origin"],
             "test_id": r.test_key, "test_version": r.test_version, "title": t.title if t else r.test_key,
-            "status": r.status, "url": r.url, "target_url": t.target_url if t else "", "failed_step": r.failed_step,
-            "expected": r.expected, "actual": r.actual, "error_type": r.error_type, "error_message": r.error_message,
-            "severity": r.severity, "attempts": len([x for x in all_attempts if x.test_case_id == r.test_case_id]),
-            "console_errors": [c.get("text", "") for c in r.console_errors][:5],
-            "network_failures": [f"{n.get('method')} {n.get('url')} -> {n.get('status') or n.get('error', '')}"
-                                 for n in r.network_failures][:8],
+            "status": r.status, "url": r.url, "target_url": t.target_url if t else "", "failed_step": humanize(r.failed_step),
+            "expected": r.expected, "actual": h["actual"], "error_type": r.error_type, "error_message": clip(r.error_message, 400),
+            "severity": h["severity"], "bucket": h["bucket"], "attempts": len([x for x in all_attempts if x.test_case_id == r.test_case_id]),
+            "log_refs": list(dict.fromkeys(
+                [log_ref(clip(c.get("text", ""), 400)) for c in r.console_errors][:5] +
+                [log_ref(clip(f"{n.get('method')} {n.get('url')} -> {n.get('status') or n.get('error', '')}", 400))
+                 for n in r.network_failures][:8])),
             "evidence": [{"id": e.id, "kind": e.kind, "step": e.step_index, "size_bytes": e.size_bytes,
                           "download": f"/api/v1/evidence/{e.id}/download"} for e in evs],
             "evidence_unavailable_reason": r.evidence_unavailable_reason,
@@ -190,16 +224,24 @@ def build_report_data(db: Session, run: TestRun) -> dict:
         })
 
     root_causes = []
+    seen_clusters: dict[str, dict] = {}
     for r in finals:
         a = per_failure.get(r.id)
+        if a and a.cluster_key and a.cluster_key in seen_clusters:
+            seen_clusters[a.cluster_key]["tests"].append(r.test_key)  # one conclusion per cluster, listed once
+            continue
         if a:
             root_causes.append({
+                "tests": [r.test_key], "bucket": (a.details or {}).get("bucket", ""),
                 "test_id": r.test_key, "classification": a.classification, "summary": a.summary,
                 "expected_vs_actual": a.expected_vs_actual, "hypothesis": a.root_cause_hypothesis,
                 "evidence_refs": a.evidence_refs, "confidence": a.confidence, "uncertain": a.is_uncertain,
                 "uncertainty_reason": (a.details or {}).get("uncertainty_reason", ""),
                 "source": {"provider": a.provider, "model": a.model, "prompt_version": a.prompt_version},
+                "rule_based": a.provider == "rules",
             })
+            if a.cluster_key:
+                seen_clusters[a.cluster_key] = root_causes[-1]
 
     prev = previous_run(db, run)
     regression = {"previous_run": prev.run_key if prev else None,
@@ -228,32 +270,42 @@ def build_report_data(db: Session, run: TestRun) -> dict:
                                                         "failed_cases": 0, "other_cases": 0, "checks_total": 0, "checks_passed": 0,
                                                         "checks_failed": 0, "cases": []})
         c["test_cases"] += 1
-        key = {"PASSED": "passed_cases", "FAILED": "failed_cases"}.get(h["status"], "other_cases")
-        if h["status"] == "BLOCKED":
-            key = "failed_cases"
+        # Same outcome buckets as everywhere else: 'failed' here means a confirmed defect.
+        key = {"passed": "passed_cases", DEFECT: "failed_cases"}.get(h["bucket"], "other_cases")
         c[key] += 1
+        c["review_cases"] = c.get("review_cases", 0) + int(h["bucket"] == NEEDS_REVIEW)
         for k in ("checks_total", "checks_passed", "checks_failed"):
             c[k] += h[k]
-        c["cases"].append({"test_id": h["test_id"], "title": h["title"], "status": h["status"], "checks_total": h["checks_total"],
+        c["cases"].append({"test_id": h["test_id"], "title": h["title"], "status": h["status"], "bucket": h["bucket"],
+                           "checks_total": h["checks_total"],
                            "checks_passed": h["checks_passed"], "checks_failed": h["checks_failed"],
                            "failed_checks": [f["check"] for f in h["check_failures"]][:6]})
     condition_list = sorted(conditions.values(), key=lambda c: (-c["failed_cases"], c["condition"]))
     for c in condition_list:
-        c["status"] = "fail" if c["failed_cases"] else ("pass" if c["passed_cases"] else "not_run")
+        # 'Pass' only when every test case passed; otherwise say what is still open.
+        c["status"] = ("fail" if c["failed_cases"] else "review" if c.get("review_cases") else
+                       "pass" if c["passed_cases"] and not c["other_cases"] else "partial" if c["passed_cases"] else "not_run")
+        c["cases"] = [x for x in c["cases"] if x["bucket"] != "passed"]  # the drill-down lists what did not pass
     totals = {"test_conditions": len(condition_list), "test_cases": len(human_rows),
               "checks_total": sum(h["checks_total"] for h in human_rows), "checks_passed": sum(h["checks_passed"] for h in human_rows),
               "checks_failed": sum(h["checks_failed"] for h in human_rows), "checks_not_run": sum(h["checks_not_run"] for h in human_rows)}
-    execution_log = [{k: h[k] for k in ("test_id", "title", "test_condition", "priority", "status", "severity", "expected",
+    execution_log = [{k: h[k] for k in ("test_id", "title", "test_condition", "priority", "status", "severity", "bucket", "expected",
                                         "test_data", "preconditions", "checks_total", "checks_passed", "checks_failed",
                                         "checks_not_run", "step_log", "duration_ms", "origin")} for h in human_rows]
     inventory = [{"test_id": h["test_id"], "title": h["title"], "area": insights_area_name(h["category"]),
                   "test_condition": h["test_condition"], "checks": f"{h['checks_passed']}/{h['checks_total']}",
-                  "priority": h["priority"], "status": h["status"], "severity": h["severity"], "origin": h["origin"],
-                  "duration_ms": h["duration_ms"]} for h in human_rows]
+                  "priority": h["priority"], "status": h["status"], "severity": h["severity"], "bucket": h["bucket"],
+                  "smoke_only": h["smoke_only"], "origin": h["origin"], "duration_ms": h["duration_ms"]} for h in human_rows]
     data = {
         "report_schema_version": REPORT_SCHEMA_VERSION,
+        "headline": headline,
+        "sections": SECTIONS,
+        "sec": SECTION_HEADINGS,
+        "logs": [{"id": i, "line": line} for line, i in log_index.items()],
+        "not_tested": not_tested(insights["areas"], run, human_rows, pages_discovered),
         "overview": {"quality_score": insights["score"], "verdict": insights["verdict"], "areas": insights["areas"],
-                     "test_maintenance": insights["test_maintenance"],
+                     "test_maintenance": insights["test_maintenance"], "needs_review": insights["needs_review"],
+                     "not_evaluated": insights["not_evaluated"],
                      "key_findings": insights["key_findings"], "pages_tested": sorted({h["url"] or h["target_url"] for h in human_rows
                                                                                        if h["url"] or h["target_url"]})[:30]},
         "quality_metrics": quality_metrics,
@@ -299,8 +351,7 @@ def build_report_data(db: Session, run: TestRun) -> dict:
         },
         "observed_facts": {
             "failures": failures,
-            "severity_distribution": {s: sum(1 for f in failures if f["severity"] == s)
-                                      for s in ("Critical", "High", "Medium", "Low")},
+            "severity_distribution": headline["defects_by_severity"],
             "affected_urls": sorted({f["url"] or f["target_url"] for f in failures if f["url"] or f["target_url"]}),
         },
         "ai_hypotheses": {
@@ -330,9 +381,52 @@ def build_report_data(db: Session, run: TestRun) -> dict:
             "note": "Classifications, hypotheses and recommendations are inferred; execution results are observed.",
         },
     }
+    data["consistency_errors"] = consistency_errors(data)
+    if data["consistency_errors"]:
+        logger.error("report %s is inconsistent: %s", run.run_key, data["consistency_errors"])
     # Report keys are platform-defined (e.g. the 'session' test category), so only values are scrubbed.
     # Personal data is redacted at display time, and only in content captured from the site.
     return redact_obj(data, mask_keys=False, pii_keys=CAPTURED_CONTENT_KEYS)
+
+
+# The table of contents and every body heading are generated from this one list, so they cannot drift (audit item 25).
+SECTIONS: list[dict] = [
+    {"key": k, "number": str(i + 1), "title": t} for i, (k, t) in enumerate([
+        ("summary", "Executive summary"), ("areas", "Results by quality area"), ("conditions", "Test conditions & test cases"),
+        ("findings", "Key findings: confirmed defects"), ("review", "Needs review, test issues and tests that could not run"),
+        ("details", "Detailed findings for QA & developers"), ("metrics", "Quality metrics"),
+        ("coverage", "Coverage & what was not tested"), ("rootcause", "Root-cause analysis"),
+        ("recs", "Recommendations"), ("regression", "Regression history")])
+] + [
+    {"key": k, "number": f"Appendix {chr(65 + i)}", "title": t} for i, (k, t) in enumerate([
+        ("inventory", "Test case inventory"), ("log", "Complete execution log"), ("logs", "Console & network log lines"),
+        ("method", "Methodology & environment"), ("glossary", "Glossary"), ("audit", "AI audit trail")])
+]
+for _s in SECTIONS:
+    _s["heading"] = f"{_s['number']}. {_s['title']}" if _s["number"].isdigit() else f"{_s['number']} — {_s['title']}"
+SECTION_HEADINGS = {s["key"]: s["heading"] for s in SECTIONS}
+
+
+def not_tested(areas: list[dict], run, rows: list[dict], pages_discovered: int) -> list[str]:
+    """Plain statements of what this run did not cover, so area descriptions never over-claim (audit item 23)."""
+    out: list[str] = []
+    browser = run.config.get("browser", "chromium")
+    viewports = sorted({r["title"].split("(")[-1].split(")")[0] for r in rows if r["title"].startswith("Layout fits")
+                        and "(" in r["title"]})
+    out.append(f"Browsers: only {browser} was used" + (f"; layouts were checked at {', '.join(viewports)}" if viewports else
+                                                       f"; only one screen size ({run.config.get('viewport', '')}) was used") + ".")
+    for a in areas:
+        for label in a.get("not_tested", []):
+            out.append(f"{a['name']}: {label} not tested in this run.")
+    for a in [a for a in areas if a["status"] == "smoke"]:
+        out.append(f"{a['name']}: the passing tests only checked that pages load without errors.")
+    touched = {r.get("url") or r.get("target_url") for r in rows}
+    if pages_discovered:
+        out.append(f"Pages: {len({t for t in touched if t})} page address(es) were tested out of {pages_discovered} discovered.")
+    blocked_login = [r for r in rows if r["bucket"] == "blocked" and r.get("category") in ("authentication", "session")]
+    if blocked_login:
+        out.append(f"Login and account flows: {len(blocked_login)} test(s) could not run (no test credentials or a CAPTCHA).")
+    return out
 
 
 # Report fields that hold text captured from the site during the run (as opposed to test definitions and ids).
@@ -345,7 +439,17 @@ GLOSSARY = [
     ("Test case", "A specific scenario with input data, steps and an expected result, e.g. “Invalid email: ali@ → shows ‘Invalid email format’”."),
     ("Check", "A single verification performed inside a test case (a message is shown, a URL is correct, no errors occurred, "
               "an accessibility rule passes…). A test case fails if any of its checks fail; all checks are still evaluated."),
-    ("Passed", "The test ran and the application behaved as expected."),
+    ("Passed", "The test ran and the application behaved as expected. A load-only pass only checked that the page loaded "
+               "without errors."),
+    ("Confirmed application defect", "A failure backed by direct evidence from its own check (expected vs actual, a "
+                                     "first-party server or script error, an audit finding). Only these count against the site."),
+    ("Needs review", "The test expected something discovery never observed, or the evidence does not decide between the site "
+                     "and the test. A person decides; it does not count against the site."),
+    ("Test issue", "The test itself was wrong (it could not operate its target, or its premise contradicted what was observed). "
+                   "Fix the test; it does not count against the site."),
+    ("Environment / noise", "The site refused or throttled the automated browser (rate limiting, bot protection), so the "
+                            "test could not be evaluated. Background requests and scripts from analytics and third parties "
+                            "are recorded but never fail a test."),
     ("Failed", "The test ran and the application did not behave as expected — a defect or a quality issue."),
     ("Blocked", "The test could not run to completion (e.g. login failed, environment unreachable, outside the approved scope)."),
     ("Skipped", "The test was intentionally not run (cancelled run, or a destructive test that is disabled by default)."),

@@ -25,7 +25,11 @@ def test_environment_results_do_not_affect_score_or_verdict():
     clean = [_r("PASSED") for _ in range(10)]
     noisy = clean + [_r("ENVIRONMENT", error_type="Environment") for _ in range(30)]
     assert quality_score(noisy)["score"] == quality_score(clean)["score"] == 100
-    assert verdict(quality_score(noisy), noisy)["level"] == "ready"
+    # Noise never lowers the score, but a run where most tests could not evaluate the product gets no verdict.
+    v = verdict(quality_score(noisy), noisy)
+    assert v["level"] == "unknown" and "Only 10 of 40" in v["reason"]
+    some_noise = clean + [_r("ENVIRONMENT", error_type="Environment") for _ in range(3)]
+    assert verdict(quality_score(some_noise), some_noise)["level"] == "ready"
     only_noise = [_r("ENVIRONMENT", error_type="Environment")]
     assert quality_score(only_noise)["score"] is None  # nothing evaluated: no score rather than a fake one
 

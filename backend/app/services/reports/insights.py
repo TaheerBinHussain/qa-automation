@@ -38,7 +38,8 @@ PLAIN_ERROR = {
     "Application": "The website itself misbehaved (server error, script crash or missing resource).",
     "Assertion": "The website behaved differently from what the test expected.",
     "Quality": "An automated quality audit found issues that do not meet the standard.",
-    "Locator": "The test could not find an element on the page (the page changed, or the test needs updating).",
+    "Locator": "The test could not find or operate its target element - a problem in the test, not in the site.",
+    "Unverified": "The test expected something that was never observed on the site; a person needs to decide.",
     "Timeout": "The page or an action took too long to respond.",
     "Environment": "The test environment could not be reached (network, DNS or server availability).",
     "Authentication": "The test could not stay logged in or was refused access.",
@@ -52,56 +53,62 @@ def area_of(category: str) -> str:
 
 
 def is_test_issue(r: dict) -> bool:
-    """Senior-QA triage: failures caused by the test itself (not the product) need test maintenance, not a bug fix."""
-    ai = r.get("ai") or {}
-    if r["status"] not in ("FAILED", "BLOCKED"):
-        return False
-    if r.get("error_type") in ("Locator", "Scope"):
-        return True
-    if ai.get("classification") in ("test_defect", "locator_issue") and not r.get("audit"):
-        return True
-    # Failed on an action (click/fill/...) before any check could verify behaviour, and not a server/script error.
-    return not r.get("check_failures") and r.get("error_type") not in ("Application", "Quality", "Environment", "Authentication")
+    """The failure needs a test change, not a site change (see reports/summary.py)."""
+    from app.services.reports.summary import TEST_ISSUE, outcome_bucket
+
+    return (r.get("bucket") or outcome_bucket(r)) == TEST_ISSUE
 
 
 def quality_score(finals: list[dict]) -> dict:
-    """Weighted pass rate (priority-weighted) minus a penalty per failure severity. 0-100 with a letter grade.
-    Test-design failures (see is_test_issue) are excluded: they say nothing about product quality."""
-    # Skipped and environment outcomes (rate limiting, bot protection) and unverified expectations say nothing about
-    # product quality.
-    counted = [r for r in finals if r["status"] not in ("SKIPPED", "ENVIRONMENT") and not is_test_issue(r)
-               and r.get("error_type") != "Unverified"]
+    """Priority-weighted pass rate over the tests that evaluated the product (passes and confirmed defects), minus a
+    penalty per confirmed defect. Test issues, noise, blocked runs and open questions are not counted (audit item 19)."""
+    from app.services.reports.summary import DEFECT, PASSED, annotate
+
+    rows = [r if "bucket" in r else annotate([dict(r)])[0] for r in finals]
+    counted = [r for r in rows if r["bucket"] in (PASSED, DEFECT)]
     if not counted:
-        return {"score": None, "grade": "–", "basis": "No tests were executed."}
+        return {"score": None, "grade": "–", "basis": "Nothing in this run evaluated the product (no passes and no confirmed defects)."}
     total_w = sum(PRIORITY_WEIGHT.get(r["priority"], 2) for r in counted)
-    pass_w = sum(PRIORITY_WEIGHT.get(r["priority"], 2) for r in counted if r["status"] == "PASSED")
+    pass_w = sum(PRIORITY_WEIGHT.get(r["priority"], 2) for r in counted if r["bucket"] == PASSED)
     weighted = 100.0 * pass_w / total_w
-    penalty = min(40, sum(SEVERITY_PENALTY.get(r["severity"], 0) for r in counted if r["status"] in ("FAILED", "BLOCKED")) * 0.5)
+    penalty = min(40, sum(SEVERITY_PENALTY.get(r["severity"], 0) for r in counted if r["bucket"] == DEFECT) * 0.5)
     score = max(0, round(weighted - penalty))
     grade = "A" if score >= 90 else "B" if score >= 80 else "C" if score >= 70 else "D" if score >= 55 else "F"
     return {"score": score, "grade": grade, "weighted_pass_rate": round(weighted, 1), "severity_penalty": round(penalty, 1),
-            "basis": "Priority-weighted pass rate (P0×4, P1×3, P2×2, P3×1) minus half a point per severity point of each "
-                     "failure (Critical 12, High 6, Medium 3, Low 1), capped at 40."}
+            "counted_tests": len(counted),
+            "basis": f"Based on the {len(counted)} test case(s) that evaluated the product (passes and confirmed defects): "
+                     "priority-weighted pass rate (P0×4, P1×3, P2×2, P3×1) minus half a point per severity point of each "
+                     "confirmed defect (Critical 12, High 6, Medium 3, Low 1), capped at 40."}
 
 
-def verdict(score: dict, finals: list[dict]) -> dict:
-    fails = [r for r in finals if r["status"] in ("FAILED", "BLOCKED") and not is_test_issue(r)
-             and r.get("error_type") not in ("Unverified",) and r.get("severity")]
-    crit = [r for r in fails if r["severity"] == "Critical"]
-    p0 = [r for r in fails if r["priority"] == "P0" and r["error_type"] not in ("Locator", "Environment", "Scope")]
-    high = [r for r in fails if r["severity"] == "High"]
+def verdict(score: dict, finals: list[dict], counts: dict | None = None) -> dict:
+    """Release verdict from confirmed application defects only; numbers come from the same counts as the inventory."""
+    from app.services.reports.summary import NEEDS_REVIEW, SKIPPED, annotate, headline_counts
+
+    rows = [r if "bucket" in r else annotate([dict(r)])[0] for r in finals]
+    hc = counts or headline_counts(rows)
     s = score.get("score")
-    if s is None:
-        return {"level": "unknown", "label": "No verdict", "reason": "No tests were executed."}
-    if crit or p0 or s < 55:
+    review = hc["by_bucket"].get(NEEDS_REVIEW, 0)
+    review_note = f" {review} result(s) still need review, so this verdict is provisional." if review else ""
+    if hc["critical_defects"] or hc["p0_defects"]:
         return {"level": "blocked", "label": "Not ready for release",
-                "reason": f"{len(crit)} critical issue(s) and {len(p0)} failed top-priority (P0) test(s) must be fixed first."
-                if (crit or p0) else "Overall quality is too low for release."}
+                "reason": f"{hc['critical_defects']} critical defect(s) and {hc['p0_defects']} P0 defect(s) were confirmed "
+                          f"and must be fixed first.{review_note}"}
+    runnable = hc["total"] - hc["by_bucket"].get(SKIPPED, 0)
+    if s is None or (runnable and hc["evaluated"] / runnable < 0.5):
+        return {"level": "unknown", "label": "No verdict",
+                "reason": f"Only {hc['evaluated']} of {runnable} test case(s) evaluated the product; the rest were blocked, "
+                          "affected by the environment, test issues or open questions. Resolve those and re-run."}
+    high = hc["defects_by_severity"].get("High", 0)
     if high or s < 80:
         return {"level": "caution", "label": "Release with caution",
-                "reason": f"{len(high)} high-severity issue(s) should be fixed or explicitly accepted before release."}
+                "reason": (f"{high} high-severity defect(s) should be fixed or explicitly accepted before release."
+                           if high else "Overall quality is below the release threshold.") + review_note}
+    if review:
+        return {"level": "caution", "label": "Release with caution",
+                "reason": f"No confirmed high-severity defects, but {review} result(s) need review before release."}
     return {"level": "ready", "label": "Ready for release",
-            "reason": "No critical or high-severity issues were found in the tested scope."}
+            "reason": "No critical or high-severity defects were confirmed in the tested scope."}
 
 
 def reproduce_steps(snapshot: dict, failed_index: int | None) -> list[str]:
@@ -205,46 +212,108 @@ def plain_headline(f: dict) -> str:
     return f["title"]
 
 
-def build_insights(results: list[dict]) -> dict[str, Any]:
-    """results: one dict per final result with test metadata, audit details and AI analysis attached."""
-    score = quality_score(results)
-    v = verdict(score, results)
+# What each area should cover, and how to tell from the run whether it was (audit item 23).
+AREA_ASPECTS: dict[str, list[tuple[str, Any]]] = {
+    "functionality": [("core journeys and interactions", lambda rs: any(r["category"] in ("functional", "regression") for r in rs)),
+                      ("API behaviour", lambda rs: any(r["category"] == "api" for r in rs))],
+    "forms": [("invalid and boundary input", lambda rs: any(r["category"] in ("validation", "negative", "boundary") for r in rs))],
+    "navigation": [("navigation between pages", lambda rs: any(r["category"] == "navigation" for r in rs)),
+                   ("broken links audit", lambda rs: _ran(rs, "links"))],
+    "accessibility": [("WCAG scan", lambda rs: _ran(rs, "accessibility")), ("keyboard access", lambda rs: _ran(rs, "keyboard"))],
+    "performance": [("page speed and weight", lambda rs: _ran(rs, "performance"))],
+    "responsive": [("layout on phone, tablet and wide screens", lambda rs: _ran(rs, "layout"))],
+    "security": [("HTTPS and security headers", lambda rs: _ran(rs, "security")),
+                 ("script injection (XSS) check", lambda rs: any(s["action"] == "assert_no_script_execution"
+                                                                 for r in rs for s in r.get("step_log", []))),
+                 ("login, logout and protected pages", lambda rs: any(r["category"] in ("authentication", "session")
+                                                                       and r.get("bucket") in ("passed", "application_defect")
+                                                                       for r in rs))],
+    "seo": [("titles, descriptions and headings", lambda rs: _ran(rs, "seo"))],
+    "content": [("images load", lambda rs: _ran(rs, "images")), ("error pages", lambda rs: any(r["category"] == "error_handling" for r in rs))],
+}
+
+
+def _ran(rows: list[dict], audit_type: str) -> bool:
+    return any((r.get("audit") or {}).get("type") == audit_type and r.get("bucket") in ("passed", "application_defect")
+               for r in rows)
+
+
+def build_insights(results: list[dict], *, counts: dict | None = None, pages_discovered: int = 0) -> dict[str, Any]:
+    """results: annotated rows (see reports/summary.py). Everything here derives from their buckets."""
+    from app.services.reports.summary import (
+        BLOCKED,
+        DEFECT,
+        ENVIRONMENT,
+        NEEDS_REVIEW,
+        PASSED,
+        TEST_ISSUE,
+        annotate,
+        headline_counts,
+    )
+
+    rows = [r if "bucket" in r else annotate([r])[0] for r in results]
+    hc = counts or headline_counts(rows)
+    score = quality_score(rows)
+    v = verdict(score, rows, hc)
     areas = []
     for key, name, cats, desc in AREAS:
-        rs = [r for r in results if area_of(r["category"]) == key]
-        if not rs:
-            continue
-        failed = [r for r in rs if r["status"] in ("FAILED", "BLOCKED")]
-        passed = sum(1 for r in rs if r["status"] == "PASSED")
-        worst = next((s for s in ("Critical", "High", "Medium", "Low") if any(r["severity"] == s for r in failed)), "")
-        areas.append({"key": key, "name": name, "description": desc, "tests": len(rs), "passed": passed, "failed": len(failed),
-                      "skipped": sum(1 for r in rs if r["status"] == "SKIPPED"), "worst_severity": worst,
-                      "status": "fail" if failed else ("pass" if passed else "not_run")})
-    # Key findings: one per failure signature, most severe first.
+        rs = [r for r in rows if area_of(r["category"]) == key]
+        aspects = AREA_ASPECTS.get(key, [])
+        tested = [label for label, ran in aspects if rs and ran(rs)]
+        not_tested = [label for label, ran in aspects if not (rs and ran(rs))]
+        defects = [r for r in rs if r["bucket"] == DEFECT]
+        passed = [r for r in rs if r["bucket"] == PASSED]
+        worst = next((s for s in ("Critical", "High", "Medium", "Low") if any(r["severity"] == s for r in defects)), "")
+        if key == "accessibility" and pages_discovered:
+            scanned = len({r.get("url") for r in rs if (r.get("audit") or {}).get("type") == "accessibility"})
+            tested = [f"WCAG scan on {scanned} of {pages_discovered} discovered page(s)" if t == "WCAG scan" else t for t in tested]
+        status = ("fail" if defects else "review" if any(r["bucket"] == NEEDS_REVIEW for r in rs)
+                  else "pass" if any(not r["smoke_only"] for r in passed) else "smoke" if passed else "not_run")
+        areas.append({"key": key, "name": name, "description": desc, "tests": len(rs), "passed": len(passed),
+                      "defects": len(defects), "failed": len(defects),
+                      "needs_review": sum(1 for r in rs if r["bucket"] == NEEDS_REVIEW),
+                      "not_evaluated": sum(1 for r in rs if r["bucket"] in (TEST_ISSUE, BLOCKED, ENVIRONMENT)),
+                      "worst_severity": worst, "status": status, "tested": tested, "not_tested": not_tested})
+    # Key findings: confirmed defects only, one per cluster (same cause, one conclusion), most severe first.
     order = {"Critical": 0, "High": 1, "Medium": 2, "Low": 3, "": 4}
     groups: dict[str, list[dict]] = defaultdict(list)
-    for r in results:
-        if r["status"] in ("FAILED", "BLOCKED"):
-            groups[r.get("signature") or r["test_id"]].append(r)
+    for r in rows:
+        if r["bucket"] == DEFECT:
+            groups[(r.get("ai") or {}).get("cluster_key") or r.get("signature") or r["test_id"]].append(r)
     findings = []
     for rs in groups.values():
         rs.sort(key=lambda r: order.get(r["severity"], 4))
         head = rs[0]
+        ai = head.get("ai") or {}
         findings.append({
-            "headline": plain_headline(head), "severity": head["severity"], "area": dict((a[0], a[1]) for a in AREAS).get(area_of(head["category"]), ""),
+            "headline": plain_headline(head), "severity": head["severity"],
+            "area": dict((a[0], a[1]) for a in AREAS).get(area_of(head["category"]), ""),
             "tests": [r["test_id"] for r in rs], "where": head.get("url") or head.get("target_url", ""),
             "test_condition": head.get("test_condition", ""),
             "failed_checks": [f"{r['test_id']}: {f['check']}" for r in rs for f in r.get("check_failures", [])][:8],
             "what_it_means": head.get("risk") or PLAIN_ERROR.get(head["error_type"], ""),
-            "what_happened": head.get("error_message", "")[:300],
-            "how_to_fix": fix_guidance(head.get("audit"), head["category"], head["error_type"])[:3],
-            "likely_test_issue": is_test_issue(head),
+            "what_happened": ai.get("hypothesis") or head.get("error_message", "")[:300],
+            "evidence": ai.get("evidence", [])[:3],
+            "how_to_fix": (ai.get("developer_actions") or fix_guidance(head.get("audit"), head["category"], head["error_type"]))[:3],
+            "security_finding": bool(ai.get("security_finding")),
         })
-    findings.sort(key=lambda f: (f["likely_test_issue"], order.get(f["severity"], 4)))
-    maintenance = [{"test_id": r["test_id"], "title": r["title"], "reason": r.get("error_message", "")[:200], "origin": r.get("origin", "")}
-                   for r in results if is_test_issue(r)]
-    return {"score": score, "verdict": v, "areas": areas, "key_findings": [f for f in findings if not f["likely_test_issue"]][:10],
-            "test_maintenance": maintenance, "plain_error_types": PLAIN_ERROR}
+    findings.sort(key=lambda f: order.get(f["severity"], 4))
+
+    def _why(r: dict) -> str:
+        ai = r.get("ai") or {}
+        return (ai.get("hypothesis") or r.get("error_message", ""))[:240]
+
+    def _action(r: dict) -> str:
+        return ((r.get("ai") or {}).get("test_actions") or [""])[0][:240]
+
+    review = [{"test_id": r["test_id"], "title": r["title"], "why": _why(r), "action": _action(r),
+               "evidence": (r.get("ai") or {}).get("evidence", [])[:2]} for r in rows if r["bucket"] == NEEDS_REVIEW]
+    maintenance = [{"test_id": r["test_id"], "title": r["title"], "reason": _why(r), "action": _action(r),
+                    "origin": r.get("origin", "")} for r in rows if r["bucket"] == TEST_ISSUE]
+    not_evaluated = [{"test_id": r["test_id"], "title": r["title"], "bucket": r["bucket"], "reason": _why(r)}
+                     for r in rows if r["bucket"] in (BLOCKED, ENVIRONMENT)]
+    return {"score": score, "verdict": v, "areas": areas, "key_findings": findings[:15], "needs_review": review,
+            "test_maintenance": maintenance, "not_evaluated": not_evaluated, "plain_error_types": PLAIN_ERROR}
 
 
 NOISE_ORIGIN_LABELS = {

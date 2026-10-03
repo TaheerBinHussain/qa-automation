@@ -1,0 +1,171 @@
+"""The single source of truth for every number the report prints (audit items 19, 20, 22, 24).
+
+Each final result gets exactly one outcome bucket. Severity is derived from priority and outcome by fixed rules, so
+identical tests always get identical severity, and only confirmed application defects carry one. The cover, the
+executive summary, the verdict, the areas and the inventory all read their counts from `headline_counts`, and
+`consistency_errors` checks that they agree.
+"""
+from __future__ import annotations
+
+import re
+from collections import Counter
+from typing import Any
+
+PASSED = "passed"
+DEFECT = "application_defect"
+TEST_ISSUE = "test_issue"
+ENVIRONMENT = "environment"
+BLOCKED = "blocked"
+NEEDS_REVIEW = "needs_review"
+SKIPPED = "skipped"
+BUCKETS = (PASSED, DEFECT, NEEDS_REVIEW, TEST_ISSUE, BLOCKED, ENVIRONMENT, SKIPPED)
+BUCKET_LABELS = {PASSED: "Passed", DEFECT: "Confirmed application defects", NEEDS_REVIEW: "Needs review",
+                 TEST_ISSUE: "Test issues (fix the test)", BLOCKED: "Blocked (could not run)",
+                 ENVIRONMENT: "Environment / noise", SKIPPED: "Skipped"}
+
+_BASE_SEVERITY = {"P0": "Critical", "P1": "High", "P2": "Medium", "P3": "Low"}
+_ORDER = ["Low", "Medium", "High", "Critical"]
+# Checks that only prove the page loaded without errors.
+SMOKE_ONLY_CHECKS = {"assert_http_ok", "assert_no_console_errors"}
+
+# Fallback when a failure has no analysis yet: never "application defect" by default.
+_BUCKET_BY_ERROR_TYPE = {"Locator": TEST_ISSUE, "Scope": TEST_ISSUE, "Unverified": NEEDS_REVIEW, "Environment": ENVIRONMENT,
+                         "Quality": DEFECT}
+
+
+def outcome_bucket(row: dict) -> str:
+    status = row.get("status")
+    if status == "PASSED":
+        return PASSED
+    if status == "SKIPPED":
+        return SKIPPED
+    if status == "ENVIRONMENT":
+        return ENVIRONMENT
+    bucket = ((row.get("ai") or {}).get("bucket") or "")
+    if bucket:
+        return bucket
+    if status == "BLOCKED":
+        return BLOCKED
+    return _BUCKET_BY_ERROR_TYPE.get(row.get("error_type", ""), NEEDS_REVIEW)
+
+
+def derived_severity(priority: str, bucket: str, *, security_finding: bool = False) -> str:
+    """Deterministic: priority sets the base, a confirmed security finding raises it one step. Only confirmed
+    application defects have a severity; test issues, noise and open questions are not product severities."""
+    if bucket != DEFECT:
+        return ""
+    idx = _ORDER.index(_BASE_SEVERITY.get(priority, "Medium"))
+    if security_finding:
+        idx = min(len(_ORDER) - 1, idx + 1)
+    return _ORDER[idx]
+
+
+def is_smoke_only(row: dict) -> bool:
+    """A pass that only proves the page loaded without errors (no behaviour was checked)."""
+    checks = [s["action"] for s in row.get("step_log", []) if s.get("is_check")]
+    return bool(checks) and set(checks) <= SMOKE_ONLY_CHECKS
+
+
+def annotate(rows: list[dict]) -> list[dict]:
+    """Attach bucket, derived severity and smoke-only flag to every row (in place)."""
+    for r in rows:
+        r["bucket"] = outcome_bucket(r)
+        r["severity"] = derived_severity(r.get("priority", "P2"), r["bucket"],
+                                         security_finding=bool((r.get("ai") or {}).get("security_finding")))
+        r["smoke_only"] = r["bucket"] == PASSED and is_smoke_only(r)
+    return rows
+
+
+def headline_counts(rows: list[dict]) -> dict[str, Any]:
+    """Every count the report shows, computed once from the annotated rows."""
+    by_bucket = Counter(r["bucket"] for r in rows)
+    defects = [r for r in rows if r["bucket"] == DEFECT]
+    sev = Counter(r["severity"] for r in defects)
+    evaluated = by_bucket[PASSED] + by_bucket[DEFECT]
+    return {
+        "total": len(rows),
+        "by_bucket": {b: by_bucket.get(b, 0) for b in BUCKETS},
+        "by_status": dict(Counter(r["status"] for r in rows)),
+        "defects_by_severity": {s: sev.get(s, 0) for s in ("Critical", "High", "Medium", "Low")},
+        "critical_defects": sev.get("Critical", 0),
+        "p0_defects": sum(1 for r in defects if r.get("priority") == "P0"),
+        "security_findings": sum(1 for r in defects if (r.get("ai") or {}).get("security_finding")),
+        "smoke_only_passes": sum(1 for r in rows if r.get("smoke_only")),
+        "behaviour_passes": by_bucket[PASSED] - sum(1 for r in rows if r.get("smoke_only")),
+        # Tests whose outcome says something about the product (a pass or a confirmed defect).
+        "evaluated": evaluated,
+    }
+
+
+def consistency_errors(data: dict) -> list[str]:
+    """Headline numbers must equal the inventory; key findings must be confirmed defects (audit item 20)."""
+    errors: list[str] = []
+    inv = data.get("test_inventory", [])
+    hc = data.get("headline", {})
+    inv_buckets = Counter(t["bucket"] for t in inv)
+    if hc.get("total") != len(inv):
+        errors.append(f"headline total {hc.get('total')} != inventory {len(inv)}")
+    for b, n in (hc.get("by_bucket") or {}).items():
+        if inv_buckets.get(b, 0) != n:
+            errors.append(f"headline {b} {n} != inventory {inv_buckets.get(b, 0)}")
+    inv_sev = Counter(t["severity"] for t in inv if t["bucket"] == DEFECT)
+    for s, n in (hc.get("defects_by_severity") or {}).items():
+        if inv_sev.get(s, 0) != n:
+            errors.append(f"headline {s} defects {n} != inventory {inv_sev.get(s, 0)}")
+    if any(t["severity"] for t in inv if t["bucket"] != DEFECT):
+        errors.append("a result that is not a confirmed defect carries a severity")
+    defect_ids = {t["test_id"] for t in inv if t["bucket"] == DEFECT}
+    for f in (data.get("overview") or {}).get("key_findings", []):
+        stray = set(f.get("tests", [])) - defect_ids
+        if stray:
+            errors.append(f"key finding '{f.get('headline')}' lists tests that are not confirmed defects: {sorted(stray)}")
+    v = (data.get("overview") or {}).get("verdict") or {}
+    for n, what in ((hc.get("critical_defects"), "critical"), (hc.get("p0_defects"), "P0")):
+        m = re.search(rf"(\d+) {what}", v.get("reason", ""))
+        if m and int(m.group(1)) != n:
+            errors.append(f"verdict says {m.group(1)} {what} but the inventory has {n}")
+    return errors
+
+
+# ---------------- presentation helpers (items 27, 29) ----------------
+_PLACEHOLDERS = [
+    (re.compile(r"\{\{\s*unique\.email\s*\}\}"), "a unique test email address"),
+    (re.compile(r"\{\{\s*unique\.username\s*\}\}"), "a unique test username"),
+    (re.compile(r"\{\{\s*unique\.id\s*\}\}"), "a unique test id"),
+    (re.compile(r"\{\{\s*credential\.username\s*\}\}"), "the test account's username"),
+    (re.compile(r"\{\{\s*credential\.password\s*\}\}"), "the test account's password"),
+    (re.compile(r"\{\{\s*run\.id\s*\}\}"), "the run id"),
+    (re.compile(r"\{\{\s*base_url\s*\}\}"), "the site address"),
+]
+_REPEAT = re.compile(r"\{\{\s*repeat:(.?):(\d+)\s*\}\}")
+_RANDOM = re.compile(r"\{\{\s*random\.string:(\d+)\s*\}\}")
+_TEST_DATA = re.compile(r"\{\{\s*test_data\.([\w.]+)\s*\}\}")
+
+
+def humanize(text: Any, test_data: dict | None = None) -> str:
+    """Readable text for placeholders resolved at run time ({{unique.email}} -> 'a unique test email address')."""
+    s = "" if text is None else str(text)
+    if "{{" not in s:
+        return s
+    for rx, label in _PLACEHOLDERS:
+        s = rx.sub(label, s)
+    s = _REPEAT.sub(lambda m: f"{m.group(2)} × '{m.group(1) or 'a'}'", s)
+    s = _RANDOM.sub(lambda m: f"{m.group(1)} random letters", s)
+    s = _TEST_DATA.sub(lambda m: str((test_data or {}).get(m.group(1), m.group(1))), s)
+    return s
+
+
+def concise_actual(actual: str, error_message: str = "", limit: int = 220) -> str:
+    """What was observed, short: a page-text dump becomes 'not shown' plus a short excerpt (TC-0084)."""
+    a = re.sub(r"\s+", " ", actual or "").strip()
+    if len(a) <= limit:
+        return a
+    expected = re.search(r"['\"]([^'\"]{1,80})['\"]", error_message or "")
+    head = f"Not shown: {expected.group(1)!r}. " if expected and "contain" in (error_message or "") else ""
+    room = max(40, limit - len(head) - 40)
+    return f"{head}Page text (first {room} characters): {a[:room].rstrip()}…"
+
+
+def clip(text: Any, limit: int = 300) -> str:
+    s = "" if text is None else str(text)
+    return s if len(s) <= limit else s[:limit - 1].rstrip() + "…"
