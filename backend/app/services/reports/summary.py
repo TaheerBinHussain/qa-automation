@@ -76,6 +76,44 @@ def annotate(rows: list[dict]) -> list[dict]:
     return rows
 
 
+def defect_causes(row: dict) -> list[tuple[str, str]]:
+    """The distinct causes behind a confirmed defect, as (key, label). An audit finding splits into its individual
+    problems (one accessibility rule on one element, one exceeded budget metric, one missing tag); the same problem on
+    eight pages is one cause. Other defects are one cause per analysis cluster."""
+    if row.get("bucket") != DEFECT:
+        return []
+    a = row.get("audit") or {}
+    t = a.get("type")
+    if t == "accessibility" and a.get("violations"):
+        return [(f"a11y|{v.get('id')}|{((v.get('samples') or [{}])[0] or {}).get('target', '')}", v.get("help") or v.get("id", ""))
+                for v in a["violations"]]
+    if t == "performance" and a.get("over_budget"):
+        return [(f"perf|{o['metric']}", f"{o['metric']} over budget") for o in a["over_budget"]]
+    if t in ("seo", "security") and a.get("required_issues"):
+        return [(f"{t}|{i}", i) for i in a["required_issues"]]
+    if t == "links" and (a.get("broken") or a.get("malformed") or a.get("missing_anchors")):
+        return [(f"links|{x.get('href')}", f"broken link {x.get('href')}")
+                for x in (a.get("broken") or []) + (a.get("malformed") or []) + (a.get("missing_anchors") or [])]
+    if t == "images" and a.get("broken"):
+        return [(f"images|{x.get('src')}", f"image fails to load: {x.get('src')}") for x in a["broken"]]
+    key = (row.get("ai") or {}).get("cluster_key") or row.get("signature") or row["test_id"]
+    return [(f"cluster|{key}", row.get("title", ""))]
+
+
+def distinct_causes(rows: list[dict]) -> dict[str, dict]:
+    """cause key -> {label, tests, priority weight (highest), severity (highest)} over all confirmed defects."""
+    weights = {"P0": 4, "P1": 3, "P2": 2, "P3": 1}
+    out: dict[str, dict] = {}
+    for r in rows:
+        for key, label in defect_causes(r):
+            c = out.setdefault(key, {"label": label, "tests": [], "weight": 0, "severity": ""})
+            c["tests"].append(r["test_id"])
+            c["weight"] = max(c["weight"], weights.get(r.get("priority", "P2"), 2))
+            if _ORDER.index(r["severity"]) > (_ORDER.index(c["severity"]) if c["severity"] else -1):
+                c["severity"] = r["severity"]
+    return out
+
+
 def headline_counts(rows: list[dict]) -> dict[str, Any]:
     """Every count the report shows, computed once from the annotated rows."""
     by_bucket = Counter(r["bucket"] for r in rows)
@@ -94,6 +132,7 @@ def headline_counts(rows: list[dict]) -> dict[str, Any]:
         "behaviour_passes": by_bucket[PASSED] - sum(1 for r in rows if r.get("smoke_only")),
         # Tests whose outcome says something about the product (a pass or a confirmed defect).
         "evaluated": evaluated,
+        "distinct_defect_causes": len(distinct_causes(rows)),
     }
 
 

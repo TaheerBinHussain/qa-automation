@@ -52,6 +52,22 @@ def area_of(category: str) -> str:
     return CATEGORY_TO_AREA.get(category, "functionality")
 
 
+# The grade and the verdict tell one story: Not ready = F, Release with caution = C at best, Ready = A or B.
+_GRADE_CAP = {"blocked": "F", "caution": "C", "unknown": "–"}
+
+
+def align_grade(score: dict, v: dict) -> dict:
+    """Cap the score's grade by the verdict level and say why when it is capped."""
+    order = "ABCDF"
+    grade = score.get("grade", "–")
+    cap = _GRADE_CAP.get(v.get("level", ""))
+    if cap == "–":
+        return {**score, "grade": "–"}
+    if cap and grade in order and order.index(grade) < order.index(cap):
+        return {**score, "grade": cap, "grade_capped": f"grade limited to {cap} by the release verdict ({v.get('label')})"}
+    return score
+
+
 def is_test_issue(r: dict) -> bool:
     """The failure needs a test change, not a site change (see reports/summary.py)."""
     from app.services.reports.summary import TEST_ISSUE, outcome_bucket
@@ -59,26 +75,33 @@ def is_test_issue(r: dict) -> bool:
     return (r.get("bucket") or outcome_bucket(r)) == TEST_ISSUE
 
 
+def grade_for(score: float | None) -> str:
+    if score is None:
+        return "–"
+    return "A" if score >= 90 else "B" if score >= 80 else "C" if score >= 70 else "D" if score >= 55 else "F"
+
+
 def quality_score(finals: list[dict]) -> dict:
-    """Priority-weighted pass rate over the tests that evaluated the product (passes and confirmed defects), minus a
-    penalty per confirmed defect. Test issues, noise, blocked runs and open questions are not counted (audit item 19)."""
-    from app.services.reports.summary import DEFECT, PASSED, annotate
+    """Priority-weighted pass rate in which each distinct cause of a confirmed defect counts once (the same header
+    problem on eight pages is one failure, not eight), minus a penalty per distinct cause. Test issues, noise, blocked
+    runs and open questions are not counted (audit item 19)."""
+    from app.services.reports.summary import PASSED, annotate, distinct_causes
 
     rows = [r if "bucket" in r else annotate([dict(r)])[0] for r in finals]
-    counted = [r for r in rows if r["bucket"] in (PASSED, DEFECT)]
-    if not counted:
+    passes = [r for r in rows if r["bucket"] == PASSED]
+    causes = distinct_causes(rows)
+    if not passes and not causes:
         return {"score": None, "grade": "–", "basis": "Nothing in this run evaluated the product (no passes and no confirmed defects)."}
-    total_w = sum(PRIORITY_WEIGHT.get(r["priority"], 2) for r in counted)
-    pass_w = sum(PRIORITY_WEIGHT.get(r["priority"], 2) for r in counted if r["bucket"] == PASSED)
+    pass_w = sum(PRIORITY_WEIGHT.get(r["priority"], 2) for r in passes)
+    total_w = pass_w + sum(c["weight"] for c in causes.values())
     weighted = 100.0 * pass_w / total_w
-    penalty = min(40, sum(SEVERITY_PENALTY.get(r["severity"], 0) for r in counted if r["bucket"] == DEFECT) * 0.5)
+    penalty = min(40, sum(SEVERITY_PENALTY.get(c["severity"], 0) for c in causes.values()) * 0.5)
     score = max(0, round(weighted - penalty))
-    grade = "A" if score >= 90 else "B" if score >= 80 else "C" if score >= 70 else "D" if score >= 55 else "F"
-    return {"score": score, "grade": grade, "weighted_pass_rate": round(weighted, 1), "severity_penalty": round(penalty, 1),
-            "counted_tests": len(counted),
-            "basis": f"Based on the {len(counted)} test case(s) that evaluated the product (passes and confirmed defects): "
-                     "priority-weighted pass rate (P0×4, P1×3, P2×2, P3×1) minus half a point per severity point of each "
-                     "confirmed defect (Critical 12, High 6, Medium 3, Low 1), capped at 40."}
+    return {"score": score, "grade": grade_for(score), "weighted_pass_rate": round(weighted, 1), "severity_penalty": round(penalty, 1),
+            "counted_tests": len(passes), "distinct_causes": len(causes),
+            "basis": f"Based on {len(passes)} passing test case(s) and {len(causes)} distinct defect cause(s), each cause "
+                     "counted once however many pages show it: priority-weighted pass rate (P0×4, P1×3, P2×2, P3×1) minus half a "
+                     "point per severity point of each cause (Critical 12, High 6, Medium 3, Low 1), capped at 40."}
 
 
 def verdict(score: dict, finals: list[dict], counts: dict | None = None) -> dict:
@@ -95,6 +118,9 @@ def verdict(score: dict, finals: list[dict], counts: dict | None = None) -> dict
                 "reason": f"{hc['critical_defects']} critical defect(s) and {hc['p0_defects']} P0 defect(s) were confirmed "
                           f"and must be fixed first.{review_note}"}
     runnable = hc["total"] - hc["by_bucket"].get(SKIPPED, 0)
+    if s is not None and s < 55 and not (runnable and hc["evaluated"] / runnable < 0.5):
+        return {"level": "blocked", "label": "Not ready for release",
+                "reason": f"The quality score is {s}/100, below the release threshold of 55.{review_note}"}
     if s is None or (runnable and hc["evaluated"] / runnable < 0.5):
         return {"level": "unknown", "label": "No verdict",
                 "reason": f"Only {hc['evaluated']} of {runnable} test case(s) evaluated the product; the rest were blocked, "
@@ -256,6 +282,7 @@ def build_insights(results: list[dict], *, counts: dict | None = None, pages_dis
     hc = counts or headline_counts(rows)
     score = quality_score(rows)
     v = verdict(score, rows, hc)
+    score = align_grade(score, v)
     areas = []
     for key, name, cats, desc in AREAS:
         rs = [r for r in rows if area_of(r["category"]) == key]
@@ -280,7 +307,10 @@ def build_insights(results: list[dict], *, counts: dict | None = None, pages_dis
     groups: dict[str, list[dict]] = defaultdict(list)
     for r in rows:
         if r["bucket"] == DEFECT:
-            groups[(r.get("ai") or {}).get("cluster_key") or r.get("signature") or r["test_id"]].append(r)
+            audit_type = (r.get("audit") or {}).get("type")
+            # One finding per audit type (the same header problems on eight pages), otherwise one per analysis cluster.
+            groups[f"audit|{audit_type}" if audit_type else
+                   (r.get("ai") or {}).get("cluster_key") or r.get("signature") or r["test_id"]].append(r)
     findings = []
     for rs in groups.values():
         rs.sort(key=lambda r: order.get(r["severity"], 4))

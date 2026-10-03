@@ -89,7 +89,7 @@
       <div class="small muted">Release verdict</div>
       <div class="v v-{{ ov.verdict.level }}">{% if ov.verdict.level == 'ready' %}✓{% elif ov.verdict.level == 'caution' %}!{% else %}✕{% endif %} {{ ov.verdict.label }}</div>
       <div>{{ ov.verdict.reason }}</div>
-      <div class="small muted" style="margin-top:4px">Quality score 0–100 · {{ qs.basis }}</div>
+      <div class="small muted" style="margin-top:4px">Quality score 0–100{% if qs.grade_capped %} ({{ qs.grade_capped }}){% endif %} · {{ qs.basis }}</div>
     </div>
   </div>
   {% set hc = r.headline %}{% set hb = hc.by_bucket %}
