@@ -88,6 +88,7 @@ def _create_run(db: Session, project: Project, p: Principal, tests: list[TestCas
                 "video_enabled": s.get("video_enabled", False), "allow_destructive": s.get("allow_destructive", False),
                 "auto_analyze": s.get("auto_analyze", True), "auto_report": s.get("auto_report", True),
                 "origin_rules": s.get("origin_rules") or {},
+                "overlays": s.get("overlays") or {},
                 "environment_type": s.get("environment_type") or "production", "safe_mode": s.get("safe_mode") or {},
                 "session_spacing_ms": s.get("session_spacing_ms", 1500),
                 "user_agent_suffix": s.get("user_agent_suffix", ""), "locale": s.get("locale", "en-US"),

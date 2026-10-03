@@ -18,8 +18,10 @@ _VOLATILE = re.compile(r"[0-9a-f]{8,}|\d+")
 
 
 def _path(url: str) -> str:
+    """Page identity: path plus a single-page app's client-side route (/#/contact)."""
     p = urlparse(url or "")
-    return (p.path or "/").rstrip("/") or "/"
+    route = p.fragment.lstrip("!").rstrip("/") if p.fragment.startswith(("/", "!/")) else ""
+    return ((p.path or "/").rstrip("/") or "/") + (f"#{route}" if route else "")
 
 
 def request_signature(e: dict) -> str:

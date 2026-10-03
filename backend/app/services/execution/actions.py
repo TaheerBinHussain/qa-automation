@@ -20,7 +20,8 @@ from playwright.async_api import Page, expect
 
 from app.schemas.domain import AUDIT_ACTIONS, Locator, TestStep
 from app.services.execution import audits
-from app.services.execution.browser import AuthConfig, PageTelemetry, rate_limit_reason
+from app.services.execution.browser import AuthConfig, PageTelemetry, rate_limit_reason, wait_for_stable
+from app.services.execution.overlays import OverlayPolicy, handle_overlays
 from app.services.scope import Scope, ScopeViolation
 
 TESTID_ATTRS = ["data-testid", "data-test-id", "data-test", "data-qa", "data-cy", "data-automation-id"]
@@ -208,6 +209,8 @@ class StepContext:
     step_timeout_ms: int
     nav_timeout_ms: int
     last_api_response: dict | None = None
+    overlays: OverlayPolicy | None = None
+    overlays_seen: list = field(default_factory=list)
 
 
 async def execute_step(ctx: StepContext, step: TestStep) -> dict:
@@ -239,6 +242,11 @@ async def execute_step(ctx: StepContext, step: TestStep) -> dict:
             # Rate limiting / bot protection says nothing about the page itself: the test cannot be evaluated.
             raise StepFailure(f"Site refused the automated session: {refused}", kind="environment", actual=refused)
         await ctx.telemetry.wait_for_quiet(page, timeout_ms=5000)
+        await wait_for_stable(page, 300, 4000)  # content a single-page app renders after load
+        found = await handle_overlays(page, ctx.overlays)  # same handling as discovery: consistent page state
+        if found:
+            meta["overlays"] = found
+            ctx.overlays_seen.extend(f for f in found if f not in ctx.overlays_seen)
         return meta
 
     if a in ("go_back", "go_forward", "reload"):
@@ -627,8 +635,11 @@ _DISMISS_JS = r"""() => {
 }"""
 
 
-async def dismiss_overlays(page: Page) -> int:
+async def dismiss_overlays(page: Page, policy: OverlayPolicy | None = None) -> int:
     """Close blocking popups (newsletter modals, promo dialogs) the way a visitor would. Returns how many were closed."""
+    handled = await handle_overlays(page, policy)
+    if any(h["action"].startswith(("closed", "reject", "accept", "continued", "clicked")) for h in handled):
+        return len(handled)
     try:
         await page.keyboard.press("Escape")
         closed = await page.evaluate(_DISMISS_JS)

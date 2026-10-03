@@ -330,6 +330,8 @@ async def audit_links(page: Page, scope: Scope, limit: str | None) -> AuditResul
         raw, href = l["raw"] or "", l["href"]
         if raw.startswith("#"):
             frag = raw[1:]
+            if frag.startswith(("/", "!/")):
+                continue  # a single-page app's client-side route, not an in-page anchor
             if frag and frag not in anchors:
                 missing_anchor.append({"href": raw, "text": l["text"]})
             continue

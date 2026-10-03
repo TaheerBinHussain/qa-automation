@@ -147,6 +147,9 @@ def handle_discovery(db: Session, job: Job) -> dict:
         browser=env.browser if env else "chromium", viewport=(env.viewport_width, env.viewport_height) if env else (1366, 768),
         auth=auth, allow_private=settings.allow_private_network_targets,
         origin_rules=(project.settings or {}).get("origin_rules") or {},
+        overlays=(project.settings or {}).get("overlays") or {},
+        samples_per_template=int((project.settings or {}).get("samples_per_template", 3)),
+        max_seconds=int((project.settings or {}).get("discovery_max_seconds", 900)),
         **discovery_pacing((project.settings or {}).get("environment_type")),
     )
     try:
@@ -464,6 +467,7 @@ def handle_execution(db: Session, job: Job) -> dict:
         navigation_timeout_ms=cfg.get("navigation_timeout_ms", 30000), screenshot_every_step=cfg.get("screenshot_every_step", False),
         trace_on_failure=cfg.get("trace_on_failure", True), video_enabled=cfg.get("video_enabled", False),
         allow_destructive=cfg.get("allow_destructive", False), origin_rules=cfg.get("origin_rules") or {},
+        overlays=cfg.get("overlays") or {},
         session_spacing_ms=cfg.get("session_spacing_ms", 1500), user_agent_suffix=cfg.get("user_agent_suffix", ""),
         locale=cfg.get("locale", "en-US"), test_email=policy.test_email, baseline=_baseline_for(db, project.id))
     storage = get_storage()

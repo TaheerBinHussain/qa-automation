@@ -463,6 +463,38 @@ def why_it_matters(h: dict) -> str:
     return h.get("risk") or ""
 
 
+_OVERLAY_LABELS = {"cookie_consent": "a cookie-consent banner", "newsletter_popup": "a newsletter popup",
+                   "age_gate": "an age gate", "country_selector": "a country selector", "chat_widget": "a chat widget",
+                   "modal": "a pop-up dialog", "configured": "a project-configured overlay"}
+
+
+def discovery_notes(app_map: dict) -> list[str]:
+    """What discovery covered on a large or unusual site: sampling per template, overlays, budgets, blocked actions."""
+    out = []
+    crawl = app_map.get("crawl") or {}
+    if crawl.get("pages_found"):
+        sampled = crawl.get("pages_sampled", 0)
+        line = (f"Discovery found {crawl['pages_found']} page address(es) built from {crawl.get('templates_found', 0)} "
+                f"page template(s) and mapped {sampled}")
+        if crawl["pages_found"] > sampled:
+            line += (f"; pages that share a template were sampled (up to {_samples(crawl)} per template), so page-specific "
+                     "content on the others was not checked")
+        out.append(line + ".")
+        if crawl.get("time_budget_reached"):
+            out.append(f"Discovery stopped at its time budget ({crawl.get('time_budget_s')} s); some pages were not mapped.")
+    for o in app_map.get("overlays") or []:
+        label = _OVERLAY_LABELS.get(o.get("type"), "an overlay")
+        out.append(f"Overlays: {label} appeared on {len(o.get('pages', []))} page(s) and was handled as follows: {o.get('action')}.")
+    if app_map.get("blocked_state_changes"):
+        out.append(f"{len(app_map['blocked_state_changes'])} control(s) that would change data were found during discovery; "
+                   "their requests were blocked, so what they do was not explored.")
+    return out
+
+
+def _samples(crawl: dict) -> int:
+    return max((t.get("sampled", 0) for t in crawl.get("templates", [])), default=3) or 3
+
+
 def page_coverage(rows: list[dict], app_map: dict) -> dict:
     """Discovered pages that tests visited, and other addresses tests reached (search results, sorted views)."""
     from urllib.parse import urlparse
@@ -508,6 +540,7 @@ def not_tested(areas: list[dict], run, rows: list[dict], pages_discovered: int, 
             line += (f" Tests also reached {len(pc['other_addresses'])} other address(es) that discovery did not list "
                      "(such as search results or sorted views).")
         out.append(line)
+    out += discovery_notes(app_map or {})
     safety = run.config.get("safety") or {}
     if safety.get("skipped"):
         kinds = {"login": ("login attempt", "login attempts"), "security": ("security probe", "security probes"),

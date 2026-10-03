@@ -377,6 +377,53 @@ class PageTelemetry:
         return reason, problems
 
 
+_STABLE_JS = """([quiet, limit]) => new Promise(resolve => {
+    const t0 = performance.now();
+    let last = performance.now();
+    const obs = new MutationObserver(() => { last = performance.now(); });
+    obs.observe(document.documentElement || document, {subtree: true, childList: true, attributes: true, characterData: true});
+    const tick = () => {
+        const now = performance.now();
+        if (now - last >= quiet || now - t0 >= limit) { obs.disconnect(); resolve(now - t0 < limit); }
+        else setTimeout(tick, 50);
+    };
+    setTimeout(tick, 50);
+})"""
+
+
+async def wait_for_stable(page: Page, quiet_ms: int = 400, timeout_ms: int = 6000) -> bool:
+    """Wait until the page stops changing (no DOM mutation for `quiet_ms`), bounded by `timeout_ms`. Works for
+    single-page apps that render after load and for pages whose network never goes idle (analytics, chat)."""
+    try:
+        return bool(await page.evaluate(_STABLE_JS, [quiet_ms, timeout_ms]))
+    except Exception:
+        return False
+
+
+async def scroll_to_load(page: Page, max_growth: int = 3, max_steps: int = 8) -> dict:
+    """Scroll down to trigger lazy loading and infinite scroll, bounded, then back to the top."""
+    grew, steps = 0, 0
+    try:
+        height = await page.evaluate("() => document.documentElement.scrollHeight")
+        while steps < max_steps:
+            steps += 1
+            y = await page.evaluate("() => { window.scrollBy(0, window.innerHeight); return window.scrollY + window.innerHeight; }")
+            await wait_for_stable(page, 300, 2500)
+            new_height = await page.evaluate("() => document.documentElement.scrollHeight")
+            if new_height > height + 50:
+                grew += 1
+                height = new_height
+                if grew >= max_growth:
+                    break
+            elif y >= new_height - 5:
+                break
+        await page.evaluate("() => window.scrollTo(0, 0)")
+        await wait_for_stable(page, 200, 1500)
+    except Exception:
+        pass
+    return {"scroll_steps": steps, "content_growth": grew, "infinite_scroll": grew >= max_growth}
+
+
 def _strip_query_secrets(url: str) -> str:
     p = urlparse(url)
     return url if not p.query else redact_text(url)

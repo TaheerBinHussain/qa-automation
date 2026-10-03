@@ -56,6 +56,8 @@ class ExecutionSettings:
     user_agent_suffix: str = ""  # optional identifier appended to the user agent, e.g. for allowlisting
     locale: str = "en-US"
     test_email: str = ""  # safe mode: {{unique.email}} uses this address (plus-addressed per execution)
+    # How cookie banners, popups and age gates are handled (execution/overlays.py), same as discovery.
+    overlays: dict = field(default_factory=dict)
     # Re-run a failing test once before a failure can be confirmed (never for tests that must not repeat).
     confirm_failures: bool = True
     # Errors each page had before any test acted, learned during discovery (execution/baseline.py).

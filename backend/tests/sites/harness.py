@@ -84,7 +84,7 @@ class SiteRun:
         lines = [f"{len(self.rows)} tests in {self.duration_s:.0f}s; buckets {hc['by_bucket']}; verdict {self.verdict}: "
                  f"{self.insights['verdict']['reason']}"]
         for f in self.insights["key_findings"]:
-            lines.append(f"  cause [{f['severity']}] {f['key']} on {[urlparse(p).path or p for p in f['pages']]}")
+            lines.append(f"  cause [{f['severity']}] {f['key']} on {[page_id(p) for p in f['pages']]}")
         for r in self.rows:
             if r["bucket"] not in ("passed", "skipped"):
                 lines.append(f"  {r['bucket']:<18} {r['test_id']} {r['title'][:60]} :: {r.get('error_message', '')[:140]}")
@@ -108,12 +108,13 @@ def run_site(base_url: str, *, environment_type: str = "staging", safe_mode: dic
 
     started = time.monotonic()
     host = urlparse(base_url).hostname
-    cfg = DiscoveryConfig(start_url=base_url + "/", allowed_domains=[host], max_pages=max_pages, max_depth=3,
+    # 'localhost' is the fixtures' third party (kit.py): allowed to load, like a widget host on a real allowlist.
+    cfg = DiscoveryConfig(start_url=base_url + "/", allowed_domains=[host, "localhost"], max_pages=max_pages, max_depth=3,
                           capture_screenshots=False, auth=auth, origin_rules=origin_rules or {},
                           **(crawl_overrides or {}))
     app_map = asyncio.run(Crawler(cfg).run())
 
-    scope = Scope([host], allow_private=True)
+    scope = Scope([host, "localhost"], allow_private=True)
     idx = build_index(app_map)
     raw = generate_heuristic(app_map, has_credentials=has_credentials, max_tests=300)
     validated = []
@@ -211,8 +212,14 @@ def _row(spec: dict, raw: dict | None) -> dict:
 
 
 # ---------------------------------------------------------------------------------------------------- checking
+def page_id(url: str) -> str:
+    """Path, plus the client-side route of a single-page app (/#/pricing)."""
+    u = urlparse(url)
+    return (u.path or "/") + (f"#{u.fragment}" if u.fragment.startswith(("/", "!/")) else "")
+
+
 def _cause_matches(p: Planted, finding: dict) -> bool:
-    key, pages = finding["key"], [urlparse(x).path or "/" for x in finding["pages"]]
+    key, pages = finding["key"], [page_id(x) for x in finding["pages"]]
     if p.page and not any(pg.rstrip("/") == p.page.rstrip("/") or (pg or "/") == p.page for pg in pages):
         return False
     prefix = {"a11y": "a11y|", "seo": "seo|", "security": "security|", "link": "links|", "image": "images|",

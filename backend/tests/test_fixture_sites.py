@@ -8,7 +8,7 @@ import pytest
 
 from tests.sites.harness import check, load_site, run_site, serve
 
-FULL = ["store", "blog"]
+FULL = ["store", "blog", "spa", "overlays"]
 FAST = ["store"]
 
 

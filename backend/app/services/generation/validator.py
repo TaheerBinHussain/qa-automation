@@ -101,8 +101,10 @@ def _norm_url(u: Any) -> str:
 
 
 def _path(url_or_route: str) -> str:
-    p = urlparse(url_or_route or "").path or "/"
-    return p.rstrip("/") or "/"
+    """Path of a page, including a single-page app's client-side route (/#/pricing is not /)."""
+    u = urlparse(url_or_route or "")
+    route = u.fragment.lstrip("!").rstrip("/") if u.fragment.startswith(("/", "!/")) else ""
+    return ((u.path or "/").rstrip("/") or "/") + (f"#{route}" if route else "")
 
 
 @dataclass

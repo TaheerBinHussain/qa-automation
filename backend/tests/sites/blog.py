@@ -18,7 +18,7 @@ from tests.sites.harness import Expect, Planted
 from tests.sites.kit import make_app, page
 
 SITE = "Quiet Garden Blog"
-NAV = [("/", "Home"), ("/category/news/", "News"), ("/deals/", "Deals"), ("/about/", "About")]
+NAV = [("/", "Home"), ("/category/news/", "News"), ("/deals/", "Deals"), ("/about/", "About"), ("/calendar/2026/10/01/", "Events")]
 POSTS = {"hello-garden": "Hello, garden", "second-post": "Pruning roses in autumn", "third-post": "Composting basics"}
 THEME = "/wp-content/themes/quiet/theme.js"
 
@@ -51,8 +51,32 @@ def home(request: Request):
     return P(request, "Latest posts", items)
 
 
+ARCHIVE = {f"archive-post-{n}": f"Archive post {n}" for n in range(1, 301)}  # only in the sitemap
+
+
+@app.get("/sitemap.xml")
+def sitemap(request: Request):
+    base = f"{request.url.scheme}://{request.url.netloc}"
+    urls = [f"{base}/"] + [f"{base}/blog/{slug}/" for slug in list(ARCHIVE) + list(POSTS)]
+    body = "".join(f"<url><loc>{u}</loc></url>" for u in urls)
+    return Response(f'<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+                    f"{body}</urlset>", media_type="application/xml")
+
+
+@app.get("/calendar/{y}/{m}/{d}/", response_class=HTMLResponse)
+def calendar(request: Request, y: int, m: int, d: int):
+    # Crawl trap: every day links to the next one, forever; plus filter/sort and session-id variants.
+    nxt = f"/calendar/{y}/{m}/{d + 1:02d}/"
+    links = (f'<p><a href="{nxt}">Next day</a></p><p><a href="?sort=date&amp;view=list">List view</a> '
+             f'<a href="?sort=title&amp;view=grid">Grid view</a> <a href="?sort=date&amp;view=grid&amp;type=talk">Talks</a> '
+             f'<a href="?sort=title&amp;view=list&amp;type=walk">Walks</a> <a href="?sid=abc{d}">Members</a></p>')
+    return P(request, f"Events on {y}-{m:02d}-{d:02d}", "<p>No events planned.</p>" + links)
+
+
 @app.get("/blog/{slug}/", response_class=HTMLResponse)
 def post(request: Request, slug: str):
+    if slug in ARCHIVE:
+        return P(request, ARCHIVE[slug], "<p>An older note from the archive.</p>")
     if slug not in POSTS:
         return P(request, "Page not found", "<p>Nothing here.</p>", status=404)
     img = ('<img src="/wp-content/uploads/2026/09/missing-roses.jpg" alt="Roses after pruning" width="400" height="260">'
@@ -125,6 +149,19 @@ EXPECT = Expect(defects=[Planted("script", "classList"), Planted("image", "missi
 
 def extra_checks(run) -> list[str]:
     problems = []
+    crawl = run.app_map.get("crawl", {})
+    if crawl.get("pages_found", 0) < 300:
+        problems.append(f"the 300 sitemap posts should count as found, pages_found={crawl.get('pages_found')}")
+    posts = next((t for t in crawl.get("templates", []) if t["template"] == "/blog/*"), None)
+    if not posts or posts["sampled"] > 3:
+        problems.append(f"blog posts should be sampled (at most 3 of {posts and posts['found']}), got {posts}")
+    routes = [p["route"] for p in run.app_map["pages"]]
+    if sum(r.startswith("/calendar/") for r in routes) > 6:
+        problems.append(f"the endless calendar was crawled too far: {[r for r in routes if r.startswith('/calendar/')]}")
+    if any("sid=" in r for r in routes):
+        problems.append("a session-id URL was crawled as a separate page")
+    if "/blog/second-post/" not in routes:
+        problems.append("a post the site links to was not sampled (sitemap URLs must not crowd out linked pages)")
     script = [f for f in run.insights["key_findings"] if f["key"].startswith("script|")]
     if len(script) != 1:
         problems.append(f"the site-wide theme error should be one cause, got {len(script)}")

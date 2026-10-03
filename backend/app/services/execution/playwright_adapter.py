@@ -30,6 +30,7 @@ from app.schemas.domain import TestStep
 from app.services.execution.actions import DataContext, StepContext, StepFailure, execute_step
 from app.services.execution.adapter import ExecutableTest, ExecutionAdapter, ExecutionContext
 from app.services.execution.baseline import Baseline
+from app.services.execution.overlays import OverlayPolicy
 from app.services.execution.browser import (
     AuthConfig,
     PageTelemetry,
@@ -249,7 +250,8 @@ class PlaywrightAdapter(ExecutionAdapter):
                            auth=ctx.auth, test_data=test.test_data or {}, env_vars=ctx.env_vars,
                            test_email=s.test_email)
         sctx = StepContext(page=page, scope=scope, telemetry=telemetry, data=data,
-                           step_timeout_ms=s.step_timeout_ms, nav_timeout_ms=s.navigation_timeout_ms)
+                           step_timeout_ms=s.step_timeout_ms, nav_timeout_ms=s.navigation_timeout_ms,
+                           overlays=OverlayPolicy.from_settings(s.overlays))
         failure: StepFailure | None = None
         failed_index: int | None = None
         step_results: list[dict] = []
@@ -350,6 +352,8 @@ class PlaywrightAdapter(ExecutionAdapter):
         raw["observations"] = telemetry.observations()
         raw["environment"]["platform"] = self._origins.platform if self._origins else ""
         raw["environment"]["noise"] = telemetry.noise_summary()
+        if sctx.overlays_seen:
+            raw["environment"]["overlays"] = sctx.overlays_seen[:10]
         raw["blocked_requests"] = scope.blocked[:100]
         unavailable: list[str] = []
 

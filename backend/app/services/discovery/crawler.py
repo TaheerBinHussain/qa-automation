@@ -13,6 +13,7 @@ form probing is authorized for non-destructive forms.
 from __future__ import annotations
 
 import asyncio
+import json
 import hashlib
 import logging
 import random
@@ -31,9 +32,12 @@ from playwright.async_api import Page, async_playwright
 from app.core.redaction import redact_text
 from app.schemas.domain import APP_MAP_SCHEMA_VERSION
 from app.services.discovery.extract import EXTRACT_JS, PROBE_VALIDATION_JS
+from app.services.discovery.crawlcontrol import TrapGuard, canonical_url, parse_sitemap, sitemap_urls_from_robots
 from app.services.execution.baseline import console_signature, learn as learn_baseline, request_signature, \
     signatures as baseline_signatures
 from app.services.execution.browser import (
+    scroll_to_load,
+    wait_for_stable,
     AuthConfig,
     PageTelemetry,
     launch_browser,
@@ -41,13 +45,16 @@ from app.services.execution.browser import (
     perform_form_login,
 )
 from app.services.execution.origin import OriginClassifier, OriginRules
+from app.services.execution.overlays import OverlayPolicy, handle_overlays
 from app.services.scope import Scope, summarize_blocked
 
 logger = logging.getLogger(__name__)
 
 LOGOUT_RE = re.compile(r"(log[-_ ]?out|sign[-_ ]?out|logoff)", re.I)
 SKIP_EXT_RE = re.compile(r"\.(pdf|zip|gz|tar|rar|7z|exe|dmg|msi|jpg|jpeg|png|gif|svg|webp|ico|mp4|mp3|wav|avi|mov|woff2?|ttf|eot|css|js|map|xml|json|csv|xlsx?|docx?|pptx?)$", re.I)
-DESTRUCTIVE_PATH_RE = re.compile(r"/(delete|remove|destroy|drop|unsubscribe|deactivate|cancel|purge)(/|$|\?)", re.I)
+DESTRUCTIVE_PATH_RE = re.compile(r"/(delete|remove|destroy|drop|unsubscribe|deactivate|cancel|purge|loeschen|löschen|supprimer|"
+                                 r"eliminar|borrar|excluir|verwijderen)(/|$|\?)|[?&](action|op|do|cmd)=(delete|remove|"
+                                 r"destroy|unsubscribe|logout|cancel)\b", re.I)
 
 
 @dataclass
@@ -71,6 +78,13 @@ class DiscoveryConfig:
     origin_rules: dict = field(default_factory=dict)  # project.settings["origin_rules"], see execution/origin.py
     # Pause before every page load and exploration reload (production targets: see execution/safety.py).
     page_delay_ms: int = 0
+    # Crawl control (crawlcontrol.py): visit a few pages per template, stop after the time budget, seed from sitemaps.
+    samples_per_template: int = 3
+    max_query_variants: int = 3
+    max_seconds: int = 900
+    use_sitemap: bool = True
+    max_sitemap_urls: int = 2000
+    overlays: dict = field(default_factory=dict)  # project settings["overlays"] (execution/overlays.py)
 
 
 ProgressCb = Callable[[int, str], Awaitable[None] | None]
@@ -79,19 +93,21 @@ ScreenshotSink = Callable[[str, bytes], str]  # (page_key, png) -> object key
 
 
 def normalize_url(url: str) -> str:
-    url, _ = urldefrag(url)
+    url, frag = urldefrag(url)
+    route = frag if frag.startswith(("/", "!/")) and frag.strip("/!") else ""  # "#/settings": a client-side route
     p = urlparse(url)
     path = p.path or "/"
     if len(path) > 1 and path.endswith("/"):
         path = path[:-1]
     # Drop volatile tracking parameters for dedup; keep other query params (they can change content).
     query = "&".join(sorted(q for q in p.query.split("&") if q and not q.lower().startswith(("utm_", "fbclid", "gclid"))))
-    return f"{p.scheme}://{(p.netloc or '').lower()}{path}" + (f"?{query}" if query else "")
+    return f"{p.scheme}://{(p.netloc or '').lower()}{path}" + (f"?{query}" if query else "") + (f"#{route}" if route else "")
 
 
 def route_of(url: str) -> str:
     p = urlparse(url)
-    return (p.path or "/") + (f"?{p.query}" if p.query else "")
+    route = p.fragment if p.fragment.startswith(("/", "!/")) and p.fragment.strip("/!") else ""
+    return (p.path or "/") + (f"?{p.query}" if p.query else "") + (f"#{route}" if route else "")
 
 
 def classify_page(extracted: dict, url: str) -> list[str]:
@@ -306,8 +322,22 @@ class Crawler:
         self.cancelled = cancelled or (lambda: False)
         self.screenshot_sink = screenshot_sink
         self.robots: robotparser.RobotFileParser | None = None
+        self._robots_sitemaps: list[str] = []
         self.errors: list[dict] = []
-        self.non_html: list[dict] = []  # linked non-HTML resources (feeds, PDFs, JSON)
+        self.non_html: list[dict] = []
+        self.traps = TrapGuard(samples_per_template=config.samples_per_template,
+                               max_query_variants=config.max_query_variants)
+        self.sitemap_seeds: list[str] = []
+        self._sitemap_pending: list[str] = []
+        self.overlay_policy = OverlayPolicy.from_settings(config.overlays)
+        self.frame_srcs: set[str] = set()
+        self.overlays_seen: dict[str, dict] = {}
+        self._guard_on = False
+        self._guard_trigger = ""
+        self._mutations_seen = 0
+        self.blocked_mutations: list[dict] = []
+        self.deadline = 0.0
+        self.time_budget_reached = False  # linked non-HTML resources (feeds, PDFs, JSON)
         self.element_counter = 0
         self.form_counter = 0
         self.secrets = config.auth.secret_values() if config.auth else []
@@ -328,6 +358,7 @@ class Crawler:
             return
         try:
             r = httpx.get(robots_url, timeout=10, follow_redirects=False)
+            self._robots_sitemaps = sitemap_urls_from_robots(r.text) if r.status_code == 200 else []
             rp = robotparser.RobotFileParser()
             rp.parse(r.text.splitlines() if r.status_code == 200 else [])
             self.robots = rp
@@ -348,15 +379,56 @@ class Crawler:
             return False, "non_html_resource"
         if LOGOUT_RE.search(url):
             return False, "logout_link"
-        if not self.cfg.allow_destructive and DESTRUCTIVE_PATH_RE.search(urlparse(url).path + "?"):
+        if not self.cfg.allow_destructive and DESTRUCTIVE_PATH_RE.search(urlparse(url).path + "?" + urlparse(url).query):
             return False, "destructive_link"
         if not self._robots_allows(url):
             return False, "robots_disallowed"
         return True, ""
 
+    async def _mutation_guard(self, route, request) -> None:
+        """While discovery clicks controls, any request that would change data (POST/PUT/PATCH/DELETE, except a
+        read-only GraphQL query) is blocked and the control is marked as data-changing. This protects any site,
+        whatever language its buttons are labelled in."""
+        if self._guard_on and request.method not in ("GET", "HEAD", "OPTIONS") and not _read_only_query(request):
+            self.blocked_mutations.append({"method": request.method, "url": redact_text(request.url)[:300],
+                                           "trigger": self._guard_trigger})
+            self._mutations_seen += 1
+            await route.abort("blockedbyclient")
+            return
+        await route.fallback()
+
+    def _load_sitemaps(self) -> None:
+        """Seed URLs from sitemap.xml (and sitemaps named in robots.txt), bounded; every URL counts as found."""
+        if not self.cfg.use_sitemap:
+            return
+        p = urlparse(self.cfg.start_url)
+        root = f"{p.scheme}://{p.netloc}"
+        todo = list(dict.fromkeys(self._robots_sitemaps + [f"{root}/sitemap.xml"]))
+        fetched = 0
+        while todo and fetched < 6 and len(self.sitemap_seeds) < self.cfg.max_sitemap_urls:
+            url = todo.pop(0)
+            if not self.scope.is_url_allowed(url):
+                continue
+            fetched += 1
+            try:
+                r = httpx.get(url, timeout=10, follow_redirects=True)
+                if r.status_code != 200:
+                    continue
+                pages, children = parse_sitemap(r.text)
+            except Exception as exc:
+                self.errors.append({"stage": "sitemap", "url": url, "error": str(exc)[:200]})
+                continue
+            todo += children
+            for u in pages:
+                if self.scope.is_url_allowed(u) and len(self.sitemap_seeds) < self.cfg.max_sitemap_urls:
+                    self.sitemap_seeds.append(u)
+                    self.traps.see(u)
+
     async def run(self) -> dict[str, Any]:
         started = time.monotonic()
+        self.deadline = started + max(30, self.cfg.max_seconds)
         await asyncio.to_thread(self._load_robots)
+        await asyncio.to_thread(self._load_sitemaps)
         start = normalize_url(self.cfg.start_url)
         pages: list[dict] = []
         navigation: list[dict] = []
@@ -381,9 +453,12 @@ class Crawler:
                     if self.cancelled():
                         break
                     seeds: list[tuple[str, int, str | None]] = [(start, 0, None)]
+                    # Sitemap URLs fill in after the link crawl: pages the site links to are sampled first.
+                    self._sitemap_pending = [normalize_url(u) for u in self.sitemap_seeds]
                     context = await new_isolated_context(browser, self.scope, auth=phase_auth, viewport=self.cfg.viewport)
                     try:
                         page = await context.new_page()
+                        await page.route("**/*", self._mutation_guard)
                         page.set_default_timeout(self.cfg.page_timeout_ms)
                         if phase == "anonymous" and auth and auth.login_url:
                             seeds.append((normalize_url(auth.login_url), 1, None))
@@ -440,6 +515,12 @@ class Crawler:
             # Hosts treated as the site's own besides its domain (brand-named CDN/storage hosts), so it is visible.
             "first_party_hosts_learned": sorted(self.origins.learned_hosts) if self.origins else [],
             "non_html_resources": self.non_html[:100],
+            # State-changing requests discovery's clicks would have sent; all were blocked.
+            "blocked_state_changes": self.blocked_mutations[:100],
+            # Cookie banners, popups, age gates, country selectors, chat widgets: where, and how they were handled.
+            "overlays": list(self.overlays_seen.values()),
+            "crawl": {**self.traps.summary(), "sitemap_urls": len(self.sitemap_seeds),
+                      "time_budget_s": self.cfg.max_seconds, "time_budget_reached": self.time_budget_reached},
             "stats": {
                 "pages": len(pages),
                 "elements": sum(len(p["elements"]) for p in pages),
@@ -479,14 +560,23 @@ class Crawler:
         visited: set[str] = set()
         visits = 0
         max_visits = self.cfg.max_pages * 3
-        while queue and len(pages) < min(budget, self.cfg.max_pages) and visits < max_visits:
+        while (queue or self._sitemap_pending) and len(pages) < min(budget, self.cfg.max_pages) and visits < max_visits:
+            if not queue:
+                queue.append((self._sitemap_pending.pop(0), 1, None))
             if self.cancelled():
                 self.errors.append({"stage": "crawl", "error": "cancelled by user"})
                 return
+            if time.monotonic() > self.deadline:
+                self.time_budget_reached = True
+                self.errors.append({"stage": "crawl", "error": f"time budget of {self.cfg.max_seconds}s reached"})
+                return
             url, depth, parent = queue.popleft()
+            url = canonical_url(url)  # session ids and tracking parameters dropped: one page, one visit
             if url in visited:
                 continue
             ok, reason = self._should_visit(url)
+            if ok:
+                ok, reason = self.traps.admit(url)
             if not ok:
                 skipped[reason] = skipped.get(reason, 0) + 1
                 continue
@@ -497,7 +587,17 @@ class Crawler:
             info = await self._visit(page, url, depth, len(pages) + 1)
             if info is None:
                 continue
+            self.traps.visited(url)
+            if url in self.frame_srcs:
+                info["embedded"] = True  # reached as another page's iframe, not as a page of its own
+                info["page_kinds"] = sorted(set(info.get("page_kinds", [])) | {"embedded"})
             final = normalize_url(info["url"])
+            canon = info.get("canonical") or ""
+            if canon and canon != final and self.scope.is_url_allowed(canon) and normalize_url(canon) in recorded:
+                # The page declares itself a copy of a page already mapped (rel=canonical): same page, not a new one.
+                visited.add(final)
+                skipped["canonical_duplicate"] = skipped.get("canonical_duplicate", 0) + 1
+                continue
             visited.add(final)
             if final in recorded:
                 # Already mapped (redirect or seen in the public phase): keep the edge, still follow its links.
@@ -513,9 +613,15 @@ class Crawler:
                 if parent:
                     navigation.append({"from": parent, "to": info["page_key"], "via": "link"})
             if depth < self.cfg.max_depth:
-                for link in info["links"]:
+                # Client-side routes reached by clicking (single-page apps) are pages too.
+                spa_routes = [{"href": urljoin(final, st["navigates_to"]), "internal": True}
+                              for st in info.get("states", []) if st.get("effect") == "navigation" and st.get("navigates_to")]
+                frames = [{"href": f["src"], "internal": True} for f in info.get("frames", []) if f.get("same_site")]
+                self.frame_srcs.update(normalize_url(f["href"]) for f in frames)
+                for link in info["links"] + spa_routes + frames:
                     if link["internal"]:
                         nxt = normalize_url(link["href"])
+                        self.traps.see(nxt)
                         if nxt not in visited:
                             queue.append((nxt, depth + 1, recorded.get(final)))
 
@@ -529,6 +635,8 @@ class Crawler:
         status = None
         await self._pace()
         try:
+            if urlparse(page.url).path == urlparse(url).path and page.url != "about:blank":
+                await page.goto("about:blank")  # another #/route of the same single-page app: load it fresh
             resp = await page.goto(url, wait_until="domcontentloaded", timeout=self.cfg.page_timeout_ms)
             status = resp.status if resp else None
             ctype = ((resp.headers if resp else {}) or {}).get("content-type", "text/html").lower()
@@ -538,9 +646,18 @@ class Crawler:
                                       "status": status})
                 return None
             try:
-                await page.wait_for_load_state("networkidle", timeout=5000)
+                await page.wait_for_load_state("networkidle", timeout=3000)
             except Exception:
                 pass
+            await wait_for_stable(page)  # content rendered after load (single-page apps)
+            overlays = await handle_overlays(page, self.overlay_policy)
+            for o in overlays:
+                rec = self.overlays_seen.setdefault(o["type"], {"type": o["type"], "action": o["action"], "pages": []})
+                if route_of(page.url) not in rec["pages"]:
+                    rec["pages"].append(route_of(page.url))
+            if overlays:
+                await wait_for_stable(page, 300, 3000)
+            lazy = await scroll_to_load(page)
             extracted = await page.evaluate(EXTRACT_JS)
         except Exception as exc:
             self.errors.append({"stage": "visit", "url": redact_text(url), "error": redact_text(str(exc))[:400]})
@@ -606,6 +723,12 @@ class Crawler:
         info = {
             "page_key": page_key,
             "url": redact_text(final_url, extra_secrets=self.secrets),
+            "canonical": normalize_url(urljoin(final_url, extracted["canonical"])) if extracted.get("canonical") else "",
+            "lazy_loading": lazy,
+            # Embedded frames: same-site ones are crawled as pages of their own; others are third-party content.
+            "frames": [{**f, "same_site": self.scope.is_url_allowed(f["src"]) and self.origins.is_first_party_host(
+                urlparse(f["src"]).hostname or "", f["src"])} for f in extracted.get("frames", [])],
+            "overlays": overlays,
             "route": route_of(final_url),
             "title": extracted.get("title", "")[:300],
             "depth": depth,
@@ -650,14 +773,17 @@ class Crawler:
     async def _plain_load(self, page: Page, url: str) -> set[str] | None:
         """Load the page again without interacting and return the signatures of what failed (None if it failed)."""
         telemetry = PageTelemetry(secrets=self.secrets, classifier=self.origins)
-        telemetry.attach(page)
         await self._pace()
         try:
+            # Via a blank page: going to the same URL (or another #/route of a single-page app) would not reload it.
+            await page.goto("about:blank")
+            telemetry.attach(page)
             await page.goto(url, wait_until="domcontentloaded", timeout=self.cfg.page_timeout_ms)
             try:
-                await page.wait_for_load_state("networkidle", timeout=5000)
+                await page.wait_for_load_state("networkidle", timeout=3000)
             except Exception:
                 pass
+            await wait_for_stable(page)
             return baseline_signatures(telemetry)
         except Exception as exc:
             self.errors.append({"stage": "baseline_load", "url": redact_text(url), "error": redact_text(str(exc))[:300]})
@@ -698,6 +824,13 @@ class Crawler:
         Discovers dynamic UI that is invisible on first load: menus, modals, product lists, carts, tabs, accordions.
         Destructive controls, form submits and logout are never clicked. Explores up to three levels deep.
         """
+        self._guard_on = True
+        try:
+            return await self._explore(page, url, info)
+        finally:
+            self._guard_on = False
+
+    async def _explore(self, page: Page, url: str, info: dict) -> list[dict]:
         states: list[dict] = []
         budget = self.cfg.max_interactions
         page_elements = info["elements"]
@@ -722,11 +855,15 @@ class Crawler:
 
         async def fresh() -> None:
             await self._pace()
+            await page.goto("about:blank")  # a real reload, also for single-page-app routes
             await page.goto(url, wait_until="domcontentloaded", timeout=self.cfg.page_timeout_ms)
             try:
-                await page.wait_for_load_state("networkidle", timeout=4000)
+                await page.wait_for_load_state("networkidle", timeout=3000)
             except Exception:
                 pass
+            await wait_for_stable(page)
+            if await handle_overlays(page, self.overlay_policy):
+                await wait_for_stable(page, 300, 3000)
 
         async def snapshot() -> dict:
             return await page.evaluate(EXTRACT_JS)
@@ -766,12 +903,22 @@ class Crawler:
             before_names = {e["css"]: e["accessible_name"] for e in before["elements"]}
             before_scroll = await page.evaluate("() => window.scrollY")
             trig = by_key[path[-1]]
+            self._guard_trigger = (trig.get("accessible_name") or trig["css"])[:80]
+            mutations_before = self._mutations_seen
             try:
                 await page.locator(trig["css"]).first.click(timeout=3000)
             except Exception:
                 continue
             await page.wait_for_timeout(900)
-            if normalize_url(page.url).split("#")[0] != normalize_url(url).split("#")[0]:
+            if self._mutations_seen > mutations_before:
+                # The control tried to change data: it was blocked, and tests must treat it as data-changing.
+                trig["changes_data"] = True
+                states.append({"state_key": f"S-{len(states) + 1:03d}", "trigger_path": path, "effect": "changes_data",
+                               "trigger_name": trig["accessible_name"][:80],
+                               "blocked_requests": [m["method"] + " " + urlparse(m["url"]).path
+                                                    for m in self.blocked_mutations[mutations_before - self._mutations_seen:]]})
+                continue
+            if normalize_url(page.url) != normalize_url(url):  # incl. client-side routes (#/...) and pushState
                 states.append({"state_key": f"S-{len(states) + 1:03d}", "trigger_path": path, "effect": "navigation",
                                "trigger_name": trig["accessible_name"][:80], "navigates_to": route_of(page.url)})
                 continue
@@ -837,6 +984,23 @@ class Crawler:
             except Exception:
                 pass
         return states
+
+
+def _read_only_query(request) -> bool:
+    """A GraphQL query (not a mutation) sent with POST only reads data; single-page apps need these to render."""
+    try:
+        body = request.post_data or ""
+    except Exception:
+        return False
+    if '"query"' not in body:
+        return False
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return False
+    items = data if isinstance(data, list) else [data]
+    return all(isinstance(i, dict) and isinstance(i.get("query"), str) and
+               not re.match(r"\s*mutation\b", i["query"]) for i in items)
 
 
 async def discover(config: DiscoveryConfig, **kwargs) -> dict[str, Any]:

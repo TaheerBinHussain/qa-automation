@@ -4,8 +4,10 @@ EXTRACT_JS = r"""
 () => {
   const MAX_ELEMENTS = 400;
   const TESTID_ATTRS = ['data-testid', 'data-test-id', 'data-test', 'data-qa', 'data-cy', 'data-automation-id'];
-  const DESTRUCTIVE = /\b(delete|remove|destroy|drop|erase|purge|wipe|deactivate|terminate|close account|cancel (subscription|order|account)|unsubscribe|place order|confirm order|buy now|purchase|pay( now)?|checkout now|submit payment|transfer|send money|reset (all|data)|revoke)\b/i;
-  const LOGOUT = /\b(log ?out|sign ?out|logoff)\b/i;
+  // English plus common other languages. Words are only an extra signal: during discovery every state-changing
+  // request a click causes is blocked whatever the language (crawler.py, _mutation_guard).
+  const DESTRUCTIVE = /\b(delete|remove|destroy|drop|erase|purge|wipe|deactivate|terminate|close account|cancel (subscription|order|account)|unsubscribe|place order|confirm order|buy now|purchase|pay( now)?|checkout now|submit payment|transfer|send money|reset (all|data)|revoke|löschen|entfernen|kündigen|abbestellen|bezahlen|jetzt kaufen|kaufen|bestellen|zahlungspflichtig|supprimer|effacer|résilier|se désabonner|désabonner|payer|acheter|commander|eliminar|borrar|darse de baja|cancelar suscripción|pagar|comprar|eliminare|cancellare|disiscriviti|pagare|acquista|excluir|apagar|remover|finalizar compra|verwijderen|afmelden|betalen|kopen|bestellen|usuń|zapłać|kup|sil|öde|satın al)\b|удалить|оплатить|купить|отписаться|حذف|إزالة|ادفع|شراء|اشتر|إلغاء الاشتراك|删除|支付|购买|退订|削除|購入|支払|退会|삭제|결제|구매/i;
+  const LOGOUT = /\b(log ?out|sign ?out|logoff|abmelden|ausloggen|déconnexion|se déconnecter|cerrar sesión|esci|disconnetti|sair|uitloggen|wyloguj|çıkış yap)\b|выйти|تسجيل الخروج|退出登录|ログアウト|로그아웃/i;
 
   const clean = (s, n = 200) => (s || '').replace(/\s+/g, ' ').trim().slice(0, n);
   const isVisible = (el) => {
@@ -144,7 +146,13 @@ EXTRACT_JS = r"""
   };
 
   const selectors = 'a[href], button, input:not([type=hidden]), select, textarea, [role=button], [role=link], [role=checkbox], [role=radio], [role=tab], [role=menuitem], [role=combobox], [role=switch], [role=textbox], [contenteditable=true], summary';
-  const nodes = Array.from(document.querySelectorAll(selectors)).slice(0, MAX_ELEMENTS * 2);
+  // Elements inside open shadow roots (web components) are collected too; role/label/text locators reach them.
+  const deepAll = (root, sel, out = []) => {
+    out.push(...root.querySelectorAll(sel));
+    for (const host of root.querySelectorAll('*')) if (host.shadowRoot) deepAll(host.shadowRoot, sel, out);
+    return out;
+  };
+  const nodes = deepAll(document, selectors).slice(0, MAX_ELEMENTS * 2);
   const forms = Array.from(document.querySelectorAll('form'));
   const elements = [];
   const seen = new Set();
@@ -240,6 +248,8 @@ EXTRACT_JS = r"""
     visible_text: clean(document.body ? document.body.innerText : '', 10000),
     error_texts: errorTexts,
     meta_description: clean((document.querySelector('meta[name=description]') || {}).content || '', 300),
+    canonical: (document.querySelector('link[rel=canonical]') || {}).href || '',
+    frames: Array.from(document.querySelectorAll('iframe[src]')).slice(0, 20).map(f => ({src: f.src, title: clean(f.title || '', 80)})),
     fragment_targets: Array.from(new Set(Array.from(document.querySelectorAll('a[href*="#"]'))
       .filter(a => a.pathname === location.pathname && a.hash.length > 1).map(a => decodeURIComponent(a.hash.slice(1)))))
       .filter(id => document.getElementById(id)),

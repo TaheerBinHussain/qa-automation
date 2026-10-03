@@ -112,6 +112,12 @@ def defect_causes(row: dict) -> list[tuple[str, str]]:
     if m:
         text = re.sub(r"\d+", "#", m.group(1).strip())[:160]
         return [(f"script|{text}", f"Uncaught script error: {m.group(1).strip()[:160]}")]
+    m = _DOC_ERR.search(msg)
+    if m:
+        from urllib.parse import urlparse
+
+        path = urlparse(row.get("url") or row.get("target_url") or "").path or "/"
+        return [(f"http|document {path} {m.group(1)}", f"Page {path} answers HTTP {m.group(1)}")]
     m = _HTTP_ERR.search(msg)
     if m:
         return [(f"http|{m.group(1)} {m.group(2)} {m.group(3)}", f"Request fails: {m.group(1)} {m.group(2)} -> {m.group(3)}")]
@@ -119,6 +125,7 @@ def defect_causes(row: dict) -> list[tuple[str, str]]:
     return [(f"cluster|{key}", row.get("title", ""))]
 
 
+_DOC_ERR = re.compile(r"main document returned HTTP (\d{3})")
 _SCRIPT_ERR = re.compile(r"uncaught first-party script error\(s\): (.+)$", re.S)
 _HTTP_ERR = re.compile(r"HTTP error observed: (GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)?\s*(?:https?://[^/\s]+)?(\S+?)\s*->\s*(\S+)")
 

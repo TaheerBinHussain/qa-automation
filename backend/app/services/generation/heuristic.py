@@ -564,10 +564,12 @@ class _Builder:
                      requires_auth=auth, source=src, target_url=p["route"], confidence=0.9, tags=["audit", "performance"],
                      expected_result="DOM ready ≤ 2.5 s, full load ≤ 4 s, Largest Contentful Paint ≤ 2.5 s, weight ≤ 3 MB, ≤ 100 requests.",
                      risk="Slow pages lose visitors and search ranking, especially on mobile networks.")
-            self.add(title=f"SEO & metadata: {name}", category="seo", priority="P3",
-                     steps=[go, _step("audit_seo", "Title, meta description, viewport, language and H1 are present")],
-                     requires_auth=auth, source=src, target_url=p["route"], confidence=0.95, tags=["audit", "seo"],
-                     expected_result="Essential metadata is present and well-formed.", risk="Poor search visibility and link previews.")
+            # A document shown inside another page's frame: search metadata belongs to the host page.
+            if not p.get("embedded"):
+                self.add(title=f"SEO & metadata: {name}", category="seo", priority="P3",
+                         steps=[go, _step("audit_seo", "Title, meta description, viewport, language and H1 are present")],
+                         requires_auth=auth, source=src, target_url=p["route"], confidence=0.95, tags=["audit", "seo"],
+                         expected_result="Essential metadata is present and well-formed.", risk="Poor search visibility and link previews.")
             self.add(title=f"No broken links: {name}", category="links", priority="P2",
                      steps=[go, _step("audit_links", "Every in-scope link responds, tel:/mailto: links are valid, #anchors exist")],
                      requires_auth=auth, source=src, target_url=p["route"], confidence=0.95, tags=["audit", "links"],

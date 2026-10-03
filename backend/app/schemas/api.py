@@ -122,6 +122,14 @@ class SafeModeIn(BaseModel):
     allow_data_creation: bool = False
 
 
+class OverlaysIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    dismiss: bool = True
+    cookie_choice: Literal["reject", "accept"] = "reject"
+    confirm_age_gate: bool = False
+    click_selectors: list[str] = Field(default_factory=list, max_length=10)
+
+
 class ProjectSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -139,7 +147,10 @@ class ProjectSettings(BaseModel):
     max_tests_per_condition: int | None = Field(default=None, ge=1, le=100)
     ai_budget_usd_per_run: float | None = Field(default=None, ge=0, le=100)  # 0 = no paid AI calls
     max_ai_tests_per_run: int | None = Field(default=None, ge=0, le=300)
-    report_title: str | None = Field(default=None, max_length=120)  # client-facing title; empty = project name
+    report_title: str | None = Field(default=None, max_length=120)
+    overlays: OverlaysIn | None = None
+    samples_per_template: int | None = Field(default=None, ge=1, le=50)
+    discovery_max_seconds: int | None = Field(default=None, ge=60, le=7200)  # client-facing title; empty = project name
     auto_analyze: bool | None = None
     auto_report: bool | None = None
     origin_rules: OriginRulesIn | None = None

@@ -47,6 +47,12 @@ def make_app(title: str) -> FastAPI:
         return Response("setTimeout(function(){ throw new Error('Widget vendor: config missing'); }, 10);",
                         media_type="application/javascript")
 
+    @app.post("/newsletter", response_class=HTMLResponse)
+    async def subscribed(request: Request):
+        return HTMLResponse("<!doctype html><html lang='en'><head><title>Subscribed</title><meta name='description' "
+                            "content='Subscription confirmed.'></head><body><main><h1>Thanks for subscribing</h1></main>"
+                            "</body></html>")
+
     @app.get("/thirdparty/pixel.gif")
     def pixel():
         return Response(status_code=503)
