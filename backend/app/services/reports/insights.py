@@ -67,8 +67,10 @@ def is_test_issue(r: dict) -> bool:
 def quality_score(finals: list[dict]) -> dict:
     """Weighted pass rate (priority-weighted) minus a penalty per failure severity. 0-100 with a letter grade.
     Test-design failures (see is_test_issue) are excluded: they say nothing about product quality."""
-    # Skipped and environment outcomes (rate limiting, bot protection) say nothing about product quality.
-    counted = [r for r in finals if r["status"] not in ("SKIPPED", "ENVIRONMENT") and not is_test_issue(r)]
+    # Skipped and environment outcomes (rate limiting, bot protection) and unverified expectations say nothing about
+    # product quality.
+    counted = [r for r in finals if r["status"] not in ("SKIPPED", "ENVIRONMENT") and not is_test_issue(r)
+               and r.get("error_type") != "Unverified"]
     if not counted:
         return {"score": None, "grade": "–", "basis": "No tests were executed."}
     total_w = sum(PRIORITY_WEIGHT.get(r["priority"], 2) for r in counted)
@@ -83,7 +85,8 @@ def quality_score(finals: list[dict]) -> dict:
 
 
 def verdict(score: dict, finals: list[dict]) -> dict:
-    fails = [r for r in finals if r["status"] in ("FAILED", "BLOCKED") and not is_test_issue(r)]
+    fails = [r for r in finals if r["status"] in ("FAILED", "BLOCKED") and not is_test_issue(r)
+             and r.get("error_type") not in ("Unverified",) and r.get("severity")]
     crit = [r for r in fails if r["severity"] == "Critical"]
     p0 = [r for r in fails if r["priority"] == "P0" and r["error_type"] not in ("Locator", "Environment", "Scope")]
     high = [r for r in fails if r["severity"] == "High"]

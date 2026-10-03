@@ -1,0 +1,151 @@
+"""Runtime: steps act on what users see; failures to act are test issues, CAPTCHAs block (audit items 7, 9, 12, 14, 16)."""
+import socket
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+from app.services.execution.actions import diagnose_action_failure
+from app.services.execution.normalizer import classify_error, normalize
+
+STORE = """<!doctype html><html><head><title>Store</title><style>
+  .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+  #promo { position: fixed; inset: 0; background: rgba(0,0,0,.5); z-index: 50; }
+  #promo .box { background: #fff; margin: 100px auto; width: 300px; padding: 20px; }
+</style></head><body>
+<div id="quick-view" style="display:none"><form><input name="contact[email]" type="email" aria-label="Email"></form></div>
+<h1>Welcome</h1>
+<form id="nl" onsubmit="event.preventDefault(); document.getElementById('msg').textContent = 'Thanks for subscribing!'">
+  <input name="contact[email]" type="email" aria-label="Email"><button type="submit">Subscribe</button></form>
+<p id="msg"></p><p id="announce">Free shipping</p>
+<div class="sr-only"><button onclick="window.paused = true">Pause slideshow</button></div>
+<div id="promo"><div class="box">Get 10% off <button aria-label="Close">×</button></div></div>
+<script>document.querySelector('#promo button').onclick = () => document.getElementById('promo').remove();</script>
+</body></html>"""
+
+LOGIN = """<!doctype html><html><head><title>Login</title></head><body>
+<form onsubmit="event.preventDefault(); document.body.insertAdjacentHTML('beforeend',
+  '<iframe src=&quot;https://newassets.hcaptcha.com/captcha/v1/challenge&quot; style=&quot;width:400px;height:500px&quot;></iframe>')">
+<input type="email" aria-label="Email"><input type="password" aria-label="Password"><button type="submit">Sign in</button></form>
+</body></html>"""
+
+
+class _Site(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        body = {"/": STORE, "/login": LOGIN}.get(self.path.split("?")[0])
+        self.send_response(200 if body else 404)
+        self.send_header("Content-Type", "text/html")
+        self.end_headers()
+        self.wfile.write((body or "nope").encode())
+
+
+@pytest.fixture(scope="module")
+def site():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    server = ThreadingHTTPServer(("127.0.0.1", port), _Site)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    time.sleep(0.1)
+    yield f"http://127.0.0.1:{port}"
+    server.shutdown()
+
+
+def _run(base, tests):
+    import asyncio
+
+    from app.services.execution.adapter import ExecutionContext, ExecutionSettings
+    from app.services.execution.playwright_adapter import PlaywrightAdapter
+    from app.services.scope import Scope
+
+    results = []
+
+    async def ev(*a):
+        return {"artifact_id": "x", "kind": a[2]}
+
+    async def sink(t, raw):
+        results.append(raw)
+
+    ctx = ExecutionContext("r", "RUN-T", base, Scope(["127.0.0.1"], allow_private=True),
+                           ExecutionSettings(retries=0, session_spacing_ms=0, step_timeout_ms=3000), ev, sink, lambda: False)
+    asyncio.run(PlaywrightAdapter().execute(tests, ctx))
+    return {r["test_id"]: r for r in results if r["is_final"]}
+
+
+def T(key, steps, priority="P1"):
+    from app.services.execution.adapter import ExecutableTest
+
+    return ExecutableTest(key, key, key, 1, key, "functional", priority, steps, {}, "works", "/", False, False)
+
+
+EMAIL = {"strategy": "role", "role": "textbox", "value": "Email"}
+SUBSCRIBE = {"strategy": "role", "role": "button", "value": "Subscribe"}
+
+
+@pytest.mark.browser
+def test_runtime_handles_hidden_twins_overlays_soft_checks_and_captcha(site):
+    by = _run(site, [
+        # A hidden copy of the field comes first in the DOM, and a promo popup covers the page.
+        T("NEWSLETTER", [{"action": "goto", "value": "/"}, {"action": "fill", "locator": EMAIL, "value": "qa@example.com"},
+                         {"action": "click", "locator": SUBSCRIBE},
+                         {"action": "assert_text", "value": "Thanks for subscribing"}]),
+        # 'Pause slideshow' is a 1 px screen-reader helper: a test issue, never an application defect.
+        T("SR_ONLY", [{"action": "goto", "value": "/"},
+                      {"action": "click", "locator": {"strategy": "role", "role": "button", "value": "Pause slideshow"}},
+                      {"action": "assert_http_ok"}], priority="P0"),
+        # An invented confirmation text: unverified, not a defect.
+        T("SOFT", [{"action": "goto", "value": "/"}, {"action": "fill", "locator": EMAIL, "value": "qa@example.com"},
+                   {"action": "click", "locator": SUBSCRIBE},
+                   {"action": "assert_text", "value": "already subscribed", "soft": True},
+                   {"action": "assert_text", "value": "Free shipping"}]),
+        T("CAPTCHA", [{"action": "goto", "value": "/login"},
+                      {"action": "fill", "locator": {"strategy": "role", "role": "textbox", "value": "Email"}, "value": "a@b.co"},
+                      {"action": "click", "locator": {"strategy": "role", "role": "button", "value": "Sign in"}},
+                      {"action": "assert_url", "value": "/account"}], priority="P0"),
+        T("NO_CREDS", [{"action": "goto", "value": "/login"},
+                       {"action": "fill", "locator": {"strategy": "role", "role": "textbox", "value": "Email"},
+                        "value": "{{credential.username}}"}, {"action": "assert_url", "value": "/account"}], priority="P0"),
+    ])
+    assert by["NEWSLETTER"]["status"] == "PASSED", by["NEWSLETTER"]["error_message"]
+
+    sr = by["SR_ONLY"]
+    assert sr["status"] == "FAILED" and sr["error_type"] == "Locator" and sr["failure_kind"] == "locator"
+    assert sr["severity"] != "Critical"  # P0, but a test issue
+
+    soft = by["SOFT"]
+    assert soft["status"] == "FAILED" and soft["error_type"] == "Unverified" and soft["severity"] == ""
+    assert soft["checks_passed"] == 1 and soft["checks_failed"] == 1  # the hard check after it still ran
+
+    cap = by["CAPTCHA"]
+    assert cap["status"] == "BLOCKED" and "CAPTCHA" in cap["error_message"] and cap["severity"] == ""
+
+    nc = by["NO_CREDS"]
+    assert nc["status"] == "BLOCKED" and "no test credentials" in nc["error_message"] and nc["severity"] == ""
+
+
+def test_action_failures_are_diagnosed_from_the_call_log():
+    # The exact call log Playwright produced for 'Pause slideshow' on www.zahrun.com.
+    log = ("Locator.click: Timeout 10000ms exceeded.\nCall log:\n  - waiting for get_by_role(\"button\", name=\"Pause slideshow\")\n"
+           "    - element is visible, enabled and stable\n    - scrolling into view if needed\n    - done scrolling\n"
+           "    - <span class=\"announcement-text\">Free shipping exclusively in USA</span> from <div id=\"AnnouncementSlider\" "
+           "class=\"announcement-slider\">…</div> subtree intercepts pointer events\n")
+    reason, why = diagnose_action_failure(log)
+    assert reason == "covered" and "announcement-text" in why
+    assert diagnose_action_failure("    - element is not visible\n")[0] == "not_visible"
+    assert diagnose_action_failure("    - element is not enabled\n")[0] == "disabled"
+    assert diagnose_action_failure("    - element is not stable\n")[0] == "not_stable"
+
+
+def test_locator_failures_are_never_application_defects():
+    # TC-0198 / TC-0032: a click timeout while a first-party 5xx happened elsewhere on the page.
+    server_error = [{"method": "POST", "url": "https://shop/cart/add.js", "status": 500}]
+    assert classify_error("locator", "click failed: another element covers it", network_failures=server_error,
+                          console_errors=[], final_url="", requires_auth=False, step_action="click")[0] == "Locator"
+    raw = normalize({"status": "FAILED", "failure_kind": "unverified", "error_message": "Unverified expectation",
+                     "network_failures": server_error}, priority="P0", category="functional", requires_auth=False)
+    assert raw["error_type"] == "Unverified" and raw["severity"] == ""

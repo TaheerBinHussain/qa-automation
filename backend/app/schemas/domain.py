@@ -86,6 +86,8 @@ class TestStep(BaseModel):
     expect_status: int | None = None
     # assert_text / assert_not_text without locator => page-level text
     inferred: bool = False  # true when the referenced element/behavior is not in the Application Map
+    # The expected value was never observed on the site: a mismatch means "unverified", not an application defect.
+    soft: bool = False
 
     @model_validator(mode="before")
     @classmethod

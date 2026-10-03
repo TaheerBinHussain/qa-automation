@@ -179,6 +179,7 @@ class ErrorType(StrEnum):
     AUTHENTICATION = "Authentication"
     SCOPE = "Scope"
     QUALITY = "Quality"  # objective audit finding (accessibility, performance, SEO, security headers, links, layout)
+    UNVERIFIED = "Unverified"  # only soft expectations (never observed on the site) failed: needs review, not a defect
     UNKNOWN = "Unknown"
 
 

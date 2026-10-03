@@ -25,7 +25,12 @@ _KIND_TO_ERROR = {
     "action": ErrorType.UNKNOWN,
     "environment": ErrorType.ENVIRONMENT,
     "quality": ErrorType.QUALITY,
+    "unverified": ErrorType.UNVERIFIED,
+    "captcha": ErrorType.ENVIRONMENT,
+    "credentials": ErrorType.AUTHENTICATION,
 }
+# Not a judgement on the product: unverified expectations and runs blocked before the product could be evaluated.
+_NO_SEVERITY_KINDS = {"unverified", "captcha", "credentials"}
 _ENV_PATTERNS = re.compile(r"ERR_NAME_NOT_RESOLVED|ERR_CONNECTION_(REFUSED|RESET|TIMED_OUT|CLOSED)|ERR_INTERNET_DISCONNECTED|"
                            r"ERR_ADDRESS_UNREACHABLE|ERR_SSL|ERR_CERT|net::ERR_TUNNEL|Target (page|browser).*closed|"
                            r"browser has been closed|could not be resolved", re.I)
@@ -58,8 +63,12 @@ def classify_error(kind: str, message: str, *, network_failures: list[dict], con
         return ErrorType.AUTHENTICATION.value, 0.7
     if auth_errors and base in (ErrorType.ASSERTION, ErrorType.LOCATOR):
         return ErrorType.AUTHENTICATION.value, 0.6
-    # An assertion/locator failure accompanied by server errors is most likely an application defect.
-    if server_errors and base in (ErrorType.ASSERTION, ErrorType.LOCATOR, ErrorType.TIMEOUT):
+    if base in (ErrorType.UNVERIFIED, ErrorType.LOCATOR):
+        # The step could not find/act on its element, or checked an expectation never observed: the failed step's
+        # own error decides, whatever else is in the logs (a first-party 5xx elsewhere does not make it a defect).
+        return base.value, 0.85
+    # A failed assertion accompanied by first-party server errors is most likely an application defect.
+    if server_errors and base in (ErrorType.ASSERTION, ErrorType.TIMEOUT):
         return ErrorType.APPLICATION.value, 0.8
     if base == ErrorType.ASSERTION:
         return base.value, 0.8
@@ -112,7 +121,8 @@ def normalize(raw: dict[str, Any], *, priority: str, category: str, requires_aut
         )
         raw["error_type"] = raw.get("error_type") or et
         raw["confidence"] = conf
-        raw["severity"] = severity_for(priority, status, raw["error_type"], category)
+        raw["severity"] = "" if raw.get("failure_kind") in _NO_SEVERITY_KINDS else \
+            severity_for(priority, status, raw["error_type"], category)
         raw["failure_signature"] = failure_signature(raw["error_type"], raw.get("error_message", ""), raw.get("url", ""),
                                                      raw.get("network_failures", []))
     else:

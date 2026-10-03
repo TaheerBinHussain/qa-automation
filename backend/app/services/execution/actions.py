@@ -125,34 +125,58 @@ def describe_locator(loc: Locator) -> str:
     return f"{loc.strategy}={loc.value!r}"
 
 
+async def _first_visible(loc: PWLocator, limit: int = 10) -> tuple[PWLocator | None, int]:
+    """(first visible match, number of matches). A hidden twin (e.g. a modal's copy of a field) is never chosen."""
+    try:
+        n = await loc.count()
+    except Exception:
+        return None, 0
+    for i in range(min(n, limit)):
+        try:
+            if await loc.nth(i).is_visible():
+                return loc.nth(i), n
+        except Exception:
+            continue
+    return None, n
+
+
 async def resolve_locator(page: Page, step: TestStep, timeout_ms: int, *, state: str = "attached") -> tuple[PWLocator, dict]:
-    """Try the primary locator and fallbacks; return the first that matches plus metadata on what was used."""
+    """Try the primary locator and fallbacks; return the first match plus metadata on what was used.
+
+    With state="visible" (interactions and visibility checks) only a visible match is accepted: the first DOM
+    match is often a hidden copy (a quick-view modal's form, the closed mobile menu), which would time out."""
     candidates = [step.locator] + list(step.fallback_locators)
     candidates = [c for c in candidates if c is not None]
     built = [build_locator(page, c) for c in candidates]
-    # Fast path: something already present.
-    for c, b in zip(candidates, built):
-        try:
-            n = await b.count()
-        except Exception:
-            n = 0
-        if n:
-            return b.first, {"used": describe_locator(c), "fallback": c is not candidates[0], "matches": n,
-                             "element_ref": c.element_ref}
-    combined = built[0]
-    for b in built[1:]:
-        combined = combined.or_(b)
-    try:
-        await combined.first.wait_for(state=state, timeout=timeout_ms)  # type: ignore[arg-type]
-    except Exception as exc:
-        tried = ", ".join(describe_locator(c) for c in candidates)
-        raise StepFailure(f"Element not found: {tried}", kind="locator") from exc
-    for c, b in zip(candidates, built):
-        n = await b.count()
-        if n:
-            return b.first, {"used": describe_locator(c), "fallback": c is not candidates[0], "matches": n,
-                             "element_ref": c.element_ref}
-    raise StepFailure("Element disappeared while resolving locator", kind="locator")
+
+    def meta(c: Locator, n: int) -> dict:
+        return {"used": describe_locator(c), "fallback": c is not candidates[0], "matches": n, "element_ref": c.element_ref}
+
+    deadline = time.monotonic() + timeout_ms / 1000
+    hidden_matches = 0
+    while True:
+        hidden_matches = 0
+        for c, b in zip(candidates, built):
+            if state == "visible":
+                el, n = await _first_visible(b)
+                if el is not None:
+                    return el, meta(c, n)
+                hidden_matches += n
+            else:
+                try:
+                    n = await b.count()
+                except Exception:
+                    n = 0
+                if n:
+                    return b.first, meta(c, n)
+        if time.monotonic() >= deadline:
+            break
+        await page.wait_for_timeout(200)
+    tried = ", ".join(describe_locator(c) for c in candidates)
+    if hidden_matches:
+        raise StepFailure(f"Element not visible: {tried} matched {hidden_matches} element(s), none of them shown to users",
+                          kind="locator", details={"reason": "not_visible"})
+    raise StepFailure(f"Element not found: {tried}", kind="locator", details={"reason": "not_found"})
 
 
 def _match_text(expected: str, actual: str) -> bool:
@@ -340,6 +364,8 @@ async def execute_step(ctx: StepContext, step: TestStep) -> dict:
             raise StepFailure(f"Expected {value} matching elements", kind="assertion", actual=str(await target.count())) from exc
         return meta
 
+    if a in INTERACTIONS or a in ("assert_visible", "assert_in_viewport", "assert_validation_message"):
+        state = "visible"
     el, used = await resolve_locator(page, step, timeout, state=state)
     meta["locator"] = used
     if a == "assert_in_viewport":
@@ -349,6 +375,8 @@ async def execute_step(ctx: StepContext, step: TestStep) -> dict:
             raise StepFailure(msg, kind="assertion", actual=msg, details=details)
         return meta
     try:
+        if a in INTERACTIONS:
+            await _actionable(page, el, a, timeout)
         if a == "click":
             await el.click(timeout=timeout)
             try:
@@ -407,7 +435,14 @@ async def execute_step(ctx: StepContext, step: TestStep) -> dict:
             await expect(el).to_be_checked(timeout=timeout)
         elif a == "assert_attribute":
             name, _, expected = (value or "").partition("=")
-            await expect(el).to_have_attribute(name.strip(), re.compile(re.escape(expected.strip())), timeout=timeout)
+            expected = expected.strip()
+            if not expected:
+                # "name" alone: the attribute must be present and non-empty (never an empty pattern that matches anything).
+                await expect(el).to_have_attribute(name.strip(), re.compile(r"\S"), timeout=timeout)
+            elif len(expected) > 2 and expected.startswith("/") and expected.endswith("/"):
+                await expect(el).to_have_attribute(name.strip(), re.compile(expected[1:-1]), timeout=timeout)
+            else:
+                await expect(el).to_have_attribute(name.strip(), re.compile(re.escape(expected)), timeout=timeout)
         elif a == "assert_validation_message":
             await _assert_validation(page, el, value, timeout)
         else:  # pragma: no cover - guarded by schema
@@ -425,6 +460,10 @@ async def execute_step(ctx: StepContext, step: TestStep) -> dict:
         raise StepFailure(readable or _first_line(exc) or f"Assertion failed: {a}", kind="assertion", actual=actual) from exc
     except Exception as exc:
         msg = _first_line(exc)
+        if a in INTERACTIONS:
+            # The element was found but could not be operated: a test (or overlay) problem, not a site defect.
+            reason, why = diagnose_action_failure(str(exc))
+            raise StepFailure(f"{a} failed: {why}", kind="locator", details={"reason": reason, "log": _call_log(exc)}) from exc
         kind = "timeout" if "Timeout" in msg else "action"
         raise StepFailure(f"{a} failed: {msg}", kind=kind) from exc
     return meta
@@ -537,3 +576,70 @@ def _first_line(exc: BaseException) -> str:
     msg = str(exc).strip()
     lines = [l for l in msg.splitlines() if l.strip() and not l.strip().startswith("=")]
     return (lines[0] if lines else msg)[:500]
+
+
+INTERACTIONS = {"click", "dblclick", "fill", "clear", "type", "select_option", "check", "uncheck", "press", "hover"}
+_INTERCEPT = re.compile(r"<([a-z0-9-]+)([^>]*)>.*?(?:from <[^>]+>.*?)?(?:subtree )?intercepts pointer events", re.I | re.S)
+
+# Overlays that block clicks: dialogs, popups, drawers. Only their close controls are clicked (never "accept" or "buy").
+_DISMISS_JS = r"""() => {
+  const vis = (e) => { const r = e.getBoundingClientRect(); const s = getComputedStyle(e);
+    return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0'; };
+  const blocking = Array.from(document.querySelectorAll('dialog[open], [role=dialog], [aria-modal=true], body *')).filter(e => {
+    const s = getComputedStyle(e); if (!['fixed', 'sticky'].includes(s.position) && !e.matches('dialog[open], [role=dialog], [aria-modal=true]')) return false;
+    const r = e.getBoundingClientRect(); return vis(e) && r.width * r.height > innerWidth * innerHeight * 0.25 && s.pointerEvents !== 'none';
+  }).slice(0, 5);
+  let closed = 0;
+  for (const o of blocking) {
+    const btn = Array.from(o.querySelectorAll('button, [role=button], a')).find(b => vis(b) &&
+      /^(close|dismiss|no,? thanks|not now|x|×|✕|skip)$|\bclose\b/i.test((b.getAttribute('aria-label') || b.textContent || '').trim()));
+    if (btn) { btn.click(); closed++; }
+  }
+  return closed;
+}"""
+
+
+async def dismiss_overlays(page: Page) -> int:
+    """Close blocking popups (newsletter modals, promo dialogs) the way a visitor would. Returns how many were closed."""
+    try:
+        await page.keyboard.press("Escape")
+        closed = await page.evaluate(_DISMISS_JS)
+        if closed:
+            await page.wait_for_timeout(300)
+        return int(closed or 0)
+    except Exception:
+        return 0
+
+
+async def _actionable(page: Page, el: PWLocator, action: str, timeout: int) -> None:
+    """Make sure an overlay is not in the way before acting; one attempt to close it, like a visitor would."""
+    if action in ("fill", "clear", "type", "select_option", "press"):
+        return  # typing does not need a pointer hit
+    try:
+        await el.click(trial=True, timeout=min(timeout, 2500))
+    except Exception as exc:
+        if "intercepts pointer events" in str(exc):
+            await dismiss_overlays(page)
+
+
+def _call_log(exc: BaseException) -> str:
+    text = str(exc)
+    i = text.find("Call log:")
+    return re.sub(r"\s+", " ", text[i:] if i >= 0 else text).strip()[:1500]
+
+
+def diagnose_action_failure(message: str) -> tuple[str, str]:
+    """Why Playwright could not act on a found element, from its call log: (reason code, readable explanation)."""
+    m = _INTERCEPT.search(message)
+    if m:
+        what = m.group(1) + (re.search(r'(id|class)="([^"]+)"', m.group(2)).group(0) if re.search(r'(id|class)="([^"]+)"', m.group(2)) else "")
+        return "covered", f"another element ({what[:80]}) covers it, so a click cannot reach it"
+    if re.search(r"element is not visible|element is outside of the viewport", message):
+        return "not_visible", "the element is not visible to users"
+    if re.search(r"element is not enabled|element is disabled|element is not editable", message):
+        return "disabled", "the element is disabled"
+    if "element is not stable" in message:
+        return "not_stable", "the element keeps moving (animation), so it cannot be clicked reliably"
+    if re.search(r"not an <input>|not an <select>|Element is not an", message):
+        return "wrong_type", "the element cannot take this action (wrong element type)"
+    return "not_actionable", _first_line(Exception(message))

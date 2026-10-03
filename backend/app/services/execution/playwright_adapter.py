@@ -160,6 +160,13 @@ class PlaywrightAdapter(ExecutionAdapter):
                        error_message=f"Invalid test definition: {str(exc)[:400]}",
                        evidence_unavailable_reason="Test was not executed because its definition is invalid")
             return raw
+        uses_credentials = any(CREDENTIAL_PLACEHOLDER.search(str(st.value or "")) for st in steps)
+        if (uses_credentials or test.requires_auth) and ctx.auth is None:
+            raw.update(status=ResultStatus.BLOCKED.value, failure_kind="credentials",
+                       error_message="Not run: this test needs a signed-in user or login credentials, and no test "
+                                     "credentials are configured for this environment",
+                       evidence_unavailable_reason="Test not started because no test credentials are configured")
+            return raw
         uses_session = test.requires_auth and ctx.auth is not None and ctx.auth.auth_type in ("form_login", "storage_state")
         if uses_session and not ctx.auth_storage_state:
             raw.update(status=ResultStatus.BLOCKED.value, failure_kind="auth",
@@ -238,11 +245,15 @@ class PlaywrightAdapter(ExecutionAdapter):
                     if s.screenshot_every_step or meta.get("screenshot"):
                         entry["screenshot"] = await _capture(page, ctx, test, attempt, i + 1)
                 except StepFailure as f:
+                    if step.soft and is_check(step) and f.kind in ("assertion", "locator"):
+                        # The expectation was never observed on the site: a mismatch is unverified, not a defect.
+                        f = StepFailure(f"Unverified expectation (never observed during discovery): {f}", kind="unverified",
+                                        actual=f.actual, details=f.details)
                     entry["status"] = StepStatus.FAILED.value
                     entry["error"] = redact_text(str(f), extra_secrets=secrets)[:2000]
                     if f.details:
                         entry["details"] = f.details
-                    if failure is None:
+                    if failure is None or (failure.kind == "unverified" and f.kind != "unverified"):
                         failure, failed_index = f, i
                     if is_check(step) and f.kind in SOFT_KINDS:
                         # Soft check: record it and keep verifying, so every check in the test case is evaluated.
@@ -320,10 +331,15 @@ class PlaywrightAdapter(ExecutionAdapter):
             if tracing:
                 await _safe(context.tracing.stop())
         else:
+            challenge = await detect_challenge(page) if failure.kind not in ("scope", "environment") else ""
+            if challenge:
+                failure = StepFailure(f"Blocked by {challenge}: automated browsers cannot pass human verification. "
+                                      f"Original step error: {failure}", kind="captcha", actual=challenge)
             first_nav_failed = failed_index == 0 and steps and steps[0].action == "goto"
             environment = failure.kind == "environment" or (
                 failure.kind in ("navigation", "timeout") and is_environment_error(str(failure)))
-            blocked = failure.kind in ("scope",) or (failure.kind in ("navigation",) and first_nav_failed)
+            blocked = failure.kind in ("scope",) or failure.kind in NOT_EVALUATED_KINDS or \
+                (failure.kind in ("navigation",) and first_nav_failed)
             raw["status"] = (ResultStatus.ENVIRONMENT.value if environment else
                              ResultStatus.BLOCKED.value if blocked else ResultStatus.FAILED.value)
             raw["failure_kind"] = failure.kind
@@ -405,7 +421,30 @@ class PlaywrightAdapter(ExecutionAdapter):
 _LOGOUT_RE = re.compile(r"log[\s_-]?out|sign[\s_-]?out|log[\s_-]?off", re.I)
 
 
-SOFT_KINDS = {"assertion", "quality", "application", "locator", "auth"}
+SOFT_KINDS = {"assertion", "quality", "application", "locator", "auth", "unverified"}
+# Outcomes that could not evaluate the product at all (reported BLOCKED, with no severity).
+NOT_EVALUATED_KINDS = {"captcha", "credentials"}
+CREDENTIAL_PLACEHOLDER = re.compile(r"\{\{\s*credential\.", re.I)
+
+_CHALLENGE_JS = r"""() => {
+  const shown = (e) => { const r = e.getBoundingClientRect(); const s = getComputedStyle(e);
+    return r.width > 100 && r.height > 100 && s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0'; };
+  const frame = Array.from(document.querySelectorAll('iframe')).find(f =>
+    /hcaptcha\.com|recaptcha\/(api2|enterprise)\/bframe|challenges\.cloudflare\.com/.test(f.src || '') && shown(f));
+  if (frame) return 'a CAPTCHA challenge (' + new URL(frame.src).hostname + ')';
+  if (/\/challenge\b/.test(location.pathname)) return 'a bot-protection challenge page (' + location.pathname + ')';
+  const text = document.body ? document.body.innerText.slice(0, 5000) : '';
+  if (/verify (that )?you are (a )?human|are you a robot|complete the captcha/i.test(text)) return 'a CAPTCHA prompt';
+  return '';
+}"""
+
+
+async def detect_challenge(page) -> str:
+    """'' or what kind of human-verification step is blocking automation (hCaptcha, reCAPTCHA, Turnstile...)."""
+    try:
+        return await page.evaluate(_CHALLENGE_JS)
+    except Exception:
+        return ""
 
 
 def is_check(step: TestStep) -> bool:
