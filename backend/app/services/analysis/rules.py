@@ -61,6 +61,19 @@ class FailureFacts:
     audit: dict = field(default_factory=dict)
 
 
+def independent_evidence(f: FailureFacts) -> list[str]:
+    """Evidence of a defect that does not come from the test's own expectation: a first-party HTTP error, an uncaught
+    first-party script error, or an audit finding. An AI-written test's failed expectation alone proves nothing."""
+    out = []
+    for n in f.network_failures[:3]:
+        out.append(f"First-party request failed: {n.get('method', '')} {n.get('url', '')} -> {n.get('status') or n.get('error', '')}")
+    for c in f.console_errors[:3]:
+        out.append(f"Uncaught first-party script error: {str(c.get('text', ''))[:200]}")
+    if f.audit or f.failed_action.startswith("audit_"):
+        out.append(f"Audit finding: {f.error_message[:200]}")
+    return out
+
+
 @dataclass
 class Verdict:
     classification: str

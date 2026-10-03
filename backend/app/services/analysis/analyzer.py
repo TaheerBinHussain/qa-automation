@@ -39,6 +39,7 @@ from app.services.analysis.rules import (
     FailureFacts,
     Verdict,
     classify,
+    independent_evidence,
 )
 from app.services.llm.client import LLMUnavailable, cap, get_llm
 from app.services.llm.prompts import FAILURE_ANALYSIS, RUN_ANALYSIS
@@ -281,10 +282,12 @@ def analyze_failures(db: Session, run: TestRun, results: list[TestResult], *, or
     app_map = dr.app_map if dr else {"pages": []}
 
     verdicts: dict[str, Verdict] = {}
+    facts: dict[str, Any] = {}
     clusters: dict[str, list[TestResult]] = defaultdict(list)
     for r in results:
         snap = versions[r.test_case_version_id].snapshot if r.test_case_version_id in versions else None
-        v = classify(facts_for(r, tests[r.test_case_id], steps_by.get(r.id, []), snap))
+        facts[r.id] = facts_for(r, tests[r.test_case_id], steps_by.get(r.id, []), snap)
+        v = classify(facts[r.id])
         verdicts[r.id] = v
         clusters[v.cluster_key].append(r)
 
@@ -322,37 +325,54 @@ def analyze_failures(db: Session, run: TestRun, results: list[TestResult], *, or
             test_actions = test_actions + [a for a in ai.qa_remediation if a not in test_actions]
         reason = ai.root_cause_hypothesis if ai is not None and ai.root_cause_hypothesis else verdict.reason
         if provisional:
-            reason = f"{provisional} {verdict.reason}"
+            reason = f"{provisional} {reason}"
         source = (gen.provider, gen.model, gen.prompt_version) if ai is not None and gen is not None else \
             ("rules", "rule-engine", RULES_VERSION)
+        confirmed_keys, review_keys = [], []
         for m in members:
             mv = verdicts[m.id]
-            details = {"bucket": bucket, "evidence": mv.evidence, "rule_verdict": mv.as_dict(), "ai_status": ai_status,
+            m_cls, m_bucket, m_reason, m_dev, m_test, m_unsure = final_cls, bucket, reason, dev_actions, test_actions, ""
+            if confirmed and tests[m.test_case_id].origin == "ai_generated" and not independent_evidence(facts[m.id]):
+                # An AI-written test that only failed its own expectation is not proof of a defect, whoever says so
+                # (decided per test: a cluster can mix tests with and without independent evidence).
+                m_unsure = (ai_gate := "Written by AI and failed only its own expectation; no first-party HTTP error, "
+                            "uncaught first-party script error or audit finding confirms a defect. A person needs to "
+                            "decide whether the site or the test is wrong.")
+                m_cls, m_bucket, m_reason, m_dev = FC.INCONCLUSIVE.value, BUCKET_REVIEW, f"{ai_gate} {reason}", []
+                m_test = (ai.qa_remediation if ai is not None else []) or \
+                    ["Check the AI-written expectation against the live page; correct the test if it guessed wrong."]
+            (confirmed_keys if m_bucket == BUCKET_DEFECT else review_keys).append(m.test_key)
+            details = {"bucket": m_bucket, "evidence": mv.evidence, "rule_verdict": mv.as_dict(), "ai_status": ai_status,
                        "ai_classification": ai.classification if ai is not None else None,
                        "cluster_size": len(members), "cluster_representative": rep.test_key,
-                       "security_finding": mv.security_finding and confirmed,
-                       "developer_actions": dev_actions, "test_actions": [a.replace(rep.test_key, m.test_key) for a in test_actions],
-                       "uncertainty_reason": ai.uncertainty_reason if ai is not None else
-                       (provisional or ("Needs a person to decide" if bucket == BUCKET_REVIEW else ""))}
+                       "security_finding": mv.security_finding and m_bucket == BUCKET_DEFECT,
+                       "developer_actions": m_dev, "test_actions": [a.replace(rep.test_key, m.test_key) for a in m_test],
+                       "uncertainty_reason": m_unsure or (ai.uncertainty_reason if ai is not None else
+                                                          (provisional or ("Needs a person to decide"
+                                                                           if m_bucket == BUCKET_REVIEW else "")))}
             a = AIAnalysis(
-                run_id=run.id, test_result_id=m.id, scope="failure", test_key=m.test_key, classification=final_cls,
-                summary=no_fix_claims(f"{tests[m.test_case_id].title}: {reason}")[:2000],
+                run_id=run.id, test_result_id=m.id, scope="failure", test_key=m.test_key, classification=m_cls,
+                summary=no_fix_claims(f"{tests[m.test_case_id].title}: {m_reason}")[:2000],
                 expected_vs_actual=f"Expected: {m.expected[:300]} | Actual: {m.actual[:300]}",
-                root_cause_hypothesis=no_fix_claims(reason), evidence_refs=(ai.evidence_refs if ai is not None else mv.evidence)[:20],
+                root_cause_hypothesis=no_fix_claims(m_reason), evidence_refs=(ai.evidence_refs if ai is not None else mv.evidence)[:20],
                 confidence=ai.confidence if ai is not None else mv.confidence,
-                is_uncertain=bucket == BUCKET_REVIEW or (ai is not None and ai.is_uncertain), cluster_key=key,
+                is_uncertain=m_bucket == BUCKET_REVIEW or (ai is not None and ai.is_uncertain), cluster_key=key,
                 details=redact_obj(details), provider=source[0][:40], model=source[1][:120], prompt_version=source[2],
                 generation_id=gen.id if gen is not None else None)
             db.add(a)
             analyses.append(a)
         db.flush()
         prio = _prio_for(max((m.severity for m in members), key=lambda s: _SEV_RANK.get(s, 0), default=""))
-        keys = [m.test_key for m in members]
+        if confirmed and review_keys:  # AI-written tests held back from 'confirmed' by the gate above
+            test_actions = ["Check the AI-written expectation against the live page; correct the test if it guessed wrong."]
+            if not confirmed_keys:
+                dev_actions = []
         for item in dev_actions[:5]:
             db.add(Recommendation(run_id=run.id, analysis_id=analyses[-1].id, audience="developer", title=no_fix_claims(item)[:500],
                                   detail=f"Confirmed by: {'; '.join(verdict.evidence[:2])}"[:2000], priority=prio,
-                                  related_test_keys=keys, ai_inferred=ai is not None and bool(ai.developer_remediation)))
+                                  related_test_keys=confirmed_keys, ai_inferred=ai is not None and bool(ai.developer_remediation)))
         for item in test_actions[:3]:
+            keys = review_keys if confirmed else [m.test_key for m in members]
             db.add(Recommendation(run_id=run.id, analysis_id=analyses[-1].id, audience="test", title=item[:500],
                                   detail=f"Applies to {len(keys)} test case(s)" if len(keys) > 1 else "",
                                   priority="medium" if bucket != BUCKET_REVIEW else "high", related_test_keys=keys,

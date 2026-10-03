@@ -89,6 +89,10 @@ class Settings(BaseSettings):
     llm_cache_ttl_hours: int = 168
     # Max distinct failure clusters explained by AI per analysis job. 0 = unlimited.
     max_ai_failure_analyses: int = 0
+    # Screenshots sent to the model are shrunk to fit this box (px) and sent at OpenAI's "low" detail, which bills a
+    # fixed ~2.8k tokens per image on gpt-4o-mini instead of ~40k for a full-size page. "auto"/"high" for more detail.
+    llm_image_max_px: int = 768
+    llm_image_detail: str = "low"
     # USD per 1M tokens, for cost logging: JSON {"model": [input, output]}; merged over the built-in table.
     llm_prices: str = ""
 

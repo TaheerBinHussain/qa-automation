@@ -744,3 +744,49 @@ def test_ai_spend_per_run_pays_for_generation_once(client, app_map):
         first, second = run_budget(db, project, db.get(TestRun, run_ids[0])), run_budget(db, project, db.get(TestRun, run_ids[1]))
         assert first.spent_usd == pytest.approx(0.053) and first.limit_usd == 0.25
         assert second.spent_usd == pytest.approx(0.002)  # the generation was paid by the first run
+
+
+def test_ai_cannot_confirm_a_defect_in_an_ai_written_test_without_independent_evidence(client, app_map, monkeypatch):
+    """RUN-2026-000026: gpt-4o-mini confirmed three 'defects' that were the AI-written tests' own wrong expectations."""
+    from app.db.session import SessionLocal
+    from app.models import TestCase, TestResult, TestRun
+    from app.services.analysis.analyzer import analyze_failures
+
+    says_defect = FakeLLM({"summary": "Cart counter not updated", "classification": "application_defect",
+                           "root_cause_hypothesis": "The cart update logic is broken", "evidence_refs": ["page: /", "actual: Cart"],
+                           "developer_remediation": ["Fix the cart"], "qa_remediation": [], "confidence": 0.8,
+                           "is_uncertain": False})
+    monkeypatch.setattr("app.services.analysis.analyzer.get_llm", lambda: says_defect)
+    monkeypatch.setattr("app.services.llm.records.get_llm", lambda: says_defect)
+    h, pid, target, env, dr_id, org_id = _seed_project_with_map(client, app_map)
+    ids = []
+    for title in ("Cart counter updates", "Add to cart request succeeds"):
+        r = client.post(f"/api/v1/projects/{pid}/tests", headers=h, json={
+            "title": title, "expected_result": "Counter shows 1", "steps": [{"action": "goto", "value": "/"},
+                                                                         {"action": "assert_text", "value": "Basket 1"}]})
+        assert r.status_code == 201, r.text
+        ids.append(r.json()["id"])
+        assert client.post(f"/api/v1/tests/{ids[-1]}/approve", headers=h).status_code == 200
+    run_id = client.post(f"/api/v1/projects/{pid}/runs", headers=h, json={}).json()["id"]
+    now = datetime.now(timezone.utc)
+    with SessionLocal() as db:
+        for i in ids:
+            db.get(TestCase, i).origin = "ai_generated"
+        run = db.get(TestRun, run_id)
+        results = []
+        for n, p in enumerate(run.config["tests"]):
+            r = TestResult(run_id=run.id, test_case_id=p["test_case_id"], test_case_version_id=p["version_id"],
+                           test_key=p["test_key"], test_version=1, status="FAILED", error_type="Assertion",
+                           error_message=f"Expected page to contain '{('Basket count', 'Order total')[n]}'", expected="Counter shows 1", actual="Cart",
+                           failure_signature=f"sig-{n}", started_at=now, finished_at=now, finalized=True,
+                           network_failures=[{"method": "POST", "url": "http://localhost:8088/cart/add.js", "status": 500}] if n else [])
+            db.add(r)
+            results.append(r)
+        db.flush()
+        out = {a.test_key: a for a in analyze_failures(db, run, results, org_id=org_id, job_id=None)}
+        own_only, with_http = out[results[0].test_key], out[results[1].test_key]
+        assert own_only.details["bucket"] == "needs_review" and own_only.details["ai_classification"] == "application_defect"
+        assert "Written by AI and failed only its own expectation" in own_only.root_cause_hypothesis
+        assert own_only.details["developer_actions"] == []
+        assert with_http.details["bucket"] == "application_defect"  # a first-party 500 is evidence of its own
+        db.rollback()

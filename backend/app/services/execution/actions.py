@@ -184,10 +184,19 @@ async def resolve_locator(page: Page, step: TestStep, timeout_ms: int, *, state:
     raise StepFailure(f"Element not found: {tried}", kind="locator", details={"reason": "not_found"})
 
 
+_FOLD = str.maketrans({"’": "'", "‘": "'", "–": "-", "—": "-", "“": '"', "”": '"', "\u00a0": " "})
+
+
+def normalize_text(s: str) -> str:
+    """Case, curly quotes, dashes and whitespace folded: the same comparison the validator uses when it decides
+    whether expected text was observed (a price on its own line still matches "Regular price $55.96")."""
+    return re.sub(r"\s+", " ", (s or "").translate(_FOLD).lower()).strip()
+
+
 def _match_text(expected: str, actual: str) -> bool:
     if len(expected) > 2 and expected.startswith("/") and expected.endswith("/"):
         return re.search(expected[1:-1], actual, re.I | re.S) is not None
-    return expected.strip().lower() in actual.lower()
+    return normalize_text(expected) in normalize_text(actual)
 
 
 @dataclass

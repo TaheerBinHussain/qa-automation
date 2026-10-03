@@ -46,11 +46,12 @@ def _price(model: str) -> tuple[float, float] | None:
 
 
 def worst_case_cost(model: str, prompt_chars: int, max_tokens: int, has_image: bool = False) -> float | None:
-    """Upper bound of one call: ~3 characters per token for JSON prompts, an image allowance, all output tokens used."""
+    """Upper bound of one call: ~3 characters per token for JSON prompts, an image allowance (a low-detail image is
+    ~2.8k tokens on gpt-4o-mini), all output tokens used."""
     p = _price(model)
     if p is None:
         return None
-    tokens_in = prompt_chars // 3 + (1500 if has_image else 0)
+    tokens_in = prompt_chars // 3 + (3000 if has_image else 0)
     return tokens_in / 1e6 * p[0] + max_tokens / 1e6 * p[1]
 
 

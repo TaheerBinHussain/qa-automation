@@ -97,6 +97,28 @@ class LLMResponse:
         return 0.0 if self.cached else cost_usd(self.model, self.tokens_in, self.tokens_out, self.tokens_cached)
 
 
+def shrink_image(png: bytes, max_px: int | None = None) -> tuple[bytes, str]:
+    """Screenshot as sent to the model: the top of a tall page (at most twice as tall as wide), shrunk to fit
+    max_px x max_px, as JPEG. Returns the original PNG if it cannot be decoded."""
+    max_px = max_px or settings.llm_image_max_px
+    try:
+        from io import BytesIO
+
+        from PIL import Image
+
+        im = Image.open(BytesIO(png))
+        im.load()
+    except Exception:
+        return png, "image/png"
+    w, h = im.size
+    if h > 2 * w:
+        im = im.crop((0, 0, w, 2 * w))
+    im.thumbnail((max_px, max_px))
+    out = BytesIO()
+    im.convert("RGB").save(out, "JPEG", quality=70, optimize=True)
+    return out.getvalue(), "image/jpeg"
+
+
 def _extract_json(text: str) -> dict[str, Any]:
     text = text.strip()
     fence = re.search(r"```(?:json)?\s*(.*?)```", text, re.S)
@@ -151,10 +173,11 @@ class LLMClient:
         user = redact_text(user)
         model = self.vision_model if (image_png is not None and self.vision_model) else self.model
         if image_png is not None:
-            content: Any = [
-                {"type": "text", "text": user},
-                {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(image_png).decode()}},
-            ]
+            img, mime = shrink_image(image_png)
+            image_url: dict[str, Any] = {"url": f"data:{mime};base64," + base64.b64encode(img).decode()}
+            if settings.llm_image_detail:
+                image_url["detail"] = settings.llm_image_detail
+            content: Any = [{"type": "text", "text": user}, {"type": "image_url", "image_url": image_url}]
         else:
             content = user
         messages = [{"role": "system", "content": system}, {"role": "user", "content": content}]

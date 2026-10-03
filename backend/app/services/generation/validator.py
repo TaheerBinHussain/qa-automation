@@ -22,7 +22,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import parse_qsl, urljoin, urlparse
+from urllib.parse import unquote_plus, parse_qsl, urljoin, urlparse
 
 from app.services.scope import Scope
 
@@ -94,6 +94,12 @@ def _norm_text(s: Any) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
+def _norm_url(u: Any) -> str:
+    """A URL or URL fragment compared the way a 'URL contains' check reads it: decoded, lower-case, no origin."""
+    u = unquote_plus(str(u or "")).strip().lower()
+    return re.sub(r"^[a-z][a-z0-9+.-]*://[^/]+", "", u)
+
+
 def _path(url_or_route: str) -> str:
     p = urlparse(url_or_route or "").path or "/"
     return p.rstrip("/") or "/"
@@ -113,6 +119,19 @@ class MapIndex:
     global_of_form: dict[str, str] = field(default_factory=dict)  # form_key -> global_key
     # (form_key, field name) the browser accepted empty during discovery's validation probe.
     empty_accepted: set[tuple[str, str]] = field(default_factory=set)
+    observed_urls: str = ""  # every page URL, route and link href discovery saw (normalized, " | "-joined)
+    page_changes: dict[str, str] = field(default_factory=dict)  # page_key -> texts that appeared after interactions
+
+    def observed_in_element(self, text: str, el: dict) -> bool:
+        """Expected text checked inside one element: only that element's own text counts (a cart link observed
+        as 'Cart' never showed '1'), plus text discovery saw appear on its page after an interaction."""
+        t = _norm_text(text).strip("'\"")
+        own = _norm_text(" | ".join(str(el.get(k) or "") for k in ("accessible_name", "text", "label", "placeholder")))
+        return bool(t) and (t in own or t in self.page_changes.get(el.get("_page", ""), ""))
+
+    def url_observed(self, value: str) -> bool:
+        v = _norm_url(value)
+        return bool(v) and v in self.observed_urls
 
     def is_protected(self, path: str) -> bool:
         path = _path(path)
@@ -160,7 +179,15 @@ def build_index(app_map: dict) -> MapIndex:
     protected: set[str] = set()
     global_of_form: dict[str, str] = {}
     empty_accepted: set[tuple[str, str]] = set()
+    urls: list[str] = []
+    changes: dict[str, str] = {}
     for p in app_map.get("pages", []):
+        urls += [p.get("url", ""), p.get("route", "")] + [e.get("href", "") for e in p.get("elements", [])]
+        urls += [l.get("href", "") if isinstance(l, dict) else str(l) for l in p.get("links", []) or []]
+        changes[p.get("page_key", "")] = _norm_text(" | ".join(
+            [c.get("after", "") for st in p.get("states", []) or [] for c in st.get("changes", [])] +
+            [n for st in p.get("states", []) or [] for n in st.get("revealed_names", [])] +
+            [str(v) for st in p.get("states", []) or [] for v in (st.get("count_changes") or {}).values()]))
         for f in p.get("forms", []):
             if f.get("global_key"):
                 global_of_form[f["form_key"]] = f["global_key"]
@@ -197,7 +224,8 @@ def build_index(app_map: dict) -> MapIndex:
     return MapIndex(by_key=by_key, by_locator=by_locator, pages_by_path=pages_by_path,
                     observed_text=_norm_text(" | ".join(t for t in texts if t)), hidden_text=hidden,
                     page_names=sorted(names.items(), key=lambda kv: -len(kv[0])), protected_paths=protected,
-                    global_of_form=global_of_form, empty_accepted=empty_accepted)
+                    global_of_form=global_of_form, empty_accepted=empty_accepted,
+                    observed_urls=" | ".join(_norm_url(u) for u in urls if u), page_changes=changes)
 
 
 # Kept for callers that index once per job.
@@ -648,6 +676,22 @@ def _check_expectation(s: dict, i: int, current: dict | None, idx: MapIndex, rep
         s["soft"] = True
         inferred.append(f"Step {i}: expected text {unobserved[0][:60]!r} was never observed on the site; "
                         "checked as a soft expectation (a mismatch means unverified, not a defect)")
+        return
+    el = idx.by_key.get(loc.get("element_ref") or "")
+    if action == "assert_text" and value and el is not None and "{{" not in str(value) \
+            and not str(value).startswith("/") and not idx.observed_in_element(str(value), el):
+        # Seen somewhere on the site is not seen in this element: '1' appears on many pages, never in the cart link.
+        s["soft"] = True
+        inferred.append(f"Step {i}: expected text {str(value)[:60]!r} was never observed in "
+                        f"'{(el.get('accessible_name') or el['element_key'])[:40]}'; checked as a soft expectation "
+                        "(a mismatch means unverified, not a defect)")
+        return
+    if action == "assert_url" and value and "{{" not in str(value) and not s.get("soft") and \
+            not (str(value).startswith("/") and str(value).endswith("/") and len(str(value)) > 2) and \
+            not idx.url_observed(str(value)):
+        s["soft"] = True
+        inferred.append(f"Step {i}: expected URL {str(value)[:80]!r} was never observed during discovery (e.g. a guessed "
+                        "query-string format); checked as a soft expectation (a mismatch means unverified, not a defect)")
 
 
 def _check_auth(spec: dict, steps: list[dict], claim: str, pages_visited: list[dict], visited: list[str], idx: MapIndex,
