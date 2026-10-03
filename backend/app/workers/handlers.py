@@ -51,13 +51,13 @@ from app.services.credentials import build_auth_config, get_session_state
 from app.services.discovery.crawler import DiscoveryConfig, discover
 from app.services.execution.adapter import ExecutableTest, ExecutionContext, ExecutionSettings, get_adapter
 from app.services.generation.generator import analyze_discovery, generate_tests
-from app.services.generation.validator import PRIORITY_ORDER, dedupe, validate_test
+from app.services.generation.validator import PRIORITY_ORDER, cap_per_condition, dedupe, scenario_key, validate_test
 from app.services.inputs.openapi import generate_api_tests
 from app.services.llm.client import cap
 from app.services.reports.builder import build_report_data, render_pdf
 from app.services.scope import Scope
 from app.services.storage import get_storage
-from app.services.test_cases import create_test_case, existing_hashes
+from app.services.test_cases import condition_for, create_test_case, existing_hashes
 from app.services.usage import record_usage
 from app.services.webhooks import emit
 
@@ -307,11 +307,22 @@ def handle_validation(db: Session, job: Job) -> dict:
     # Preference for dedup: higher confidence first, then priority.
     validated.sort(key=lambda v: (-v[2].confidence, PRIORITY_ORDER.get(v[2].priority, 2)))
     ex_hash, ex_titles = existing_hashes(db, project.id)
-    dups = dedupe([(v[0], v[2]) for v in validated], ex_hash, ex_titles)
+    existing = list(db.scalars(select(TestCase).where(TestCase.project_id == project.id, TestCase.deleted_at.is_(None))))
+    ex_scenarios = {scenario_key({"category": t.category}, t.steps or [], indexes): t.test_key for t in existing}
+    dups = dedupe([(v[0], v[2]) for v in validated], ex_hash, ex_titles, ex_scenarios)
+    # Keep the suite proportionate: at most N test cases per test condition (existing ones included).
+    limit = int(project.settings.get("max_tests_per_condition", 8))
+    ex_counts: dict[str, int] = {}
+    for t in existing:
+        ex_counts[t.test_condition] = ex_counts.get(t.test_condition, 0) + 1
+    ordered = sorted((v for v in validated if v[0] not in dups),
+                     key=lambda v: (PRIORITY_ORDER.get(v[2].priority, 2), -v[2].confidence))
+    capped = cap_per_condition([(v[0], v[1].get("test_condition") or condition_for(v[1]), v[2]) for v in ordered], limit,
+                               ex_counts)
     conflicts_by_title: dict[str, list] = {}
     for c in payload.get("conflicts", []):
         conflicts_by_title.setdefault(c.get("test_title", ""), []).append(c)
-    created, duplicates, blocked = [], [], 0
+    created, duplicates, blocked, over_cap = [], [], 0, []
     tmp_to_key: dict[str, str] = {}
     from app.models import AIGeneration
 
@@ -319,6 +330,10 @@ def handle_validation(db: Session, job: Job) -> dict:
         if tid in dups:
             dup_of = dups[tid]
             duplicates.append({"title": spec["title"], "duplicate_of": tmp_to_key.get(dup_of, dup_of), "origin": origin})
+            continue
+        if tid in capped:
+            over_cap.append({"title": spec["title"], "test_condition": spec.get("test_condition") or condition_for(spec),
+                             "origin": origin})
             continue
         spec["conflicts"] = spec.get("conflicts", []) + conflicts_by_title.get(spec["title"], [])
         gen = db.get(AIGeneration, gen_id) if gen_id else None
@@ -329,8 +344,9 @@ def handle_validation(db: Session, job: Job) -> dict:
         created.append(tc.test_key)
         blocked += int(rep.blocking)
     audit(db, action="tests.validated", org_id=project.org_id, project_id=project.id, entity_type="job", entity_id=job.id,
-          details={"created": len(created), "duplicates": len(duplicates), "blocking_issues": blocked})
-    out = {"created": created, "duplicates": duplicates, "blocking_issues": blocked,
+          details={"created": len(created), "duplicates": len(duplicates), "over_condition_cap": len(over_cap),
+                   "blocking_issues": blocked})
+    out = {"created": created, "duplicates": duplicates, "over_condition_cap": over_cap[:100], "blocking_issues": blocked,
            "conflicts": payload.get("conflicts", [])[:50], "rejected": payload.get("rejected", [])[:50],
            "coverage_notes": payload.get("coverage_notes", [])[:20], "assumptions": payload.get("assumptions", [])[:20]}
     job.output = out

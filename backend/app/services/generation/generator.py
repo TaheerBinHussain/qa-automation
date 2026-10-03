@@ -50,8 +50,12 @@ class GenerationOutcome:
     llm_error: str = ""
 
 
-def compact_page(p: dict) -> dict:
-    """Page view for the LLM: everything needed to write executable tests. The size caps apply only in compact mode."""
+def compact_page(p: dict, global_first: dict[str, str] | None = None) -> dict:
+    """Page view for the LLM: everything needed to write executable tests. The size caps apply only in compact mode.
+
+    Only what visitors can see is included (hidden headings and closed popups are not). A form repeated on every page
+    (footer newsletter) is shown only on the first page it was seen on, so it is tested once."""
+    global_first = global_first or {}
     def el_view(e: dict) -> dict:
         loc = next((l for l in e.get("locators", []) if l["strategy"] not in ("css", "xpath")), None) or \
             (e.get("locators") or [{}])[0]
@@ -73,13 +77,19 @@ def compact_page(p: dict) -> dict:
 
     forms = []
     for f in p.get("forms", []):
-        forms.append({"k": f["form_key"], "fields": f.get("fields", []), "submit": f.get("submit_element_key"),
+        g = f.get("global_key")
+        if g and global_first.get(g) not in (None, p["page_key"]):
+            continue
+        forms.append({"k": f["form_key"], "purpose": f.get("purpose", "other"), "region": f.get("region", ""),
+                      **({"global": g} if g else {}), "fields": f.get("fields", []), "submit": f.get("submit_element_key"),
                       "destructive": f.get("is_destructive", False), "novalidate": f.get("novalidate", False),
                       "validation_observed": cap([{"field": v["name"], "msgs": cap([pr["message"] for pr in v["probes"]
                                                                  if pr.get("message") and not pr["message"].startswith("Browser truncates")], 2)}
                                               for v in f.get("validation_observed", [])], 8)})
+    hidden_global = {k for f in p.get("forms", []) if f.get("global_key") and global_first.get(f["global_key"]) not in
+                     (None, p["page_key"]) for k in f.get("fields", []) + [f.get("submit_element_key")]}
     els = [el_view(e) | ({"revealed_by": e["revealed_by"]} if e.get("revealed_by") else {})
-           for e in p.get("elements", []) if e.get("visible", True) or e.get("revealed_by")]
+           for e in p.get("elements", []) if (e.get("visible", True) or e.get("revealed_by")) and e["element_key"] not in hidden_global]
     # Keep distinct names only (37 identical product buttons add nothing).
     seen_names: set = set()
     uniq_els = []
@@ -143,12 +153,12 @@ def generation_budget() -> int:
     return settings.llm_context_window_tokens - settings.llm_max_output_tokens - 1000
 
 
-def batch_pages(pages: list[dict]) -> list[list[dict]]:
+def batch_pages(pages: list[dict], global_first: dict[str, str] | None = None) -> list[list[dict]]:
     batches: list[list[dict]] = []
     cur: list[dict] = []
     size = 0
     for p in pages:
-        c = compact_page(p)
+        c = compact_page(p, global_first)
         n = len(json.dumps(c))
         over_budget = settings.llm_compact_context and size + n > BATCH_CHAR_BUDGET
         if cur and (over_budget or len(cur) >= PAGES_PER_BATCH):
@@ -245,7 +255,8 @@ def generate_tests(
 
         seen_tpl: set[str] = set()
         representative = [p for p in pages if not (route_template(p["route"]) in seen_tpl or seen_tpl.add(route_template(p["route"])))]
-        batches = batch_pages(representative)
+        global_first = {g["global_key"]: g["first_page"] for g in app_map.get("global_forms", [])}
+        batches = batch_pages(representative, global_first)
         # Small sites get several focused passes ("lenses") so a one-page site still receives broad, deep coverage.
         lenses = [
             "End-to-end user journeys and core functional behaviour (use the observed states: open, filter, add, update, close).",
@@ -269,6 +280,10 @@ def generate_tests(
                         "overflow) are generated automatically - concentrate on behaviour, not on repeating those audits.",
                 "application": {"start_url": app_map.get("target", {}).get("start_url"),
                                 "authentication_configured": has_credentials,
+                                "platform": app_map.get("platform", ""),
+                                "global_forms": [{"k": g["global_key"], "purpose": g["purpose"], "region": g["region"],
+                                                  "on_pages": g["pages"], "tested_on": g["first_route"]}
+                                                 for g in app_map.get("global_forms", [])],
                                 "journeys": [{"k": j["journey_key"], "name": j["name"], "pages": j["page_refs"]}
                                              for j in cap(app_map.get("journeys", []), 12)]},
                 "pages": batch,

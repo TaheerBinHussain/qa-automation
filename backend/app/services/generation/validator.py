@@ -71,6 +71,7 @@ class ValidationReport:
     priority: str = "P2"
     dedupe_hash: str = ""
     title_key: str = ""
+    scenario_key: str = ""  # same scenario regardless of page (a global form tested on another page is a duplicate)
     # Must be reviewed by a person before it can run: it contradicts observation or cannot act as written.
     needs_review: bool = False
     review_reasons: list[str] = field(default_factory=list)
@@ -109,6 +110,7 @@ class MapIndex:
     hidden_text: dict[str, str]  # page_key -> texts that exist on the page but are not shown
     page_names: list[tuple[str, str]]  # (lower-cased page title, path)
     protected_paths: set[str] = field(default_factory=set)  # observed to need login (incl. login redirects' targets)
+    global_of_form: dict[str, str] = field(default_factory=dict)  # form_key -> global_key
 
     def is_protected(self, path: str) -> bool:
         path = _path(path)
@@ -154,7 +156,11 @@ def build_index(app_map: dict) -> MapIndex:
     hidden: dict[str, str] = {}
     names: dict[str, str] = {}
     protected: set[str] = set()
+    global_of_form: dict[str, str] = {}
     for p in app_map.get("pages", []):
+        for f in p.get("forms", []):
+            if f.get("global_key"):
+                global_of_form[f["form_key"]] = f["global_key"]
         pages_by_path.setdefault(_path(p.get("route", "")), p)
         if p.get("requires_auth"):
             protected.add(_path(p.get("route", "")))
@@ -184,7 +190,8 @@ def build_index(app_map: dict) -> MapIndex:
             texts += [e.get("accessible_name", ""), e.get("text", ""), e.get("label", ""), e.get("placeholder", "")]
     return MapIndex(by_key=by_key, by_locator=by_locator, pages_by_path=pages_by_path,
                     observed_text=_norm_text(" | ".join(t for t in texts if t)), hidden_text=hidden,
-                    page_names=sorted(names.items(), key=lambda kv: -len(kv[0])), protected_paths=protected)
+                    page_names=sorted(names.items(), key=lambda kv: -len(kv[0])), protected_paths=protected,
+                    global_of_form=global_of_form)
 
 
 # Kept for callers that index once per job.
@@ -384,6 +391,7 @@ def validate_test(spec: dict, app_map: dict, scope: Scope, base_url: str, *, ind
     rep.issues += [f"Needs review: {r}" for r in rep.review_reasons]
     rep.dedupe_hash = steps_hash(steps)
     rep.title_key = title_key(spec.get("title", ""))
+    rep.scenario_key = scenario_key(spec, steps, idx)
     spec["steps"] = steps
     spec["tags"] = list(dict.fromkeys(list(spec.get("tags") or []) + rep.tags))
     return spec, rep
@@ -588,22 +596,73 @@ def _check_title_matches_steps(spec: dict, visited: list[str], idx: MapIndex, re
             return
 
 
+def scenario_key(spec: dict, steps: list[dict], idx: MapIndex) -> str:
+    """What the test does, independent of the page it does it on when it only uses a global form.
+
+    The footer newsletter tested on /, /cart and /pages/about-us is one scenario (audit item 10); the same
+    contact-form case with a different invalid value is a different scenario."""
+    def target(loc: dict | None) -> str:
+        if not loc:
+            return ""
+        el = idx.by_key.get(loc.get("element_ref") or "")
+        if el is None:
+            return _loc_key(loc)
+        g = idx.global_of_form.get(el.get("form_key") or "")
+        name = _norm_text(el.get("accessible_name") or el.get("label") or el.get("placeholder"))
+        return f"{g}:{el.get('input_type') or el.get('element_type')}:{name}" if g else f"{el.get('element_type')}:{name}"
+
+    acting = [s for s in steps if s.get("action") in ELEMENT_ACTIONS and s.get("locator")]
+    only_global = bool(acting) and all(target(s.get("locator")).startswith("G-") for s in acting)
+    parts: list[Any] = [spec.get("category", "")]
+    for s in steps:
+        a = s.get("action")
+        if a == "goto":
+            route = re.sub(r"/[^/]*\d[^/]*(?=/|$)", "/{id}", _path(str(s.get("value") or "")))
+            parts.append(["goto", "" if only_global else route])
+        elif a in ("assert_http_ok", "assert_no_console_errors", "wait", "screenshot", "scroll_into_view"):
+            continue  # generic guards and waits do not make a scenario different
+        else:
+            parts.append([a, target(s.get("locator")), _norm_value(s.get("value"))])
+    return hashlib.sha256(json.dumps(parts, default=str).encode()).hexdigest()[:24]
+
+
 def dedupe(items: list[tuple[str, ValidationReport]], existing: dict[str, str] | None = None,
-           existing_titles: dict[str, str] | None = None) -> dict[str, str]:
-    """items: [(temp_id, report)] in preference order. Returns {temp_id: duplicate_of_id}."""
+           existing_titles: dict[str, str] | None = None, existing_scenarios: dict[str, str] | None = None) -> dict[str, str]:
+    """items: [(temp_id, report)] in preference order. Returns {temp_id: duplicate_of_id}.
+
+    Duplicates: identical steps, the same normalized title, or the same scenario (see scenario_key)."""
     seen_hash: dict[str, str] = dict(existing or {})
     seen_title: dict[str, str] = dict(existing_titles or {})
+    seen_scenario: dict[str, str] = dict(existing_scenarios or {})
     dups: dict[str, str] = {}
     for tid, rep in items:
         if rep.dedupe_hash in seen_hash:
             dups[tid] = seen_hash[rep.dedupe_hash]
         elif rep.title_key and rep.title_key in seen_title:
             dups[tid] = seen_title[rep.title_key]
+        elif rep.scenario_key and rep.scenario_key in seen_scenario:
+            dups[tid] = seen_scenario[rep.scenario_key]
         else:
             seen_hash[rep.dedupe_hash] = tid
             if rep.title_key:
                 seen_title[rep.title_key] = tid
+            if rep.scenario_key:
+                seen_scenario[rep.scenario_key] = tid
     return dups
+
+
+def cap_per_condition(items: list[tuple[str, str, ValidationReport]], limit: int,
+                      existing_counts: dict[str, int] | None = None) -> set[str]:
+    """items: [(temp_id, test_condition, report)] in preference order. Returns the ids beyond `limit` per condition
+    (49 email-format tests for one footer field say nothing more than a handful). Existing tests count too."""
+    counts: dict[str, int] = {k.strip().lower(): v for k, v in (existing_counts or {}).items()}
+    over: set[str] = set()
+    for tid, condition, _ in items:
+        key = (condition or "").strip().lower()
+        counts[key] = counts.get(key, 0) + 1
+        if limit > 0 and counts[key] > limit:
+            over.add(tid)
+    return over
 
 
 PRIORITY_ORDER = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}

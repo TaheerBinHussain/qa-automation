@@ -45,7 +45,7 @@ Test data placeholders resolved at execution time (never invent real credentials
 
 TEST_GENERATION = PromptTemplate(
     name="test_generation",
-    version="tg-1.8",
+    version="tg-1.9",
     system=f"""You are a senior QA automation engineer. You design structured, executable web test cases.
 You receive an Application Map (observed pages, elements, forms, validations, journeys) and optional client
 requirements. Output ONLY a JSON object:
@@ -61,7 +61,7 @@ TestCase = {{
   "confidence": 0.0-1.0, "is_destructive": true|false, "requires_auth": true|false (JSON booleans only), "tags": [str],
   "inferred_items": [str]
 }}
-Step = {{"action": str, "description": str, "locator": Locator|null, "value": str|null, "inferred": bool}}
+Step = {{"action": str, "description": str, "locator": Locator|null, "value": str|null, "inferred": bool, "soft": bool}}
 Conflict = {{"requirement_ref": str, "requirement_says": str, "observed_behavior": str, "description": str}}
 {_ACTIONS_DOC}
 Each page may include "states": behaviour observed by clicking controls during discovery
@@ -96,7 +96,18 @@ Rules (mandatory):
 11. Access control means pages that require login (requires_auth=true in the map). Age-verification gates, cookie/consent
     banners, newsletter popups and region selectors are NOT access control: never write security or authorization tests
     about them, never assume content is "protected" by them, and only test them as UI behaviour if observed in "states".
-12. Never assert that a page is protected or redirects to login unless the Application Map marks it requires_auth=true.""",
+12. Never assert that a page is protected or redirects to login unless the Application Map marks it requires_auth=true.
+13. The map contains only what visitors can see. Never assert text or elements that are not in it; if you must check an
+    expected text you did not see (e.g. a confirmation message), set "soft": true on that step and list it in
+    inferred_items: a soft check that fails is reported as unverified, not as a defect.
+14. Copy the locator of the element you use exactly as given (with its element_ref); never invent CSS selectors,
+    test ids or role names. Make each step description name the control the locator targets.
+15. Forms have a "purpose" (newsletter, contact, search, login, ...). Name them by purpose, never by the page they sit
+    on (a footer newsletter on /cart is a newsletter form). A form marked "global" appears on every page: test it
+    only on the page where it is listed, at most once per scenario.
+16. A title must describe exactly what the steps do: if it says "as a signed-in user" the test must log in with
+    {{credential.username}}/{{credential.password}} (only when authentication_configured is true); if it names pages,
+    the steps must open them.""",
 )
 
 DISCOVERY_ANALYSIS = PromptTemplate(

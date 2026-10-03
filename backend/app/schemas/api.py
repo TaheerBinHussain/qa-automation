@@ -123,6 +123,7 @@ class ProjectSettings(BaseModel):
     navigation_timeout_ms: int | None = Field(default=None, ge=1000, le=120000)
     allow_destructive: bool | None = None
     max_tests_per_generation: int | None = Field(default=None, ge=1, le=300)
+    max_tests_per_condition: int | None = Field(default=None, ge=1, le=100)
     auto_analyze: bool | None = None
     auto_report: bool | None = None
     origin_rules: OriginRulesIn | None = None

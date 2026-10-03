@@ -10,7 +10,9 @@ from __future__ import annotations
 import re
 from typing import Any
 
-HEURISTIC_VERSION = "hg-1.1"
+HEURISTIC_VERSION = "hg-1.2"
+FORM_LABELS = {"newsletter": "newsletter signup form", "contact": "contact form", "search": "search", "login": "login",
+               "registration": "registration", "add_to_cart": "add-to-cart form", "filter": "filter controls"}
 
 
 def _primary_and_fallbacks(el: dict) -> tuple[dict, list[dict]]:
@@ -194,18 +196,23 @@ class _Builder:
                 break
 
     def forms(self) -> None:
+        global_first = {g["global_key"]: g["first_page"] for g in self.map.get("global_forms", [])}
         for p in self.representative:
             for form in p.get("forms", []):
+                # A form repeated on every page (footer newsletter, header search) is one feature: test it once,
+                # on the first page it was seen on.
+                if form.get("global_key") and global_first.get(form["global_key"]) not in (None, p["page_key"]):
+                    continue
                 fields = self.form_fields(p, form)
                 submit = self.submit_el(p, form)
-                if not fields:
+                if not fields or form.get("purpose") in ("filter", "add_to_cart"):
                     continue
-                is_login = form.get("has_password") and form.get("password_fields", 0) == 1 and "login" in p["page_kinds"]
+                purpose = form.get("purpose") or ""
+                is_login = purpose == "login" or (not purpose and form.get("has_password") and form.get("password_fields", 0) == 1
+                                                  and "login" in p["page_kinds"])
                 destructive = bool(form.get("is_destructive"))
-                named = next((k for k in ("registration", "search", "contact", "profile", "checkout", "cart", "crud")
-                              if k in p["page_kinds"]), "")
-                label = "login" if is_login else (named if named in ("registration", "search") else
-                                                  (f"{named} form" if named else f"form {form['form_key']}"))
+                # The label comes from the form itself: a footer newsletter on /cart is not a 'cart form' (TC-0095).
+                label = "login" if is_login else FORM_LABELS.get(purpose) or f"form {form['form_key']}"
                 src = {"type": "discovered", "page_refs": [p["page_key"]],
                        "element_refs": [f["element_key"] for f in fields] + ([submit["element_key"]] if submit else [])}
                 auth = p.get("requires_auth", False)
@@ -214,7 +221,8 @@ class _Builder:
                 if is_login:
                     self._login_tests(p, fields, submit, src)
                     continue
-                if "search" in p["page_kinds"] and len(fields) <= 2 and not form.get("has_password"):
+                if (purpose == "search" or (not purpose and "search" in p["page_kinds"])) and len(fields) <= 2 \
+                        and not form.get("has_password"):
                     self._search_tests(p, fields, submit, src, search_term)
                     continue
                 # Happy path
@@ -407,12 +415,22 @@ class _Builder:
                  risk="Confusing or broken login validation.", confidence=0.8)
 
     def _search_term(self) -> str:
+        """A word visitors can see in a product name, so the search has something real to find (never hidden text
+        such as a closed age gate, TC-0083 searched for 'Confirm')."""
+        stop = {"welcome", "about", "products", "product", "search", "contact", "login", "home", "dashboard", "your",
+                "with", "cart", "regular", "price", "sale", "view", "shop", "count"}
         for p in self.pages:
-            for h in p.get("headings", []):
-                words = [w for w in re.findall(r"[A-Za-z]{4,}", h["text"]) if w.lower() not in
-                         {"welcome", "about", "products", "search", "contact", "login", "home", "dashboard", "your", "with"}]
-                if words and "catalog" in p["page_kinds"] and p["route"] != "/":
-                    return words[0]
+            for e in p.get("elements", []):
+                if e.get("element_type") == "link" and "/products/" in (e.get("href") or "") and e.get("visible", True):
+                    words = [w for w in re.findall(r"[A-Za-z]{4,}", _name(e)) if w.lower() not in stop]
+                    if words:
+                        return words[0]
+        for p in self.pages:
+            if "catalog" in p["page_kinds"] and p["route"] != "/":
+                for h in p.get("headings", []):
+                    words = [w for w in re.findall(r"[A-Za-z]{4,}", h["text"]) if w.lower() not in stop]
+                    if words:
+                        return words[0]
         return "test"
 
     def _search_tests(self, p, fields, submit, src, term) -> None:

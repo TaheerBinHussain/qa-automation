@@ -24,6 +24,7 @@ DEFAULT_PROJECT_SETTINGS: dict = {
     "browsers": ["chromium"],
     "viewports": [{"name": "desktop", "width": 1366, "height": 768}],
     "max_tests_per_generation": 40,
+    "max_tests_per_condition": 8,
     "auto_analyze": True,
     "auto_report": True,
 }
