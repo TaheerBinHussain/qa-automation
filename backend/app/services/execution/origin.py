@@ -59,14 +59,14 @@ SHOPIFY = PlatformProfile(
     telemetry=re.compile(
         r"/\.well-known/shopify/monorail/|monorail-edge\.shopifysvc\.com|://[^/]+/api/collect(?:[/?]|$)|"
         r"error-analytics-[a-z-]+\.shopifysvc\.com|/cdn/s/trekkie\.", re.I),
-    runtime=re.compile(r"/cdn/wpm/|/web-pixels@|/wpm@|/cdn/shopifycloud/|/checkouts/internal/|/cdn/s/|/\.well-known/shopify/",
+    runtime=re.compile(r"/cdn/wpm/|/web-pixels[@/]|/wpm@|/cdn/shopifycloud/|/checkouts/internal/|/cdn/s/|/\.well-known/shopify/",
                        re.I),
     hosts=("cdn.shopify.com", "*.shopify.com", "shop.app", "*.shop.app", "*.shopifycloud.com", "*.shopifysvc.com",
            "*.shopifycdn.com"),
     merchant_assets=re.compile(r"cdn\.shopify\.com/s/files/|/cdn/shop/", re.I),
     console=re.compile(r"Suppressed error while exporting metrics|shop_events_listener|portable-wallets|"
                        r"web-pixels-manager|\[shopify", re.I),
-    detect_url=re.compile(r"/cdn/shop/|//cdn\.shopify\.com/|/\.well-known/shopify/|/cdn/wpm/|/web-pixels@", re.I),
+    detect_url=re.compile(r"/cdn/shop/|//cdn\.shopify\.com/|/\.well-known/shopify/|/cdn/wpm/|/web-pixels[@/]", re.I),
     detect_headers=(("x-shopid", re.compile(r".")), ("powered-by", re.compile(r"shopify", re.I)),
                     ("x-shopify-stage", re.compile(r"."))),
 )

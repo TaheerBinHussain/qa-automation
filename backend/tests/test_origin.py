@@ -115,6 +115,12 @@ def test_service_worker_sandbox_error_is_platform(shopify):
     ({"type": "error", "text": "Suppressed error while exporting metrics: TypeError: Failed to fetch at window2.fetch",
       "url": "https://www.zahrun.com/cdn/shopifycloud/shop-js/modules/v2/shop_events_listener.js"}, PLATFORM),
     ({"type": "error", "text": "Provider's accounts list is empty."}, THIRD_PARTY),
+    # Seen on all 25 pages of the 2026-10-03 acceptance discovery: the TikTok pixel failing inside Shopify's
+    # web-pixel worker (/web-pixels/strict/app/...), not the store's own code.
+    ({"type": "pageerror", "text": "Failed to execute 'importScripts' on 'WorkerGlobalScope': The script at "
+                                   "'https://analytics.tiktok.com/i18n/pixel/shopify.js?sdkid=X&lib=ttq' failed to load.",
+      "stack": "NetworkError: Failed to execute 'importScripts'\n    at t.load (https://www.zahrun.com/web-pixels/strict/app/"
+               "web-pixel-404553970@22e92c2ad45662f435e4801458fb78cc.js:1:908)"}, PLATFORM),
     ({"type": "pageerror", "text": "TypeError: e is undefined",
       "stack": "TypeError: e is undefined\n    at t (https://analytics.tiktok.com/i18n/pixel/events.js:2:100)"}, THIRD_PARTY),
     ({"type": "pageerror", "text": "Bugsnag: x",
