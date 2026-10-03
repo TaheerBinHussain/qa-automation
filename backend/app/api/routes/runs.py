@@ -249,7 +249,7 @@ def rerun(run_id: str, body: RerunIn, p: Principal = Depends(get_principal), db:
     project = db.get(Project, parent.project_id)
     finals = db.scalars(select(TestResult).where(TestResult.run_id == parent.id, TestResult.is_final.is_(True))).all()
     if body.mode == "failed":
-        ids = [r.test_case_id for r in finals if r.status in ("FAILED", "BLOCKED")]
+        ids = [r.test_case_id for r in finals if r.status in ("FAILED", "BLOCKED", "ENVIRONMENT")]
     elif body.mode == "selected":
         if not body.test_case_ids:
             raise HTTPException(422, "test_case_ids required for mode=selected")

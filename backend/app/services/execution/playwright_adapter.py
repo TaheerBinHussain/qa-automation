@@ -35,7 +35,7 @@ from app.services.execution.browser import (
     new_isolated_context,
     perform_form_login,
 )
-from app.services.execution.normalizer import normalize
+from app.services.execution.normalizer import is_environment_error, normalize
 from app.services.execution.origin import OriginClassifier, OriginRules
 from app.services.scope import Scope
 
@@ -114,7 +114,7 @@ class PlaywrightAdapter(ExecutionAdapter):
             raw = await self._run_attempt(test, ctx, attempt)
             normalize(raw, priority=test.priority, category=test.category, requires_auth=test.requires_auth)
             retry = (
-                raw["status"] in (ResultStatus.FAILED.value, ResultStatus.BLOCKED.value)
+                raw["status"] in (ResultStatus.FAILED.value, ResultStatus.BLOCKED.value, ResultStatus.ENVIRONMENT.value)
                 and raw.get("error_type") in ctx.settings.retry_on
                 and attempt < max_attempts
                 and not ctx.is_cancelled()
@@ -124,7 +124,11 @@ class PlaywrightAdapter(ExecutionAdapter):
             if not retry:
                 return
             attempt += 1
-            await asyncio.sleep(min(2 * attempt, 6))
+            # Rate limiting and bot protection need time to cool down; other transient failures retry quickly.
+            if raw["status"] == ResultStatus.ENVIRONMENT.value:
+                await asyncio.sleep(min(10 * attempt, 30))
+            else:
+                await asyncio.sleep(min(2 * attempt, 6))
 
     async def _run_attempt(self, test: ExecutableTest, ctx: ExecutionContext, attempt: int) -> dict[str, Any]:
         s = ctx.settings
@@ -301,8 +305,11 @@ class PlaywrightAdapter(ExecutionAdapter):
                 await _safe(context.tracing.stop())
         else:
             first_nav_failed = failed_index == 0 and steps and steps[0].action == "goto"
+            environment = failure.kind == "environment" or (
+                failure.kind in ("navigation", "timeout") and is_environment_error(str(failure)))
             blocked = failure.kind in ("scope",) or (failure.kind in ("navigation",) and first_nav_failed)
-            raw["status"] = ResultStatus.BLOCKED.value if blocked else ResultStatus.FAILED.value
+            raw["status"] = (ResultStatus.ENVIRONMENT.value if environment else
+                             ResultStatus.BLOCKED.value if blocked else ResultStatus.FAILED.value)
             raw["failure_kind"] = failure.kind
             raw["failed_step_index"] = (failed_index or 0) + 1
             raw["failed_action"] = steps[failed_index or 0].action if steps else ""

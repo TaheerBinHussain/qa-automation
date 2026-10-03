@@ -65,7 +65,8 @@ def is_test_issue(r: dict) -> bool:
 def quality_score(finals: list[dict]) -> dict:
     """Weighted pass rate (priority-weighted) minus a penalty per failure severity. 0-100 with a letter grade.
     Test-design failures (see is_test_issue) are excluded: they say nothing about product quality."""
-    counted = [r for r in finals if r["status"] != "SKIPPED" and not is_test_issue(r)]
+    # Skipped and environment outcomes (rate limiting, bot protection) say nothing about product quality.
+    counted = [r for r in finals if r["status"] not in ("SKIPPED", "ENVIRONMENT") and not is_test_issue(r)]
     if not counted:
         return {"score": None, "grade": "–", "basis": "No tests were executed."}
     total_w = sum(PRIORITY_WEIGHT.get(r["priority"], 2) for r in counted)

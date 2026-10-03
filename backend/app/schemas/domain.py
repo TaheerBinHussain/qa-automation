@@ -267,7 +267,7 @@ class ExecutionResult(BaseModel):
     run_id: str
     test_id: str
     test_version: int
-    status: Literal["PASSED", "FAILED", "BLOCKED", "SKIPPED"]
+    status: Literal["PASSED", "FAILED", "BLOCKED", "SKIPPED", "ENVIRONMENT"]
     duration_ms: int
     failed_step: str = ""
     expected: str = ""

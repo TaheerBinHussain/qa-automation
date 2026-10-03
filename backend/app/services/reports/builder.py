@@ -268,6 +268,8 @@ def build_report_data(db: Session, run: TestRun) -> dict:
         "result_summary": {
             "total": total, "passed": status_count.get("PASSED", 0), "failed": status_count.get("FAILED", 0),
             "blocked": status_count.get("BLOCKED", 0), "skipped": status_count.get("SKIPPED", 0),
+            "environment": status_count.get("ENVIRONMENT", 0),
+            "environment_pct": _pct(status_count.get("ENVIRONMENT", 0), total),
             "passed_pct": _pct(status_count.get("PASSED", 0), total), "failed_pct": _pct(status_count.get("FAILED", 0), total),
             "blocked_pct": _pct(status_count.get("BLOCKED", 0), total), "skipped_pct": _pct(status_count.get("SKIPPED", 0), total),
             "error_pct": _pct(status_count.get("FAILED", 0) + status_count.get("BLOCKED", 0), total),

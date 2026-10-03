@@ -102,7 +102,7 @@ const STATUS_TONE: Record<string, [string, string]> = {
   PASSED: ["good", "✓"], passed: ["good", "✓"], completed: ["good", "✓"], SUCCEEDED: ["good", "✓"], approved: ["good", "✓"], ready: ["good", "✓"], processed: ["good", "✓"],
   FAILED: ["bad", "✕"], failed: ["bad", "✕"], rejected: ["bad", "✕"],
   BLOCKED: ["warn", "!"], blocked: ["warn", "!"], partial: ["warn", "!"], RETRYING: ["warn", "↻"], cancelling: ["warn", "…"], CANCELLING: ["warn", "…"],
-  SKIPPED: ["neutral", "–"], skipped: ["neutral", "–"], cancelled: ["neutral", "–"], CANCELLED: ["neutral", "–"], draft: ["neutral", "✎"],
+  SKIPPED: ["neutral", "–"], skipped: ["neutral", "–"], ENVIRONMENT: ["neutral", "≈"], cancelled: ["neutral", "–"], CANCELLED: ["neutral", "–"], draft: ["neutral", "✎"],
   running: ["info", "▶"], RUNNING: ["info", "▶"], queued: ["info", "…"], QUEUED: ["info", "…"], PENDING: ["info", "…"], executing: ["info", "▶"],
   normalizing: ["info", "▶"], analyzing: ["info", "▶"], reporting: ["info", "▶"], generating: ["info", "▶"],
 };

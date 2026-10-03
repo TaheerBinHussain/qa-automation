@@ -70,9 +70,13 @@ def classify_error(kind: str, message: str, *, network_failures: list[dict], con
     return ErrorType.UNKNOWN.value, 0.4
 
 
+def is_environment_error(message: str) -> bool:
+    return bool(_ENV_PATTERNS.search(message or ""))
+
+
 def severity_for(priority: str, status: str, error_type: str, category: str) -> str:
-    if status == ResultStatus.PASSED.value or status == ResultStatus.SKIPPED.value:
-        return ""
+    if status in (ResultStatus.PASSED.value, ResultStatus.SKIPPED.value, ResultStatus.ENVIRONMENT.value):
+        return ""  # environment outcomes are not product defects, so they carry no severity
     sev = _BASE_SEVERITY.get(priority, Severity.MEDIUM)
     idx = _ORDER.index(sev)
     if error_type == ErrorType.APPLICATION.value:
@@ -100,7 +104,7 @@ def failure_signature(error_type: str, message: str, url: str, network_failures:
 def normalize(raw: dict[str, Any], *, priority: str, category: str, requires_auth: bool) -> dict[str, Any]:
     """Fill error_type, severity, confidence, signature on a raw result dict (in place) and return it."""
     status = raw["status"]
-    if status in (ResultStatus.FAILED.value, ResultStatus.BLOCKED.value):
+    if status in (ResultStatus.FAILED.value, ResultStatus.BLOCKED.value, ResultStatus.ENVIRONMENT.value):
         et, conf = classify_error(
             raw.get("failure_kind", ""), raw.get("error_message", ""),
             network_failures=raw.get("network_failures", []), console_errors=raw.get("console_errors", []),

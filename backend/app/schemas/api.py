@@ -450,6 +450,7 @@ class RunOut(ORM):
     failed: int
     blocked: int
     skipped: int
+    environment: int = 0
     progress_message: str
     cancel_requested: bool
     error: str

@@ -159,6 +159,9 @@ class ResultStatus(StrEnum):
     FAILED = "FAILED"
     BLOCKED = "BLOCKED"
     SKIPPED = "SKIPPED"
+    # Could not be evaluated because the environment interfered (rate limiting, bot protection, network outage).
+    # Visible in every count, never a product failure.
+    ENVIRONMENT = "ENVIRONMENT"
 
 
 class StepStatus(StrEnum):

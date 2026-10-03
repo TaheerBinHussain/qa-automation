@@ -22,6 +22,7 @@
   .sev-Medium { background: #ffd8a8; color: #1c2230; } .sev-Low { background: #e3e7ef; color: #1c2230; }
   .st-PASSED { color: #1d6b3a; font-weight: 700; } .st-FAILED { color: #b3261e; font-weight: 700; }
   .st-BLOCKED { color: #9a5b00; font-weight: 700; } .st-SKIPPED { color: #5d6678; font-weight: 700; }
+  .st-ENVIRONMENT { color: #4b5d8a; font-weight: 700; }
   /* cover */
   .cover { height: 250mm; display: flex; flex-direction: column; }
   .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; color: #2f55d4; font-size: 11px; letter-spacing: .06em; text-transform: uppercase; }
@@ -85,12 +86,13 @@
       <div class="small muted" style="margin-top:4px">Quality score 0–100 · {{ qs.basis }}</div>
     </div>
   </div>
-  <div class="tiles">
+  <div class="tiles"{% if rs.environment %} style="grid-template-columns: repeat(6, 1fr)"{% endif %}>
     <div class="tile"><div class="v">{{ rs.total }}</div><div class="l">Test cases run</div></div>
     <div class="tile"><div class="v st-PASSED">✓ {{ rs.passed }}</div><div class="l">Passed · {{ rs.passed_pct }}%</div></div>
     <div class="tile"><div class="v st-FAILED">✕ {{ rs.failed }}</div><div class="l">Failed · {{ rs.failed_pct }}%</div></div>
     <div class="tile"><div class="v st-BLOCKED">! {{ rs.blocked }}</div><div class="l">Blocked · {{ rs.blocked_pct }}%</div></div>
     <div class="tile"><div class="v st-SKIPPED">– {{ rs.skipped }}</div><div class="l">Skipped · {{ rs.skipped_pct }}%</div></div>
+    {% if rs.environment %}<div class="tile"><div class="v st-ENVIRONMENT">≈ {{ rs.environment }}</div><div class="l">Environment / noise · {{ rs.environment_pct }}%</div></div>{% endif %}
   </div>
   {% set tt = r.totals %}
   <div class="tiles" style="grid-template-columns: repeat(4, 1fr)">
@@ -328,7 +330,7 @@
   <h2>Appendix A — Test case inventory <span class="band fact">Observed</span></h2>
   <table><tr><th>ID</th><th>Test case</th><th>Test condition</th><th>Prio</th><th>Checks</th><th>Result</th><th>Severity</th><th>Origin</th><th>Time</th></tr>
   {% for t in r.test_inventory %}<tr><td class="mono">{{ t.test_id }}</td><td>{{ t.title }}</td><td class="small">{{ t.test_condition }}</td><td>{{ t.priority }}</td><td>{{ t.checks }}</td>
-    <td class="st-{{ t.status }}">{{ {'PASSED': '✓', 'FAILED': '✕', 'BLOCKED': '!', 'SKIPPED': '–'}[t.status] }} {{ t.status }}</td>
+    <td class="st-{{ t.status }}">{{ {'PASSED': '✓', 'FAILED': '✕', 'BLOCKED': '!', 'SKIPPED': '–', 'ENVIRONMENT': '≈'}[t.status] }} {{ t.status }}</td>
     <td>{% if t.severity %}<span class="pill sev-{{ t.severity }}">{{ t.severity }}</span>{% endif %}</td><td>{{ t.origin | replace('_', ' ') }}</td><td>{{ (t.duration_ms / 1000) | round(1) }} s</td></tr>{% endfor %}</table>
 
 </div>
@@ -339,7 +341,7 @@
   {% for t in r.execution_log %}
   <div class="card" style="margin:6px 0">
     <div class="card-h"><div class="t">{{ t.test_id }} — {{ t.title }}</div>
-      <div><span class="st-{{ t.status }}">{{ {'PASSED': '✓', 'FAILED': '✕', 'BLOCKED': '!', 'SKIPPED': '–'}[t.status] }} {{ t.status }}</span>
+      <div><span class="st-{{ t.status }}">{{ {'PASSED': '✓', 'FAILED': '✕', 'BLOCKED': '!', 'SKIPPED': '–', 'ENVIRONMENT': '≈'}[t.status] }} {{ t.status }}</span>
         · {{ t.checks_passed }}/{{ t.checks_total }} checks passed{% if t.severity %} <span class="pill sev-{{ t.severity }}">{{ t.severity }}</span>{% endif %}</div></div>
     <div class="grid2 small">
       <div><span class="lbl">Test condition</span> {{ t.test_condition }}</div><div><span class="lbl">Priority</span> {{ t.priority }} · {{ t.origin | replace('_', ' ') }} · {{ (t.duration_ms / 1000) | round(1) }} s</div>

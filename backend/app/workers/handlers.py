@@ -465,7 +465,8 @@ def handle_execution(db: Session, job: Job) -> dict:
                     art.test_result_id = tr.id
             if tr.is_final:
                 # Atomic increments: results from parallel workers finish concurrently in separate sessions.
-                field = {"PASSED": "passed", "FAILED": "failed", "BLOCKED": "blocked", "SKIPPED": "skipped"}[tr.status]
+                field = {"PASSED": "passed", "FAILED": "failed", "BLOCKED": "blocked", "SKIPPED": "skipped",
+                         "ENVIRONMENT": "environment"}[tr.status]
                 s.execute(update(TestRun).where(TestRun.id == run.id).values(
                     completed=TestRun.completed + 1, **{field: getattr(TestRun, field) + 1}))
                 tc = s.get(TestCase, test.test_case_id)
@@ -539,13 +540,14 @@ def handle_normalization(db: Session, job: Job) -> dict:
         tc.last_result_status = status
     db.flush()
     results = list(finals.values())
-    counts = {s: sum(1 for r in results if r.status == s) for s in ("PASSED", "FAILED", "BLOCKED", "SKIPPED")}
+    counts = {s: sum(1 for r in results if r.status == s) for s in ("PASSED", "FAILED", "BLOCKED", "SKIPPED", "ENVIRONMENT")}
     run.total = len(planned)
     run.completed = len(results)
     run.passed, run.failed, run.blocked, run.skipped = counts["PASSED"], counts["FAILED"], counts["BLOCKED"], counts["SKIPPED"]
+    run.environment = counts["ENVIRONMENT"]
     ev_counts = dict(db.execute(select(EvidenceArtifact.test_result_id, func.count()).where(EvidenceArtifact.run_id == run.id)
                                 .group_by(EvidenceArtifact.test_result_id)).all())
-    anomalies = [r.test_key for r in results if r.status in ("FAILED", "BLOCKED") and not ev_counts.get(r.id)
+    anomalies = [r.test_key for r in results if r.status in ("FAILED", "BLOCKED", "ENVIRONMENT") and not ev_counts.get(r.id)
                  and not r.evidence_unavailable_reason]
     normalized = []
     for r in sorted(results, key=lambda x: x.test_key):

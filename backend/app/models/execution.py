@@ -28,6 +28,7 @@ class TestRun(IdMixin, TimestampMixin, Base):
     failed: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     blocked: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     skipped: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    environment: Mapped[int] = mapped_column(Integer, default=0, nullable=False)  # ENVIRONMENT results
     progress_message: Mapped[str] = mapped_column(String(500), default="", nullable=False)
     cancel_requested: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     error: Mapped[str] = mapped_column(Text, default="", nullable=False)
@@ -53,7 +54,7 @@ class TestResult(IdMixin, TimestampMixin, Base):
     test_version: Mapped[int] = mapped_column(Integer, nullable=False)
     attempt: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     is_final: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
-    status: Mapped[str] = mapped_column(String(10), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
     duration_ms: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     failed_step: Mapped[str] = mapped_column(Text, default="", nullable=False)
     failed_step_index: Mapped[int | None] = mapped_column(Integer)

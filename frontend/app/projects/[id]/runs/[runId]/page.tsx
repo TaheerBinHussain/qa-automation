@@ -87,6 +87,7 @@ function RunDetail() {
         <Stat label="Failed" value={run.failed} icon={<span aria-hidden className="text-critical">✕</span>} sub={pctOf(run.failed, run.total)} />
         <Stat label="Blocked" value={run.blocked} icon={<span aria-hidden className="text-amber-600">!</span>} sub={pctOf(run.blocked, run.total)} />
         <Stat label="Skipped" value={run.skipped} icon={<span aria-hidden>–</span>} sub={pctOf(run.skipped, run.total)} />
+        {run.environment > 0 && <Stat label="Environment / noise" value={run.environment} icon={<span aria-hidden>≈</span>} sub={pctOf(run.environment, run.total)} />}
         <Stat label="Duration" value={fmtMs(run.duration_ms)} sub={`${run.config.browser} · ${run.config.viewport} · ${run.config.workers} workers`} />
       </div>
 
@@ -101,7 +102,7 @@ function RunDetail() {
 
       <Card title={<span>Test results by test condition <Help text="A test condition is what we verify (e.g. 'Verify email format validation'). Each is covered by test cases, and each test case performs several checks." /></span>} actions={<>
         <Select value={groupBy} onChange={(e) => setGroupBy(e.target.value as any)} aria-label="Grouping"><option value="condition">Group by test condition</option><option value="none">No grouping</option></Select>
-        <Select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} aria-label="Filter by result"><option value="">All results</option>{["PASSED", "FAILED", "BLOCKED", "SKIPPED"].map((s) => <option key={s}>{s}</option>)}</Select></>}>
+        <Select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} aria-label="Filter by result"><option value="">All results</option>{["PASSED", "FAILED", "BLOCKED", "SKIPPED", "ENVIRONMENT"].map((s) => <option key={s}>{s}</option>)}</Select></>}>
         {!results.data ? <Spinner /> : rows.length === 0 ? <p className="py-6 text-center text-sm text-ink-muted">{active ? "Waiting for first results…" : "No results match the filter."}</p> : (
           <div className="space-y-4">
             {groups.map(([cond, rs]) => {
