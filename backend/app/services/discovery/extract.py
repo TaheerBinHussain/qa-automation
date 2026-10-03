@@ -13,17 +13,61 @@ EXTRACT_JS = r"""
     const st = window.getComputedStyle(el);
     // Off-canvas drawers/modals (translated beside the viewport) are not visible to users.
     const onScreenX = r.right > 0 && r.left < window.innerWidth;
-    return r.width > 0 && r.height > 0 && onScreenX && st.visibility !== 'hidden' && st.display !== 'none' && st.opacity !== '0'
-      && !el.closest('[aria-hidden="true"], [inert]');
+    if (!(r.width > 0 && r.height > 0 && onScreenX)) return false;
+    // checkVisibility also covers transparent or content-visibility-hidden ancestors.
+    if (el.checkVisibility && !el.checkVisibility({opacityProperty: true, visibilityProperty: true})) return false;
+    return st.visibility !== 'hidden' && st.display !== 'none' && st.opacity !== '0' && !el.closest('[aria-hidden="true"], [inert]');
+  };
+  // Screen-reader-only helpers (1-2 px, often clipped) exist for assistive tech, not for clicking.
+  // The size that is actually painted: the element's box clipped by ancestors with overflow or clip set.
+  const isTiny = (el) => {
+    const r = el.getBoundingClientRect();
+    let [l, t, rt, b] = [r.left, r.top, r.right, r.bottom];
+    for (let a = el.parentElement, i = 0; a && a !== document.body && i < 8; a = a.parentElement, i++) {
+      const s = window.getComputedStyle(a);
+      if (s.overflowX === 'visible' && s.overflowY === 'visible' && (!s.clip || s.clip === 'auto')) continue;
+      const ar = a.getBoundingClientRect();
+      [l, t, rt, b] = [Math.max(l, ar.left), Math.max(t, ar.top), Math.min(rt, ar.right), Math.min(b, ar.bottom)];
+    }
+    return rt - l <= 2 || b - t <= 2;
+  };
+  // What a pointer at the element's centre would hit. Only meaningful inside the viewport.
+  const coveredBy = (el) => {
+    const r = el.getBoundingClientRect();
+    const x = r.left + r.width / 2, y = r.top + r.height / 2;
+    if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) return '';
+    const hit = document.elementFromPoint(x, y);
+    if (!hit || hit === el || el.contains(hit) || hit.contains(el)) return '';
+    if (hit.tagName === 'LABEL' && (hit.control === el)) return '';
+    return clean(hit.tagName.toLowerCase() + (hit.id ? '#' + hit.id : '') + (typeof hit.className === 'string' && hit.className ? '.' + hit.className.split(/\s+/)[0] : ''), 80);
+  };
+  // Text as an accessible name sees it: DOM text without CSS text-transform, skipping hidden and aria-hidden parts.
+  const domText = (root, n = 200) => {
+    let out = '';
+    const walk = (node) => {
+      for (const c of node.childNodes) {
+        if (c.nodeType === 3) { out += c.textContent; continue; }
+        if (c.nodeType !== 1) continue;
+        const tag = c.tagName;
+        if (['SCRIPT', 'STYLE', 'TEMPLATE', 'NOSCRIPT'].includes(tag) || c.getAttribute('aria-hidden') === 'true') continue;
+        const s = window.getComputedStyle(c);
+        if (s.display === 'none' || s.visibility === 'hidden') continue;
+        if (tag === 'IMG') { out += ' ' + (c.getAttribute('alt') || '') + ' '; continue; }
+        walk(c);
+        if (s.display !== 'inline') out += ' ';
+      }
+    };
+    walk(root);
+    return clean(out, n);
   };
   const cssEscape = (s) => (window.CSS && CSS.escape) ? CSS.escape(s) : s.replace(/([^a-zA-Z0-9_-])/g, '\\$1');
 
   const labelText = (el) => {
-    if (el.labels && el.labels.length) return clean(Array.from(el.labels).map(l => l.innerText).join(' '));
+    if (el.labels && el.labels.length) return clean(Array.from(el.labels).map(l => domText(l)).join(' '));
     const lb = el.getAttribute('aria-labelledby');
-    if (lb) return clean(lb.split(/\s+/).map(id => (document.getElementById(id) || {}).innerText || '').join(' '));
+    if (lb) return clean(lb.split(/\s+/).map(id => { const t = document.getElementById(id); return t ? domText(t) : ''; }).join(' '));
     const wrap = el.closest('label');
-    if (wrap) return clean(wrap.innerText);
+    if (wrap) return domText(wrap);
     return '';
   };
 
@@ -57,7 +101,7 @@ EXTRACT_JS = r"""
     if (tag === 'input' && ['submit', 'button', 'reset'].includes(type)) return clean(el.value || type);
     if (tag === 'input' || tag === 'textarea' || tag === 'select') return clean(el.getAttribute('placeholder') || el.getAttribute('title') || '');
     if (tag === 'img') return clean(el.getAttribute('alt'));
-    return clean(el.innerText || el.getAttribute('title') || (el.querySelector('img[alt]') || {}).alt || '');
+    return domText(el) || clean(el.getAttribute('title') || (el.querySelector('img[alt]') || {}).alt || '');
   };
 
   const uniqueCss = (el) => {
@@ -107,8 +151,8 @@ EXTRACT_JS = r"""
 
   for (const el of nodes) {
     if (elements.length >= MAX_ELEMENTS) break;
-    const visible = isVisible(el);
     const tag = el.tagName.toLowerCase();
+    const visible = isVisible(el) && !(isTiny(el) && tag !== 'input');
     const type = (el.getAttribute('type') || (tag === 'input' ? 'text' : '')).toLowerCase();
     if (!visible && !(tag === 'input' && ['checkbox', 'radio', 'file'].includes(type))) continue;
     const css = uniqueCss(el);
@@ -144,12 +188,19 @@ EXTRACT_JS = r"""
       placeholder: clean(el.getAttribute('placeholder')), input_type: tag === 'input' ? type : '', field_name: el.getAttribute('name') || '',
       id_attr: el.id || '', css, xpath: xpath(el), text, validation, options, form_index: formIndex,
       href: tag === 'a' ? (el.href || '') : '', is_destructive: destructive, is_logout: LOGOUT.test(name + ' ' + text + ' ' + (el.getAttribute('href') || '')),
-      visible, disabled: !!el.disabled,
+      visible, disabled: !!el.disabled, covered_by: visible ? coveredBy(el) : '',
     });
   }
 
+  const regionOf = (el) => {
+    const r = el.closest('dialog, [role=dialog], [aria-modal=true], header, footer, nav, aside, main');
+    if (!r) return '';
+    const t = r.tagName.toLowerCase();
+    return (t === 'dialog' || r.getAttribute('role') === 'dialog' || r.getAttribute('aria-modal') === 'true') ? 'dialog' : t;
+  };
   const formInfo = forms.map((f, i) => {
     const submit = f.querySelector('button[type=submit], input[type=submit], button:not([type])');
+    const controls = Array.from(f.elements || []).filter(c => c.type !== 'hidden' && c.tagName !== 'BUTTON' && c.tagName !== 'FIELDSET');
     const txt = clean((f.innerText || '') + ' ' + (f.getAttribute('action') || '') + ' ' + (f.id || '') + ' ' + (f.getAttribute('name') || ''), 400);
     return {
       form_index: i, id_attr: f.id || '', name: f.getAttribute('name') || '', action: f.getAttribute('action') || '',
@@ -159,10 +210,21 @@ EXTRACT_JS = r"""
       password_fields: f.querySelectorAll('input[type=password]').length,
       is_destructive: DESTRUCTIVE.test(submit ? (submit.innerText || submit.value || '') : ''),
       css: uniqueCss(f),
+      region: regionOf(f),
+      visible: controls.some(isVisible) || (!!submit && isVisible(submit)),
+      // Field names and types (visible or not) identify the same form on every page it appears.
+      control_signature: controls.map(c => `${c.getAttribute('name') || ''}:${(c.getAttribute('type') || c.tagName).toLowerCase()}`).sort().join('|'),
+      submit_name: submit ? domText(submit, 80) || clean(submit.value || submit.getAttribute('aria-label') || '', 80) : '',
     };
   });
 
-  const headings = Array.from(document.querySelectorAll('h1, h2, h3')).slice(0, 30).map(h => ({level: h.tagName, text: clean(h.innerText, 150)})).filter(h => h.text);
+  const allHeadings = Array.from(document.querySelectorAll('h1, h2, h3')).slice(0, 60);
+  // Only what a visitor can see is content. Hidden headings (closed age gates, popups, templates) are kept apart, so
+  // generation never treats them as visible text and the validator can spot tests that expect them to be shown.
+  const headings = allHeadings.filter(isVisible).slice(0, 30).map(h => ({level: h.tagName, text: clean(h.innerText, 150)})).filter(h => h.text);
+  const hiddenTexts = Array.from(new Set(allHeadings.filter(h => !isVisible(h)).map(h => clean(h.textContent, 150))
+    .concat(Array.from(document.querySelectorAll('dialog, [role=dialog], [aria-modal=true]')).filter(d => !isVisible(d))
+      .map(d => clean(d.textContent, 150))))).filter(Boolean).slice(0, 20);
   const links = Array.from(document.querySelectorAll('a[href]')).slice(0, 500).map(a => ({href: a.href, text: clean(a.innerText || a.getAttribute('aria-label') || '', 100)}));
   const errorTexts = Array.from(document.querySelectorAll('[role=alert], .error, .errors, .invalid-feedback, .field-error, .help-block.error, [aria-live=assertive], .alert-danger'))
     .filter(isVisible).map(e => clean(e.innerText, 200)).filter(Boolean).slice(0, 20);
@@ -171,10 +233,11 @@ EXTRACT_JS = r"""
     url: location.href,
     lang: document.documentElement.lang || '',
     headings,
+    hidden_texts: hiddenTexts,
     links,
     forms: formInfo,
     elements,
-    visible_text: clean(document.body ? document.body.innerText : '', 4000),
+    visible_text: clean(document.body ? document.body.innerText : '', 10000),
     error_texts: errorTexts,
     meta_description: clean((document.querySelector('meta[name=description]') || {}).content || '', 300),
     fragment_targets: Array.from(new Set(Array.from(document.querySelectorAll('a[href*="#"]'))

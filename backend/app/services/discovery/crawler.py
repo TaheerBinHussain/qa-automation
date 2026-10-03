@@ -13,6 +13,7 @@ form probing is authorized for non-destructive forms.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import re
 import time
@@ -126,6 +127,67 @@ def classify_page(extracted: dict, url: str) -> list[str]:
     if forms and not kinds - {"authenticated_area", "home"}:
         kinds.add("form")
     return sorted(kinds) or ["content"]
+
+
+FORM_PURPOSES = ("login", "registration", "search", "newsletter", "contact", "add_to_cart", "filter", "other")
+
+
+def form_purpose(form: dict, fields: list[dict]) -> str:
+    """What a form is for, from its own fields, action and submit control (never from the page it sits on:
+    a footer newsletter on /cart is still a newsletter form, not a 'cart form')."""
+    action = (form.get("action") or "").lower()
+    text = " ".join([action, form.get("id_attr", ""), form.get("name", ""), form.get("submit_text", ""),
+                     form.get("submit_name", ""), form.get("text_excerpt", "")[:200]]).lower()
+    types = [(f.get("input_type") or f.get("tag") or "").lower() for f in fields]
+    names = " ".join(f"{f.get('field_name', '')} {f.get('label', '')} {f.get('accessible_name', '')}" for f in fields).lower()
+    pw = form.get("password_fields", 0)
+    if pw >= 2 or re.search(r"\b(sign ?up|register|create (an )?account)\b", text):
+        return "registration"
+    if pw == 1:
+        return "login"
+    if "search" in types or re.search(r"/search\b|\bsearch\b", action) or re.search(r"\b(q|query|search)\b", names):
+        return "search"
+    if re.search(r"/cart/add|add[ _-]?to[ _-]?(cart|bag|basket)", text):
+        return "add_to_cart"
+    visible_inputs = [t for t in types if t not in ("checkbox", "radio", "hidden")]
+    if re.search(r"newsletter|subscribe|mailing list", text) and len(visible_inputs) <= 2:
+        return "newsletter"
+    if re.search(r"contact|enquiry|inquiry|support|feedback|message", text) and len(fields) >= 2:
+        return "contact"
+    if fields and all(t in ("checkbox", "radio", "range", "number", "select") for t in types) and not form.get("submit_text"):
+        return "filter"
+    return "other"
+
+
+def form_signature(form: dict) -> str:
+    """Identity of a form across pages: action (path + #fragment), control names/types and submit label."""
+    action = re.sub(r"^https?://[^/]+", "", (form.get("action") or "").strip().lower())
+    basis = f"{action}|{form.get('control_signature', '')}|{(form.get('submit_name') or form.get('submit_text') or '').lower()}"
+    return hashlib.sha256(basis.encode()).hexdigest()[:16]
+
+
+def mark_global_forms(pages: list[dict]) -> list[dict]:
+    """Forms repeated on many pages (footer newsletter, header search) are one feature, tested once.
+
+    Marks each such form with `global_key` and returns the list of global forms."""
+    by_sig: dict[str, list[tuple[dict, dict]]] = {}
+    for p in pages:
+        for f in p.get("forms", []):
+            by_sig.setdefault(f.get("signature") or "", []).append((p, f))
+    threshold = max(2, -(-len(pages) // 2))  # on at least half of the pages (and at least two)
+    out: list[dict] = []
+    for sig, hits in by_sig.items():
+        page_keys = list(dict.fromkeys(p["page_key"] for p, _ in hits))
+        if not sig or len(page_keys) < threshold:
+            continue
+        gkey = f"G-{len(out) + 1:03d}"
+        for _, f in hits:
+            f["global_key"] = gkey
+        first_page, first_form = hits[0]
+        out.append({"global_key": gkey, "signature": sig, "purpose": first_form.get("purpose", "other"),
+                    "region": first_form.get("region", ""), "pages": len(page_keys), "first_page": first_page["page_key"],
+                    "first_route": first_page["route"], "form_keys": [f["form_key"] for _, f in hits]})
+    return out
 
 
 def build_locators(el: dict) -> list[dict]:
@@ -341,6 +403,7 @@ class Crawler:
             "skipped_links": skipped,
             "errors": self.errors,
             "platform": self.origins.platform,
+            "global_forms": mark_global_forms(pages),
             "stats": {
                 "pages": len(pages),
                 "elements": sum(len(p["elements"]) for p in pages),
@@ -464,6 +527,10 @@ class Crawler:
                 else:
                     form["fields"].append(ek)
 
+        by_key_local = {e["element_key"]: e for e in elements}
+        for f in forms_out:
+            f["purpose"] = form_purpose(f, [by_key_local[k] for k in f["fields"] if k in by_key_local])
+            f["signature"] = form_signature(f)
         # Observable validation (in-page, no submission).
         for f in forms_out:
             if self.cfg.allow_form_probing and (self.cfg.allow_destructive or not f["is_destructive"]):
@@ -497,6 +564,7 @@ class Crawler:
             "depth": depth,
             "status_code": status,
             "headings": extracted.get("headings", []),
+            "hidden_texts": extracted.get("hidden_texts", []),
             "visible_text": redact_text(extracted.get("visible_text", ""), extra_secrets=self.secrets, pii=True),
             "meta_description": extracted.get("meta_description", ""),
             "observed_error_texts": extracted.get("error_texts", []),
@@ -531,7 +599,7 @@ class Crawler:
             "field_name": el["field_name"], "css": el["css"], "xpath": el["xpath"], "text": el["text"],
             "validation": el["validation"], "options": el["options"], "form_key": form_key, "href": el["href"],
             "is_destructive": el["is_destructive"], "is_logout": el["is_logout"], "visible": el["visible"],
-            "disabled": el["disabled"], "locators": build_locators(el),
+            "disabled": el["disabled"], "covered_by": el.get("covered_by", ""), "locators": build_locators(el),
         }
         if revealed_by:
             item["revealed_by"] = revealed_by
