@@ -335,7 +335,9 @@ def generate_tests(
     if include_baseline or not out.llm_used:
         note = "" if out.llm_used else ("LLM unavailable: " + (out.llm_error or "no provider configured") +
                                         " — rule-based generator used")
-        heuristic = generate_heuristic(app_map, has_credentials=has_credentials, max_tests=max_tests * 2)
+        # De-duplication and the per-condition cap (TEST_VALIDATION) keep the suite proportionate; cutting the rule-based
+        # list here by priority dropped whole conditions (security headers, keyboard access) before they were seen.
+        heuristic = generate_heuristic(app_map, has_credentials=has_credentials, max_tests=max(300, max_tests * 2))
         gen = heuristic_record(db, purpose="test_generation", version=HEURISTIC_VERSION, org_id=org_id,
                                project_id=project_id, job_id=job_id, note=note,
                                context_summary={"pages": len(pages), "has_credentials": has_credentials})

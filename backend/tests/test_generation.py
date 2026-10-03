@@ -85,3 +85,23 @@ def test_access_control_claims_without_observed_login_pages_need_review(scope):
     assert rep.hypothesis and rep.needs_review and not rep.blocking
     ok = {"title": "Login rejected with wrong password", "steps": steps}
     assert not validate_test(ok, public, scope, "http://localhost:8088")[1].needs_review
+
+
+def test_rule_based_suite_keeps_every_condition_before_dedupe(app_map, monkeypatch):
+    """Acceptance run 2026-10-03: a priority cut at 80 removed the security-headers and keyboard audits."""
+    from app.services.generation import generator
+
+    captured = {}
+    real = generator.generate_heuristic
+
+    def spy(m, *, has_credentials, max_tests):
+        captured["max"] = max_tests
+        return real(m, has_credentials=has_credentials, max_tests=max_tests)
+
+    monkeypatch.setattr(generator, "generate_heuristic", spy)
+    monkeypatch.setattr(generator, "heuristic_record", lambda *a, **k: type("G", (), {"id": "g"})())
+    out = generator.generate_tests(None, app_map=app_map, requirements=[], prior_failures=[], existing_titles=[], org_id="o",
+                                   project_id="p", job_id=None, max_tests=40, has_credentials=False)
+    assert captured["max"] >= 300
+    titles = {c.spec.title for c in out.candidates}
+    assert "Security headers & HTTPS" in titles and "Keyboard-only navigation works" in titles
