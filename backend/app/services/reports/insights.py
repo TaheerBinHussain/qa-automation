@@ -4,8 +4,10 @@ AI output is only attached (and labelled) where it exists.
 """
 from __future__ import annotations
 
-from collections import defaultdict
+import re
+from collections import Counter, defaultdict
 from typing import Any
+from urllib.parse import urlparse
 
 PRIORITY_WEIGHT = {"P0": 4, "P1": 3, "P2": 2, "P3": 1}
 SEVERITY_PENALTY = {"Critical": 12, "High": 6, "Medium": 3, "Low": 1}
@@ -240,3 +242,44 @@ def build_insights(results: list[dict]) -> dict[str, Any]:
                    for r in results if is_test_issue(r)]
     return {"score": score, "verdict": v, "areas": areas, "key_findings": [f for f in findings if not f["likely_test_issue"]][:10],
             "test_maintenance": maintenance, "plain_error_types": PLAIN_ERROR}
+
+
+NOISE_ORIGIN_LABELS = {
+    "platform_telemetry": "Platform analytics / telemetry beacons",
+    "platform": "Hosting-platform scripts",
+    "third_party": "Third-party scripts and services",
+    "first_party": "First-party requests cancelled by the browser",
+    "browser": "Browser-internal pages",
+    "unknown": "Injected code with no source",
+    "ignored": "Ignored by a project rule",
+}
+
+
+def _noise_source(o: dict) -> str:
+    if o.get("kind") == "request":
+        p = urlparse(o.get("url") or "")
+        path = re.sub(r"[0-9a-f]{8,}|\d+", "#", p.path or "/")[:70]
+        return f"{p.hostname or ''}{path}"
+    return re.sub(r"\s+", " ", o.get("text") or "")[:90]
+
+
+def noise_summary(observation_lists: list[list[dict]], *, platform: str = "", environment_results: int = 0) -> dict:
+    """Run-level view of recorded-but-not-counted background noise, so a noisy run is visible without failing tests."""
+    by_origin: Counter = Counter()
+    sources: Counter = Counter()
+    origin_of: dict[str, str] = {}
+    for obs in observation_lists:
+        for o in obs or []:
+            by_origin[o.get("origin", "unknown")] += 1
+            key = _noise_source(o)
+            sources[key] += 1
+            origin_of[key] = o.get("origin", "unknown")
+    return {
+        "platform": platform,
+        "total": sum(by_origin.values()),
+        "tests_with_noise": sum(1 for obs in observation_lists if obs),
+        "tests": len(observation_lists),
+        "environment_results": environment_results,
+        "by_origin": [{"origin": k, "label": NOISE_ORIGIN_LABELS.get(k, k), "count": n} for k, n in by_origin.most_common()],
+        "top_sources": [{"source": k, "origin": origin_of[k], "count": n} for k, n in sources.most_common(8)],
+    }

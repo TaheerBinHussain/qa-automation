@@ -127,12 +127,20 @@
       We verified <b>{{ r.totals.test_conditions }} test conditions</b> with <b>{{ rs.total }} test cases</b>, which performed
       <b>{{ r.totals.checks_total }} individual checks</b> ({{ r.totals.checks_passed }} passed, {{ r.totals.checks_failed }} failed{% if r.totals.checks_not_run %}, {{ r.totals.checks_not_run }} not reached{% endif %})
       across {{ ov.areas | length }} quality areas and {{ ov.pages_tested | length }} page address(es).
-      Of the test cases, {{ rs.passed }} passed ({{ rs.passed_pct }}%), {{ rs.failed }} failed, {{ rs.blocked }} were blocked and {{ rs.skipped }} skipped.
+      Of the test cases, {{ rs.passed }} passed ({{ rs.passed_pct }}%), {{ rs.failed }} failed, {{ rs.blocked }} were blocked{% if rs.environment %}, {{ rs.environment }} could not be evaluated because the site refused or throttled the automated browser (environment / noise){% endif %} and {{ rs.skipped }} skipped.
       The overall quality score is <b>{{ qs.score if qs.score is not none else 'n/a' }}/100 (grade {{ qs.grade }})</b>.</p>
     {% if ov.key_findings %}<p>The most important issues are:</p>
     <ol>{% for f in ov.key_findings[:5] %}<li><b>{{ f.headline }}</b> <span class="pill sev-{{ f.severity }}">{{ f.severity }}</span> — {{ f.what_it_means }}</li>{% endfor %}</ol>
     {% else %}<p class="ok">✓ No failures were found in the tested scope.</p>{% endif %}
     {% if r.ai_hypotheses.run_assessment %}<div class="aibox"><span class="band ai">AI-inferred</span> {{ r.ai_hypotheses.run_assessment }}</div>{% endif %}
+    {% set nz = r.noise %}{% if nz and nz.total %}
+    <h3>Background noise (recorded, not counted)</h3>
+    <p class="muted">{{ nz.tests_with_noise }} of {{ nz.tests }} test cases saw {{ nz.total }} failed requests or console messages that do not
+      come from the site's own code{% if nz.platform %} (platform detected: {{ nz.platform | capitalize }}){% endif %}. They are kept as evidence
+      but never fail a test or lower the score.</p>
+    <table><tr><th>Origin</th><th>Count</th></tr>{% for o in nz.by_origin %}<tr><td>{{ o.label }}</td><td>{{ o.count }}</td></tr>{% endfor %}</table>
+    <p class="muted small">Most frequent: {% for s in nz.top_sources %}<span class="mono">{{ s.source }}</span> ({{ s.count }}){% if not loop.last %}; {% endif %}{% endfor %}</p>
+    {% endif %}
   </section>
 
   <!-- ============================================================== 2 -->

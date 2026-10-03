@@ -257,6 +257,10 @@ def test_run_normalization_analysis_report_and_immutability(client, app_map, mon
                             expected="ok", actual="500", failure_signature="abc", started_at=now, finished_at=now, finalized=True)
         passed = TestResult(run_id=run.id, test_case_id=planned[1]["test_case_id"], test_case_version_id=planned[1]["version_id"],
                             test_key=planned[1]["test_key"], test_version=1, status="PASSED", started_at=now, finished_at=now,
+                            environment={"platform": "shopify"}, observations=[
+                                {"kind": "request", "origin": "platform_telemetry", "method": "POST", "status": 503,
+                                 "url": "http://localhost:8088/.well-known/shopify/monorail/unstable/produce_batch"},
+                                {"kind": "console", "origin": "third_party", "type": "error", "text": "pixel failed"}],
                             finalized=True)
         db.add_all([failed, passed])
         db.flush()
@@ -301,6 +305,13 @@ def test_run_normalization_analysis_report_and_immutability(client, app_map, mon
         assert rep.json_key and rep.status in ("ready", "partial")
     data = client.get(f"/api/v1/reports/{rout['report_id']}", headers=h).json()["content"]
     assert data["result_summary"]["total"] == 3 and data["observed_facts"]["failures"]
+    # Noise is visible in the report without counting as a failure.
+    assert data["noise"]["total"] == 2 and data["noise"]["tests_with_noise"] == 1 and data["noise"]["platform"] == "shopify"
+    assert data["result_summary"]["passed"] == 1
+    from app.services.reports.builder import render_html
+
+    html = render_html(data, include_images=False)
+    assert "Background noise (recorded, not counted)" in html and "Platform analytics / telemetry beacons" in html
     assert data["ai_hypotheses"]["label"].startswith("AI-inferred") and data["ai_audit"]["tests"]
     assert client.get(f"/api/v1/reports/{rout['report_id']}/download?format=json", headers=h).status_code == 200
 

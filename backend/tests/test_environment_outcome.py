@@ -28,3 +28,18 @@ def test_environment_results_do_not_affect_score_or_verdict():
     assert verdict(quality_score(noisy), noisy)["level"] == "ready"
     only_noise = [_r("ENVIRONMENT", error_type="Environment")]
     assert quality_score(only_noise)["score"] is None  # nothing evaluated: no score rather than a fake one
+
+
+def test_noise_summary_groups_observations_by_origin_and_source():
+    from app.services.reports.insights import noise_summary
+
+    beacon = {"kind": "request", "origin": "platform_telemetry", "method": "POST", "status": 503,
+              "url": "https://www.zahrun.com/.well-known/shopify/monorail/unstable/produce_batch"}
+    pixel = {"kind": "console", "origin": "third_party", "type": "pageerror", "text": "TypeError:  e is undefined"}
+    s = noise_summary([[beacon, pixel], [beacon], []], platform="shopify", environment_results=2)
+    assert s["total"] == 3 and s["tests_with_noise"] == 2 and s["tests"] == 3 and s["environment_results"] == 2
+    assert s["by_origin"][0] == {"origin": "platform_telemetry", "label": "Platform analytics / telemetry beacons", "count": 2}
+    assert s["top_sources"][0] == {"source": "www.zahrun.com/.well-known/shopify/monorail/unstable/produce_batch",
+                                   "origin": "platform_telemetry", "count": 2}
+    assert s["top_sources"][1]["source"] == "TypeError: e is undefined"
+    assert noise_summary([])["total"] == 0

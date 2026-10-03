@@ -33,7 +33,15 @@ from app.models import (
     TestCaseVersion,
 )
 from app.services.reports.comparison import compare_runs, previous_run, run_trend
-from app.services.reports.insights import AREAS, PLAIN_ERROR, area_of, build_insights, fix_guidance, reproduce_steps
+from app.services.reports.insights import (
+    AREAS,
+    PLAIN_ERROR,
+    area_of,
+    build_insights,
+    fix_guidance,
+    noise_summary,
+    reproduce_steps,
+)
 from app.services.storage import get_storage
 
 logger = logging.getLogger(__name__)
@@ -265,6 +273,10 @@ def build_report_data(db: Session, run: TestRun) -> dict:
             "by_priority": {p: {"generated": by_pri_gen.get(p, 0), "executed": by_pri_exec.get(p, 0)}
                             for p in ("P0", "P1", "P2", "P3")},
         },
+        "noise": noise_summary([r.observations or [] for r in finals],
+                               platform=next(((r.environment or {}).get("platform") for r in finals
+                                              if (r.environment or {}).get("platform")), ""),
+                               environment_results=status_count.get("ENVIRONMENT", 0)),
         "result_summary": {
             "total": total, "passed": status_count.get("PASSED", 0), "failed": status_count.get("FAILED", 0),
             "blocked": status_count.get("BLOCKED", 0), "skipped": status_count.get("SKIPPED", 0),
