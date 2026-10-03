@@ -402,11 +402,13 @@ def handle_execution(db: Session, job: Job) -> dict:
     cfg = run.config
     es = ExecutionSettings(
         browser=cfg.get("browser", "chromium"), viewport=tuple(cfg.get("viewport_tuple", [env.viewport_width, env.viewport_height])),
-        workers=cfg.get("workers", 3), retries=cfg.get("retries", 1), retry_on=cfg.get("retry_on", ["Timeout", "Environment"]),
+        workers=cfg.get("workers", 2), retries=cfg.get("retries", 1), retry_on=cfg.get("retry_on", ["Timeout", "Environment"]),
         step_timeout_ms=cfg.get("step_timeout_ms", 10000), test_timeout_ms=cfg.get("test_timeout_ms", 120000),
         navigation_timeout_ms=cfg.get("navigation_timeout_ms", 30000), screenshot_every_step=cfg.get("screenshot_every_step", False),
         trace_on_failure=cfg.get("trace_on_failure", True), video_enabled=cfg.get("video_enabled", False),
-        allow_destructive=cfg.get("allow_destructive", False), origin_rules=cfg.get("origin_rules") or {})
+        allow_destructive=cfg.get("allow_destructive", False), origin_rules=cfg.get("origin_rules") or {},
+        session_spacing_ms=cfg.get("session_spacing_ms", 1500), user_agent_suffix=cfg.get("user_agent_suffix", ""),
+        locale=cfg.get("locale", "en-US"))
     storage = get_storage()
     pending_evidence: dict[tuple[str, int], list[str]] = {}
     cancelled = _Throttled(job.id, run.id)

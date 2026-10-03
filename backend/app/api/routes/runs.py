@@ -71,7 +71,7 @@ def _create_run(db: Session, project: Project, p: Principal, tests: list[TestCas
     if not Scope(allowed_domains=target.allowed_domains).is_url_allowed(env.base_url):
         raise HTTPException(422, "Environment base URL is outside the target allowlist")
     s = {**project.settings, **{k: v for k, v in (overrides or {}).items() if v is not None}}
-    s["workers"] = min(int(s.get("workers", 3)), limits["max_workers"])
+    s["workers"] = min(int(s.get("workers", 2)), limits["max_workers"])
     planned = [{"test_case_id": t.id, "test_key": t.test_key,
                 "version_id": (pinned_versions or {}).get(t.id) or t.current_version_id,
                 "requires_auth": t.requires_auth} for t in tests]
@@ -88,6 +88,8 @@ def _create_run(db: Session, project: Project, p: Principal, tests: list[TestCas
                 "video_enabled": s.get("video_enabled", False), "allow_destructive": s.get("allow_destructive", False),
                 "auto_analyze": s.get("auto_analyze", True), "auto_report": s.get("auto_report", True),
                 "origin_rules": s.get("origin_rules") or {},
+                "session_spacing_ms": s.get("session_spacing_ms", 1500),
+                "user_agent_suffix": s.get("user_agent_suffix", ""), "locale": s.get("locale", "en-US"),
                 "adapter": "playwright", "parent_run_key": parent.run_key if parent else None},
     )
     db.add(run)

@@ -92,7 +92,7 @@ class Settings(BaseSettings):
     allow_private_network_targets: bool = True
     discovery_max_pages_default: int = 25
     discovery_max_depth_default: int = 3
-    execution_workers_default: int = 3
+    execution_workers_default: int = 2
     execution_max_workers: int = 8
     step_timeout_ms_default: int = 10000
     test_timeout_ms_default: int = 120000

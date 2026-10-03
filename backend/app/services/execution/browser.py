@@ -60,22 +60,26 @@ async def new_isolated_context(
     auth: AuthConfig | None = None,
     viewport: tuple[int, int] = (1366, 768),
     record_video_dir: str | None = None,
-    user_agent_suffix: str = "QAPlatformBot/1.0",
+    user_agent_suffix: str = "",
+    locale: str = "en-US",
 ) -> BrowserContext:
-    """Every test / crawl gets a brand-new context: no shared cookies, storage or cache."""
+    """Every test / crawl gets a brand-new context: no shared cookies, storage or cache.
+
+    The profile matches a regular desktop browser (no "HeadlessChrome" token, a real locale), because sites and
+    platforms throttle or degrade obvious automation, which produces failures that real visitors never see.
+    """
     kwargs: dict[str, Any] = {
         "viewport": {"width": viewport[0], "height": viewport[1]},
         "ignore_https_errors": False,
         "accept_downloads": False,
-        "service_workers": "block",  # service workers could bypass request routing
+        # Kept blocked: requests made by a service worker bypass context.route, i.e. the scope allowlist.
+        "service_workers": "block",
         "java_script_enabled": True,
+        "locale": locale or "en-US",
     }
-    ua = None
-    if user_agent_suffix:
-        default_ua = await _default_user_agent(browser)
-        ua = f"{default_ua} {user_agent_suffix}" if default_ua else None
+    ua = realistic_user_agent(await _default_user_agent(browser))
     if ua:
-        kwargs["user_agent"] = ua
+        kwargs["user_agent"] = f"{ua} {user_agent_suffix}".strip()
     if record_video_dir:
         kwargs["record_video_dir"] = record_video_dir
         # Keep the viewport's aspect ratio (scaling only down, never stretching) so recordings are not distorted.
@@ -109,6 +113,11 @@ async def new_isolated_context(
 
 
 _UA_CACHE: dict[str, str] = {}
+
+
+def realistic_user_agent(default_ua: str) -> str:
+    """The browser's own user agent without the headless marker (same engine, same version)."""
+    return (default_ua or "").replace("HeadlessChrome/", "Chrome/")
 
 
 async def _default_user_agent(browser: Browser) -> str:

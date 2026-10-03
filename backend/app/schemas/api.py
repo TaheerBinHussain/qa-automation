@@ -126,6 +126,9 @@ class ProjectSettings(BaseModel):
     auto_analyze: bool | None = None
     auto_report: bool | None = None
     origin_rules: OriginRulesIn | None = None
+    session_spacing_ms: int | None = Field(default=None, ge=0, le=60000)
+    user_agent_suffix: str | None = Field(default=None, max_length=100, pattern=r"^[\w ./;:()+-]*$")
+    locale: str | None = Field(default=None, pattern=r"^[a-z]{2,3}(-[A-Z]{2})?$")
 
 
 class ProjectIn(BaseModel):

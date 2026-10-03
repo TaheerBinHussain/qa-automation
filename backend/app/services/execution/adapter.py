@@ -36,7 +36,7 @@ class ExecutableTest:
 class ExecutionSettings:
     browser: str = "chromium"
     viewport: tuple[int, int] = (1366, 768)
-    workers: int = 3
+    workers: int = 2
     retries: int = 1
     retry_on: list[str] = field(default_factory=lambda: ["Timeout", "Environment"])
     step_timeout_ms: int = 10000
@@ -47,6 +47,11 @@ class ExecutionSettings:
     video_enabled: bool = False
     allow_destructive: bool = False
     origin_rules: dict = field(default_factory=dict)  # project.settings["origin_rules"], see execution/origin.py
+    # Minimum gap between starting two browser sessions in a run. Many fresh sessions in a burst look like a bot
+    # and get rate limited (e.g. Shopify answering its own telemetry with 503), so sessions are paced.
+    session_spacing_ms: int = 1500
+    user_agent_suffix: str = ""  # optional identifier appended to the user agent, e.g. for allowlisting
+    locale: str = "en-US"
 
 
 # Evidence sink: (test_key, attempt, kind, data, content_type, step_index, meta) -> {"artifact_id", "kind", "object_key"}

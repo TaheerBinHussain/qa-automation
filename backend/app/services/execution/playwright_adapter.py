@@ -14,6 +14,7 @@ import asyncio
 import json
 import logging
 import os
+import random
 import re
 import tempfile
 import time
@@ -54,6 +55,19 @@ class PlaywrightAdapter(ExecutionAdapter):
         self._browser_lock = asyncio.Lock()
         self._pw = None
         self._origins: OriginClassifier | None = None
+        self._pace_lock = asyncio.Lock()
+        self._last_session_start = 0.0
+
+    async def _pace(self, spacing_ms: int) -> None:
+        """Space out session starts across all workers (with +/-20% jitter), keeping one fresh context per test."""
+        if spacing_ms <= 0:
+            return
+        async with self._pace_lock:
+            gap = spacing_ms / 1000 * random.uniform(0.8, 1.2)
+            wait = self._last_session_start + gap - time.monotonic()
+            if wait > 0:
+                await asyncio.sleep(wait)
+            self._last_session_start = time.monotonic()
 
     async def _get_browser(self, browser_name: str) -> Browser:
         async with self._browser_lock:
@@ -170,8 +184,10 @@ class PlaywrightAdapter(ExecutionAdapter):
 
         video_dir = tempfile.mkdtemp(prefix="qa-video-") if s.video_enabled else None
         browser = await self._get_browser(s.browser)
+        await self._pace(s.session_spacing_ms)
         context = await new_isolated_context(browser, scope, auth=auth_for_ctx, viewport=s.viewport,
-                                             record_video_dir=video_dir)
+                                             record_video_dir=video_dir, user_agent_suffix=s.user_agent_suffix,
+                                             locale=s.locale)
         context.set_default_timeout(s.step_timeout_ms)
         context.set_default_navigation_timeout(s.navigation_timeout_ms)
         page = await context.new_page()
