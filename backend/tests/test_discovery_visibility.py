@@ -101,3 +101,18 @@ def test_repeated_forms_are_marked_global_once():
     assert g["purpose"] == "newsletter" and g["pages"] == 4 and g["first_route"] == "/" and g["form_keys"] == ["F-1", "F-2", "F-3", "F-4"]
     assert all(p["forms"][0]["global_key"] == "G-001" for p in pages)
     assert "global_key" not in contact  # a form on one page is page-specific
+
+
+def test_locators_do_not_depend_on_prices_or_counts():
+    from app.services.discovery.crawler import build_locators, stable_name
+
+    name = ("Add To Cart NovoFine 32G 4mm Pen Needles – 100 Count | Ultra-Thin Insulin Needles Regular price $55.96 "
+            "Sale price $49.99 Save 11%")
+    assert stable_name(name) == "Add To Cart NovoFine 32G 4mm Pen Needles – 100 Count | Ultra-Thin Insulin Needles"
+    assert stable_name("In stock (11)") == "" and stable_name("Cart (1)") == "Cart"
+    assert stable_name("Subscribe") == "Subscribe"
+    locs = build_locators({"element_type": "link", "role": "link", "accessible_name": name, "text": name,
+                           "href": "https://www.zahrun.com/collections/all/products/novofine-32g-4mm", "css": "div > a"})
+    assert locs[0] == {"strategy": "css", "value": 'a[href$="/collections/all/products/novofine-32g-4mm"]'}
+    assert locs[1]["strategy"] == "role" and "$" not in locs[1]["value"]
+    assert not any(l["strategy"] == "text" for l in locs)

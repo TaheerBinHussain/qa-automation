@@ -190,18 +190,40 @@ def mark_global_forms(pages: list[dict]) -> list[dict]:
     return out
 
 
+# Parts of a name that change without the control changing: prices, discounts, stock and item counts.
+VOLATILE_NAME = re.compile(r"\s*(?:\b(?:regular|sale|unit|original) price\b|\bfrom\s+[$€£]|[$€£]\s?\d|\b\d+[.,]\d{2}\s?(?:usd|eur|gbp)\b|"
+                           r"\bsave\s+\d+%|\(\d+\)|\bsold out\b|\bin stock\b)", re.I)
+
+
+def stable_name(name: str) -> str:
+    """The part of an accessible name that survives price and stock changes ('' when nothing stable is left).
+    Role locators match names by substring, so the stable prefix still finds the control (TC-0014)."""
+    m = VOLATILE_NAME.search(name or "")
+    if not m:
+        return name
+    head = name[:m.start()].rstrip(" |–—-:,")
+    return head if len(head) >= 3 else ""
+
+
 def build_locators(el: dict) -> list[dict]:
-    """Stable locators ordered by robustness: test id, role+name, label, placeholder, text, css, xpath."""
+    """Stable locators ordered by robustness: test id, link target, role+name, label, placeholder, text, css, xpath."""
     locs: list[dict] = []
     if el.get("test_id"):
         locs.append({"strategy": "testid", "value": el["test_id"], "attr": el.get("test_id_attr", "data-testid")})
-    if el.get("role") and el.get("accessible_name"):
-        locs.append({"strategy": "role", "role": el["role"], "value": el["accessible_name"][:120]})
+    name = el.get("accessible_name") or ""
+    stable = stable_name(name)
+    path = urlparse(el.get("href") or "").path
+    if el.get("element_type") == "link" and stable != name and path and path != "/":
+        # A product card's link name carries its price; where it points does not.
+        locs.append({"strategy": "css", "value": f'a[href$="{path}"]'})
+    if el.get("role") and stable:
+        locs.append({"strategy": "role", "role": el["role"], "value": stable[:120]})
     if el.get("label"):
         locs.append({"strategy": "label", "value": el["label"][:120]})
     if el.get("placeholder"):
         locs.append({"strategy": "placeholder", "value": el["placeholder"][:120]})
-    if el.get("element_type") in ("link", "button") and el.get("text") and len(el["text"]) <= 60:
+    if el.get("element_type") in ("link", "button") and el.get("text") and len(el["text"]) <= 60 \
+            and stable_name(el["text"]) == el["text"]:
         locs.append({"strategy": "text", "value": el["text"]})
     if el.get("css"):
         locs.append({"strategy": "css", "value": el["css"]})
