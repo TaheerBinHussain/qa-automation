@@ -88,8 +88,11 @@ def classify_test(steps: list[dict], *, category: str = "", tags: list[str] | No
             fills.append(value)
         if action == "api_request" and str(st.get("method") or "GET").upper() in ("POST", "PUT", "PATCH", "DELETE"):
             flags |= {SUBMITS_FORM, CREATES_DATA}
-        submits = (action in ("click", "dblclick") and _SUBMIT.search(target) and not _SEARCH.search(target)
-                   and not _ADD_TO_CART.search(target)) or \
+        loc = st.get("locator") or {}
+        is_link = loc.get("role") == "link" or str(loc.get("value", "")).startswith("a[") or \
+            bool(re.search(r"\blink\b", st.get("description") or "", re.I))
+        submits = (action in ("click", "dblclick") and not is_link and _SUBMIT.search(target)
+                   and not _SEARCH.search(target) and not _ADD_TO_CART.search(target)) or \
                   (action == "press" and (value or "Enter").lower() == "enter" and fills and not _SEARCH.search(target))
         if submits:
             flags.add(SUBMITS_FORM)

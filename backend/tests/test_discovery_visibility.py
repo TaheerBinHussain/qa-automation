@@ -119,3 +119,15 @@ def test_locators_do_not_depend_on_prices_or_counts():
     assert locs[0] == {"strategy": "css", "value": 'a[href$="/collections/all/products/novofine-32g-4mm"]'}
     assert locs[1]["strategy"] == "role" and "$" not in locs[1]["value"]
     assert not any(l["strategy"] == "text" for l in locs)
+
+
+def test_global_form_is_tested_where_its_fields_are_visible():
+    def page(key, route, fields):
+        f = {"form_key": f"F-{key}", "action": "/search", "control_signature": "q:search", "submit_name": "Search",
+             "fields": fields, "purpose": "search"}
+        f["signature"] = form_signature(f)
+        return {"page_key": key, "route": route, "forms": [f]}
+
+    # Acceptance run 2026-10-03: the header search sits in a closed drawer everywhere except /search.
+    g = mark_global_forms([page("P-001", "/", []), page("P-002", "/cart", []), page("P-003", "/search", ["E-9"])])[0]
+    assert g["first_page"] == "P-003" and g["first_route"] == "/search"

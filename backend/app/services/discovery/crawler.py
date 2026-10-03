@@ -189,7 +189,9 @@ def mark_global_forms(pages: list[dict]) -> list[dict]:
         gkey = f"G-{len(out) + 1:03d}"
         for _, f in hits:
             f["global_key"] = gkey
-        first_page, first_form = hits[0]
+        # Test it where a visitor can use it: the first page on which its fields are visible (a header search sits in
+        # a closed drawer on most pages, but is open on /search).
+        first_page, first_form = next(((p, f) for p, f in hits if f.get("fields")), hits[0])
         out.append({"global_key": gkey, "signature": sig, "purpose": first_form.get("purpose", "other"),
                     "region": first_form.get("region", ""), "pages": len(page_keys), "first_page": first_page["page_key"],
                     "first_route": first_page["route"], "form_keys": [f["form_key"] for _, f in hits]})

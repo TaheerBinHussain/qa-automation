@@ -45,6 +45,9 @@ def test_classification_of_what_a_test_does_to_the_site():
                                 "value": "NovoFine"}, {"action": "click", "locator": {"strategy": "role", "role": "button", "value": "Search"}}]
     assert classify_test(search) == set()
     cart = [goto("/products/x"), {"action": "click", "locator": {"strategy": "role", "role": "button", "value": "Add to cart"}}]
+    # A navigation link is never a form submission (TC-0116 of the acceptance run: "Click 'Contact Us'").
+    assert classify_test([goto(), {"action": "click", "description": "Click 'Contact Us'",
+                                   "locator": {"strategy": "role", "role": "link", "value": "Contact Us"}}]) == set()
     assert classify_test(cart) == set()
     contact = [goto("/pages/contact"), {"action": "fill", "locator": {"strategy": "label", "value": "Name"}, "value": "QA Tester"},
                {"action": "fill", "locator": {"strategy": "label", "value": "Message"}, "value": "Automated QA test message."},
