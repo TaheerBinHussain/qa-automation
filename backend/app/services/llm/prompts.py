@@ -6,6 +6,9 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass
+from typing import Any
+
+from app.schemas.domain import DiscoveryInsights, FailureAnalysisOutput, GeneratedSuite, RunAnalysisOutput
 
 
 @dataclass(frozen=True)
@@ -13,6 +16,7 @@ class PromptTemplate:
     name: str
     version: str
     system: str
+    schema: Any = None  # Pydantic model the answer must match (sent as a structured-output schema, validated after)
 
     @property
     def hash(self) -> str:
@@ -47,6 +51,7 @@ Test data placeholders resolved at execution time (never invent real credentials
 
 TEST_GENERATION = PromptTemplate(
     name="test_generation",
+    schema=GeneratedSuite,
     version="tg-1.9",
     system=f"""You are a senior QA automation engineer. You design structured, executable web test cases.
 You receive an Application Map (observed pages, elements, forms, validations, journeys) and optional client
@@ -114,6 +119,7 @@ Rules (mandatory):
 
 DISCOVERY_ANALYSIS = PromptTemplate(
     name="discovery_analysis",
+    schema=DiscoveryInsights,
     version="da-1.0",
     system="""You are a QA analyst reviewing a crawled Application Map of a web application.
 Identify the application's purpose, user journeys and candidate test scenarios from OBSERVED data only.
@@ -127,6 +133,7 @@ Mark inferred=true for any journey that is not directly evidenced by observed pa
 
 FAILURE_ANALYSIS = PromptTemplate(
     name="failure_analysis",
+    schema=FailureAnalysisOutput,
     version="fa-1.3",
     system="""You are a senior QA failure analyst. You receive ONE cluster of automated web tests that failed the same way:
 a representative result with its observed evidence (failed step, expected vs actual, error message, first-party console
@@ -154,6 +161,7 @@ Rules:
 
 RUN_ANALYSIS = PromptTemplate(
     name="run_analysis",
+    schema=RunAnalysisOutput,
     version="ra-1.1",
     system="""You are a QA lead summarizing an automated test run. You receive per-test results, per-failure analyses,
 pre-computed failure signatures, the tested pages and the test categories executed.

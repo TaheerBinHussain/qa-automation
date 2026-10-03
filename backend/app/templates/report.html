@@ -142,6 +142,8 @@
     {% if ov.key_findings %}<p>The most important confirmed defects are:</p>
     <ol>{% for f in ov.key_findings[:5] %}<li><b>{{ f.headline }}</b> <span class="pill sev-{{ f.severity }}">{{ f.severity }}</span> — {{ f.what_it_means }}</li>{% endfor %}</ol>
     {% else %}<p class="ok">✓ No application defects were confirmed in the tested scope.</p>{% endif %}
+    {% if r.ai_usage.failed_calls %}<p class="warn">{{ r.ai_usage.failed_calls }} AI call(s) failed during this run's analysis or test
+      generation. Nothing fell back silently: affected conclusions are marked “needs review” (see {{ r.sec.audit }}).</p>{% endif %}
     {% if r.ai_hypotheses.run_assessment %}<div class="aibox">{% if (r.ai_hypotheses.run_assessment_source or {}).provider == 'rules' %}<span class="band fact">Rule-based</span>{% else %}<span class="band ai">AI-inferred</span>{% endif %} {{ r.ai_hypotheses.run_assessment }}</div>{% endif %}
     {% set nz = r.noise %}{% if nz and nz.total %}
     <h3>Background noise (recorded, not counted)</h3>
@@ -430,6 +432,18 @@
   </section>
   <section>
     <h2>{{ r.sec.audit }}</h2>
+    {% set au = r.ai_usage %}
+    <h3>AI usage</h3>
+    {% if au.total_calls %}
+    <p>{{ au.total_calls }} AI call(s) for this report ({{ au.cached_calls }} answered from the prompt cache), {{ au.tokens }} tokens,
+      estimated cost <b>${{ '%.4f' | format(au.cost_usd) }}</b>{% if not au.cost_complete %} (some models have no price configured){% endif %}.
+      {% if au.failed_calls %}<span class="bad">{{ au.failed_calls }} call(s) failed</span>; conclusions that depended on them are marked “needs review”.{% else %}No call failed.{% endif %}</p>
+    <table><tr><th>Stage</th><th>Model(s)</th><th>Calls</th><th>Cached</th><th>Failed</th><th>Tokens in / out</th><th>Est. cost (USD)</th></tr>
+    {% for s in au.stages %}<tr><td>{{ s.stage | replace('_', ' ') }}</td><td class="mono">{{ s.models | join(', ') }}</td><td>{{ s.calls }}</td><td>{{ s.cached }}</td><td>{{ s.failed }}</td><td>{{ s.tokens_in }} / {{ s.tokens_out }}</td><td>{{ '%.4f' | format(s.cost_usd) }}</td></tr>{% endfor %}</table>
+    {% if au.failures %}<h3>Failed AI calls</h3><table><tr><th style="width:18%">Stage</th><th style="width:18%">Model</th><th>Error</th></tr>
+    {% for f in au.failures %}<tr><td>{{ f.stage | replace('_', ' ') }}</td><td class="mono">{{ f.model }}</td><td class="small">{{ f.error }}</td></tr>{% endfor %}</table>{% endif %}
+    {% else %}<p class="muted">No AI calls were made for this report (AI not configured, or every conclusion was decided by rules).</p>{% endif %}
+    <h3>Test authorship and approval</h3>
     <p>{{ r.ai_audit.ai_generated_test_count }} executed tests were AI-generated, {{ r.ai_audit.rule_generated_test_count }} rule-generated and {{ r.ai_audit.human_or_imported_test_count }} human-authored or imported. {{ r.ai_audit.approved_individually }} were approved individually{% if r.ai_audit.approved_in_bulk %} and {{ r.ai_audit.approved_in_bulk }} were approved in bulk (selected together and approved in one action, not reviewed one by one){% endif %}. {{ r.ai_audit.ai_inferred_conclusions | length }} conclusions in this report are AI-inferred.</p>
     <table><tr><th>Test</th><th>Ver.</th><th>Origin</th><th>Generator</th><th>Conf.</th><th>Inferred items</th><th>Approved</th></tr>
     {% for t in r.ai_audit.tests %}<tr><td class="mono">{{ t.test_id }}</td><td>{{ t.version }}</td><td>{{ t.origin | replace('_', ' ') }}</td>

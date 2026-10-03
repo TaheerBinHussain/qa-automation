@@ -249,6 +249,7 @@ def build_report_data(db: Session, run: TestRun) -> dict:
                   "trend": run_trend(db, run.project_id)}
 
     gens = {g.id: g for g in db.scalars(select(AIGeneration).where(AIGeneration.project_id == run.project_id))}
+    ai_usage = llm_usage(gens.values(), run, executed_tests)
     ai_audit_tests = []
     for t in executed_tests:
         g = gens.get(t.generation_id or "")
@@ -368,6 +369,7 @@ def build_report_data(db: Session, run: TestRun) -> dict:
                             "test": _group_recs(recs, "test")},
         "regression_history": regression,
         "artifacts": artifacts,
+        "ai_usage": ai_usage,
         "ai_audit": {
             "tests": ai_audit_tests,
             "ai_generated_test_count": sum(1 for t in ai_audit_tests if t["ai_generated"]),
@@ -572,3 +574,34 @@ def render_pdf(data: dict) -> bytes:
     es = data.get("executive_summary", {})
     label = _html.escape(f"{es.get('project', '')} · QA report {es.get('run_id', '')}")
     return asyncio.run(_html_to_pdf(render_html(data), label))
+
+
+def llm_usage(gens, run, executed_tests) -> dict:
+    """Every AI call behind this report: this run's analysis and the generation jobs that produced its tests.
+    Calls, cache hits, failures, tokens and estimated cost per stage; failed calls are listed (never hidden)."""
+    gen_ids = {t.generation_id for t in executed_tests if t.generation_id}
+    jobs = {g.job_id for g in gens if g.id in gen_ids and g.job_id}
+    relevant = [g for g in gens if g.provider != "heuristic" and (g.run_id == run.id or (g.job_id and g.job_id in jobs))]
+    stages: dict[str, dict] = {}
+    for g in relevant:
+        s = stages.setdefault(g.purpose, {"stage": g.purpose, "calls": 0, "cached": 0, "failed": 0, "tokens_in": 0,
+                                          "tokens_out": 0, "cost_usd": 0.0, "cost_unknown": 0, "models": set()})
+        s["calls"] += 1
+        s["cached"] += int(bool(g.cached))
+        s["failed"] += int(g.status == "failed")
+        s["tokens_in"] += g.tokens_in or 0
+        s["tokens_out"] += g.tokens_out or 0
+        if g.cost_usd is None and g.status != "failed" and not g.cached:
+            s["cost_unknown"] += 1
+        s["cost_usd"] += g.cost_usd or 0.0
+        if g.model:
+            s["models"].add(g.model)
+    rows = [{**s, "models": sorted(s["models"]), "cost_usd": round(s["cost_usd"], 4)} for s in stages.values()]
+    failures = [{"stage": g.purpose, "model": g.model, "error": clip(g.error, 240),
+                 "at": g.created_at.isoformat() if g.created_at else None} for g in relevant if g.status == "failed"]
+    return {"stages": sorted(rows, key=lambda r: r["stage"]), "failures": failures,
+            "total_calls": sum(r["calls"] for r in rows), "failed_calls": len(failures),
+            "cached_calls": sum(r["cached"] for r in rows),
+            "tokens": sum(r["tokens_in"] + r["tokens_out"] for r in rows),
+            "cost_usd": round(sum(r["cost_usd"] for r in rows), 4),
+            "cost_complete": all(r["cost_unknown"] == 0 for r in rows)}

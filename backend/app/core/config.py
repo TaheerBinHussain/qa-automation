@@ -52,41 +52,45 @@ class Settings(BaseSettings):
     s3_sse: str = ""
 
     # --- LLM ---
-    # Any OpenAI-compatible chat-completions endpoint. Defaults to OpenAI GPT-4o mini.
-    llm_provider: str = "openai"  # "openai", "groq", "openai_compatible", or "heuristic"
+    # One OpenAI-compatible chat-completions provider. The key is read from the environment (.env) only: never
+    # hard-coded, logged, printed or stored (see services/llm/client.py, which registers it for redaction).
+    llm_provider: str = "openai"  # "openai", "openai_compatible", or "heuristic" (no AI)
     llm_base_url: str = "https://api.openai.com/v1"
     llm_api_key: str = ""
     openai_api_key: str = ""
-    groq_api_key: str = ""
-    llm_model: str = "gpt-4o-mini"
+    groq_api_key: str = ""  # only used with llm_provider=groq (legacy)
+    llm_model: str = "gpt-4o-mini"  # default for every stage
+    # Per-stage models (empty = llm_model), so analysis can use a stronger model than generation.
+    llm_model_generation: str = ""
+    llm_model_discovery: str = ""
+    llm_model_analysis: str = ""
+    llm_model_run_analysis: str = ""
+    llm_analysis_model: str = ""  # deprecated alias of llm_model_analysis
     # GPT-4o mini accepts images, so failure analysis can inspect screenshots with the same model.
     llm_vision_model: str = "gpt-4o-mini"
-    # Optional separate model for failure/run analysis (spreads load across per-model quotas).
-    llm_analysis_model: str = ""
     # Model limits. GPT-4o mini: 128k-token context window, 16,384 output tokens.
     llm_context_window_tokens: int = 128000
     llm_max_output_tokens: int = 16384
-    # True = shrink prompts to fit small free-tier quotas (e.g. Groq's 8000 tokens/minute).
-    # False = send the full Application Map, requirements and evidence; trim only as a last resort
-    # when a single request would not fit the model's context window.
+    # True = shrink prompts to fit small quotas. False = send the full context; trim only if it would overflow.
     llm_compact_context: bool = False
-    # Optional backup OpenAI-compatible provider used when the primary is unavailable or out of quota
-    # (e.g. Google Gemini: https://generativelanguage.googleapis.com/v1beta/openai , model gemini-flash-latest).
-    llm_fallback_base_url: str = ""
-    llm_fallback_api_key: str = ""
-    llm_fallback_model: str = ""
-    llm_fallback_tokens_per_minute: int = 0
-    # A full 16k-token answer takes a few minutes to stream, so allow for it.
+    # "json_schema" (structured outputs, validated against the stage's schema) or "json_object".
+    llm_structured_output: str = "json_schema"
     llm_timeout_seconds: int = 300
     llm_max_retries: int = 3
     llm_temperature: float = 0.2
-    # Client-side tokens-per-minute pacing. 0 = none: OpenAI's paid tiers allow 200k+ TPM for gpt-4o-mini, and any
-    # 429 is still waited out using the provider's retry hint. Set 8000 (with LLM_COMPACT_CONTEXT=true) for Groq free tier.
-    llm_tokens_per_minute: int = 0
-    # Max distinct failures explained by the AI per analysis job (the rest use rule-based analysis). 0 = unlimited.
-    max_ai_failure_analyses: int = 0
+    # Client-side rate limiter shared by all workers (Redis; per process if Redis is unreachable). 0 = no limit.
+    # Defaults stay well inside OpenAI's entry paid tier for gpt-4o-mini (500 requests, 200k tokens per minute).
+    llm_requests_per_minute: int = 300
+    llm_tokens_per_minute: int = 150000
     llm_rate_limit_retries: int = 8
     llm_rate_limit_wait_max_seconds: float = 65.0
+    # Identical prompts (same model, prompt version, input and image) reuse the stored answer.
+    llm_cache_enabled: bool = True
+    llm_cache_ttl_hours: int = 168
+    # Max distinct failure clusters explained by AI per analysis job. 0 = unlimited.
+    max_ai_failure_analyses: int = 0
+    # USD per 1M tokens, for cost logging: JSON {"model": [input, output]}; merged over the built-in table.
+    llm_prices: str = ""
 
     # --- Discovery / execution defaults ---
     allow_private_network_targets: bool = True
@@ -108,6 +112,14 @@ class Settings(BaseSettings):
 
     # --- Retention ---
     default_retention_days: int = 90
+
+    def llm_model_for(self, stage: str) -> str:
+        """The model a pipeline stage uses: its own setting, else LLM_MODEL."""
+        per_stage = {"test_generation": self.llm_model_generation, "manual_conversion": self.llm_model_generation,
+                     "discovery_analysis": self.llm_model_discovery,
+                     "failure_analysis": self.llm_model_analysis or self.llm_analysis_model,
+                     "run_analysis": self.llm_model_run_analysis or self.llm_model_analysis or self.llm_analysis_model}
+        return per_stage.get(stage) or self.llm_model
 
     @property
     def effective_llm_api_key(self) -> str:

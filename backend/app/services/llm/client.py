@@ -1,11 +1,14 @@
-"""LLM client for any OpenAI-compatible chat-completions API (OpenAI GPT-4o mini by default).
+"""LLM client for one OpenAI-compatible chat-completions provider (OpenAI GPT-4o mini by default).
 
 Guardrails enforced here:
-  * The model receives text (and optionally a screenshot) only. It is never given
-    tools, shell access or network access; it can only return JSON.
-  * Every response must be a JSON object; callers validate it with a Pydantic schema
-    before anything is stored.
-  * All prompt content is passed through secret/PII redaction before leaving the system.
+  * One provider, configured from the environment. The API key is never hard-coded, logged or stored: it is
+    registered with the secret redaction registry so it cannot appear in logs, reports, evidence or AI context.
+  * The model receives text (and optionally a screenshot) only: no tools, no shell, no network. It returns JSON,
+    constrained by the stage's schema (structured outputs) and validated by the caller before anything is stored.
+  * Retries with exponential backoff for transient errors; 429s wait for the provider's retry hint; a rate limiter
+    shared by all workers keeps requests and tokens per minute under the configured budget.
+  * No silent fallback: when a call still fails it raises LLMUnavailable, and the caller records the failure so the
+    report shows it. There is no backup provider or model.
 """
 from __future__ import annotations
 
@@ -16,24 +19,53 @@ import random
 import re
 import threading
 import time
-from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
 
 from app.core.config import settings
-from app.core.redaction import redact_text
+from app.core.redaction import redact_text, secret_registry
 
 logger = logging.getLogger(__name__)
 
 
 class LLMUnavailable(Exception):
-    """Raised when no LLM is configured or the provider fails after retries."""
+    """No LLM is configured, or the provider failed after retries."""
 
 
 class LLMQuotaExhausted(LLMUnavailable):
-    """The provider's quota needs longer than we are willing to wait (e.g. a daily token limit)."""
+    """The provider's quota needs longer than we are willing to wait (daily limit, no credit)."""
+
+
+# USD per 1M tokens (input, output). Estimates for cost logging; override or extend with LLM_PRICES.
+DEFAULT_PRICES: dict[str, tuple[float, float]] = {
+    "gpt-4o-mini": (0.15, 0.60),
+    "gpt-4o": (2.50, 10.00),
+    "gpt-4.1-mini": (0.40, 1.60),
+    "gpt-4.1": (2.00, 8.00),
+    "gpt-4.1-nano": (0.10, 0.40),
+}
+
+
+def prices() -> dict[str, tuple[float, float]]:
+    table = dict(DEFAULT_PRICES)
+    if settings.llm_prices:
+        try:
+            table.update({k: (float(v[0]), float(v[1])) for k, v in json.loads(settings.llm_prices).items()})
+        except (ValueError, TypeError, IndexError):
+            logger.warning("LLM_PRICES is not valid JSON of {model: [input, output]}; using built-in prices")
+    return table
+
+
+def cost_usd(model: str, tokens_in: int, tokens_out: int) -> float | None:
+    """Estimated cost; None when the model's price is unknown (never guessed)."""
+    table = prices()
+    base = model if model in table else next((k for k in sorted(table, key=len, reverse=True) if model.startswith(k)), None)
+    if base is None:
+        return None
+    pin, pout = table[base]
+    return round(tokens_in / 1e6 * pin + tokens_out / 1e6 * pout, 6)
 
 
 @dataclass
@@ -47,6 +79,11 @@ class LLMResponse:
     latency_ms: int = 0
     attempts: int = 1
     notes: list[str] = field(default_factory=list)
+    cached: bool = False
+
+    @property
+    def cost_usd(self) -> float | None:
+        return 0.0 if self.cached else cost_usd(self.model, self.tokens_in, self.tokens_out)
 
 
 def _extract_json(text: str) -> dict[str, Any]:
@@ -71,31 +108,20 @@ class LLMClient:
         self.provider = settings.llm_provider
         self.base_url = settings.llm_base_url.rstrip("/")
         self.api_key = settings.effective_llm_api_key
+        if self.api_key:
+            secret_registry.register(self.api_key)  # scrubbed from every log line, report and stored context
         self.model = settings.llm_model
-        self.tpm = settings.llm_tokens_per_minute
-        self.is_fallback = False
         self.vision_model = settings.llm_vision_model
+        self.stage = ""
+
+    def __repr__(self) -> str:  # never show the key
+        return f"LLMClient(provider={self.provider!r}, model={self.model!r}, stage={self.stage!r})"
 
     def for_task(self, task: str) -> "LLMClient":
-        """Route analysis work to its own model so each task draws on a separate quota."""
-        if task in ("failure_analysis", "run_analysis") and settings.llm_analysis_model:
-            self.model = settings.llm_analysis_model
+        """Use the model configured for this pipeline stage (LLM_MODEL_<STAGE>, else LLM_MODEL)."""
+        self.stage = task
+        self.model = settings.llm_model_for(task)
         return self
-
-    def fallback(self) -> "LLMClient | None":
-        if not (settings.llm_fallback_base_url and settings.llm_fallback_api_key and settings.llm_fallback_model):
-            return None
-        fb = LLMClient()
-        host = re.sub(r"^https?://([^/:]+).*", r"\1", settings.llm_fallback_base_url)
-        name = "gemini" if "googleapis" in host else host.split(".")[-2] if host.count(".") >= 1 else host
-        fb.provider = f"fallback:{name}"[:40]
-        fb.base_url = settings.llm_fallback_base_url.rstrip("/")
-        fb.api_key = settings.llm_fallback_api_key
-        fb.model = settings.llm_fallback_model
-        fb.vision_model = settings.llm_fallback_model
-        fb.tpm = settings.llm_fallback_tokens_per_minute
-        fb.is_fallback = True
-        return fb
 
     def is_available(self) -> bool:
         return self.provider != "heuristic" and bool(self.api_key) and bool(self.base_url)
@@ -105,75 +131,39 @@ class LLMClient:
         return self.is_available() and bool(self.vision_model)
 
     def complete_json(self, system: str, user: str, *, image_png: bytes | None = None, max_tokens: int = 4096,
-                      temperature: float | None = None) -> LLMResponse:
-        try:
-            return self._complete_json(system, user, image_png=image_png, max_tokens=max_tokens, temperature=temperature)
-        except LLMUnavailable as primary_error:
-            fb = None if self.is_fallback else self.fallback()
-            if fb is None:
-                raise
-            logger.warning("primary LLM unavailable (%s); using fallback provider %s", str(primary_error)[:120], fb.provider)
-            try:
-                resp = fb._complete_json(system, user, image_png=image_png, max_tokens=max_tokens, temperature=temperature)
-            except LLMUnavailable as exc:
-                raise LLMUnavailable(f"primary: {primary_error}; fallback: {exc}") from exc
-            resp.notes.append(f"fallback after: {str(primary_error)[:200]}")
-            return resp
-
-    def _complete_json(
-        self,
-        system: str,
-        user: str,
-        *,
-        image_png: bytes | None = None,
-        max_tokens: int = 4096,
-        temperature: float | None = None,
-    ) -> LLMResponse:
+                      temperature: float | None = None, schema: dict | None = None, schema_name: str = "output") -> LLMResponse:
         if not self.is_available():
-            raise LLMUnavailable("No LLM provider configured (set OPENAI_API_KEY or LLM_API_KEY)")
+            raise LLMUnavailable("No LLM provider configured (set OPENAI_API_KEY in .env)")
 
         # Defense in depth: redact again at the boundary even though callers already redact.
         system = redact_text(system)
         user = redact_text(user)
-        model = self.model
-        if image_png is not None and self.vision_model:
-            model = self.vision_model
+        model = self.vision_model if (image_png is not None and self.vision_model) else self.model
+        if image_png is not None:
             content: Any = [
                 {"type": "text", "text": user},
                 {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(image_png).decode()}},
             ]
         else:
             content = user
-
         messages = [{"role": "system", "content": system}, {"role": "user", "content": content}]
-        # Fit the request into the model's limits: the per-minute budget on free tiers (which counts max_tokens too),
-        # otherwise the context window. The answer can never exceed the model's output limit.
-        tpm = self.tpm
         prompt_est = _estimate_tokens(system, user, image_png is not None)
-        max_tokens = min(max_tokens, settings.llm_max_output_tokens)
-        if tpm > 0:
-            room = tpm - prompt_est - 200
-            if room < 400:
-                raise LLMUnavailable(f"Prompt (~{prompt_est} tokens) does not fit the {tpm} tokens/minute limit")
-        else:
-            room = settings.llm_context_window_tokens - prompt_est - 200
-            if room < 400:
-                raise LLMUnavailable(f"Prompt (~{prompt_est} tokens) does not fit the "
-                                     f"{settings.llm_context_window_tokens}-token context window")
-        max_tokens = min(max_tokens, room)
-        output_cap = max_tokens if tpm > 0 else min(settings.llm_max_output_tokens, room)
+        room = settings.llm_context_window_tokens - prompt_est - 200
+        if room < 400:
+            raise LLMUnavailable(f"Prompt (~{prompt_est} tokens) does not fit the {settings.llm_context_window_tokens}-token "
+                                 "context window")
+        max_tokens = min(max_tokens, settings.llm_max_output_tokens, room)
         tok_key = "max_tokens"
-        body: dict[str, Any] = {
-            "model": model,
-            "messages": messages,
-            "temperature": settings.llm_temperature if temperature is None else temperature,
-            tok_key: max_tokens,
-            "response_format": {"type": "json_object"},
-        }
-        if model.startswith("openai/gpt-oss"):
-            # Reasoning models spend output tokens on hidden reasoning; keep it short so the JSON fits.
-            body["reasoning_effort"] = "low"
+        if schema is not None and settings.llm_structured_output == "json_schema":
+            response_format: dict = {"type": "json_schema",
+                                     "json_schema": {"name": re.sub(r"[^a-zA-Z0-9_-]", "_", schema_name)[:64],
+                                                     "schema": schema, "strict": False}}
+        else:
+            response_format = {"type": "json_object"}
+        body: dict[str, Any] = {"model": model, "messages": messages, tok_key: max_tokens, "response_format": response_format,
+                                "temperature": settings.llm_temperature if temperature is None else temperature}
         headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
+        notes: list[str] = []
 
         last_error: Exception | None = None
         started = time.monotonic()
@@ -181,7 +171,7 @@ class LLMClient:
         rate_limited = 0
         while attempt < settings.llm_max_retries:
             attempt += 1
-            _throttle(model, prompt_est + body[tok_key], tpm)
+            limiter().acquire(prompt_est + body[tok_key])
             try:
                 with httpx.Client(timeout=settings.llm_timeout_seconds) as client:
                     resp = client.post(f"{self.base_url}/chat/completions", json=body, headers=headers)
@@ -190,36 +180,28 @@ class LLMClient:
                     raise _RetryAfter(wait, 429, too_long, detail)
                 if resp.status_code >= 500:
                     raise httpx.HTTPStatusError(f"transient {resp.status_code}", request=resp.request, response=resp)
-                if resp.status_code == 413:
-                    # "Limit X, Requested Y": shrink the output budget and retry.
-                    m = re.search(r"Limit (\d+), Requested (\d+)", resp.text)
-                    if m and body[tok_key] - (int(m.group(2)) - int(m.group(1))) - 100 >= 400:
-                        body[tok_key] -= int(m.group(2)) - int(m.group(1)) + 100
-                        last_error = LLMUnavailable("request too large; reduced max_tokens")
-                        continue
                 if resp.status_code == 400:
-                    # Some models reject an optional parameter; drop only the one the provider names and retry.
-                    # Any other 400 (e.g. context_length_exceeded) is reported, never silently degraded.
+                    # Adapt only to what the provider names; any other 400 (e.g. context too long) is reported.
                     err = resp.text.lower()
-                    if "reasoning_effort" in body and "reasoning_effort" in err:
-                        body.pop("reasoning_effort")
-                    elif "response_format" in body and ("response_format" in err or "json_object" in err):
-                        body.pop("response_format")
+                    if body["response_format"].get("type") == "json_schema" and ("json_schema" in err or "response_format" in err):
+                        body["response_format"] = {"type": "json_object"}
+                        notes.append("provider rejected the JSON schema; asked for a JSON object and validated it locally")
                     elif tok_key == "max_tokens" and "max_completion_tokens" in err:
-                        # Newer OpenAI models only accept max_completion_tokens.
-                        tok_key = "max_completion_tokens"
+                        tok_key = "max_completion_tokens"  # newer OpenAI models only accept this name
                         body[tok_key] = body.pop("max_tokens")
-                    elif image_png is not None and "image" in err:
-                        logger.warning("provider rejected the screenshot; analysing without it on %s", self.model)
-                        return self._complete_json(system, user, image_png=None, max_tokens=max_tokens, temperature=temperature)
+                    elif "temperature" in err and "temperature" in body:
+                        body.pop("temperature")
+                        notes.append("model does not accept a temperature; used its default")
                     else:
                         raise LLMUnavailable(f"LLM provider error 400: {redact_text(resp.text[:300])}")
-                    last_error = LLMUnavailable(f"provider rejected an optional parameter: {redact_text(resp.text[:200])}")
+                    last_error = LLMUnavailable(f"provider rejected a parameter: {redact_text(resp.text[:200])}")
+                    attempt -= 1
                     continue
                 if resp.status_code >= 400:
                     raise LLMUnavailable(f"LLM provider error {resp.status_code}: {redact_text(resp.text[:300])}")
                 payload = resp.json()
-                _record_usage(model, int((payload.get("usage") or {}).get("total_tokens", 0)))
+                usage = payload.get("usage") or {}
+                limiter().record(int(usage.get("total_tokens", 0)) - (prompt_est + body[tok_key]))
                 choice = payload["choices"][0]
                 text = choice["message"].get("content") or ""
                 try:
@@ -227,25 +209,20 @@ class LLMClient:
                 except (ValueError, json.JSONDecodeError) as exc:
                     last_error = exc
                     if choice.get("finish_reason") == "length":
-                        body[tok_key] = min(int(body[tok_key] * 1.5), max(400, output_cap))
+                        body[tok_key] = min(int(body[tok_key] * 1.5), max(400, room))
                     messages.append({"role": "assistant", "content": text[:4000]})
                     messages.append({"role": "user", "content": "Your previous reply was not a valid, complete JSON object. "
                                      "Reply again with ONLY the JSON object matching the requested schema; be concise."})
                     continue
-                usage = payload.get("usage") or {}
                 return LLMResponse(
                     data=data, raw_text=text, provider=self.provider, model=payload.get("model") or model,
                     tokens_in=int(usage.get("prompt_tokens", 0)), tokens_out=int(usage.get("completion_tokens", 0)),
-                    latency_ms=int((time.monotonic() - started) * 1000), attempts=attempt,
+                    latency_ms=int((time.monotonic() - started) * 1000), attempts=attempt, notes=notes,
                 )
             except _RetryAfter as ra:
                 last_error = ra
                 if ra.too_long:
-                    if image_png is not None and model != self.model:
-                        # Vision model out of quota: analyse without the screenshot using the main model.
-                        logger.warning("vision model quota exhausted; retrying without screenshot on %s", self.model)
-                        return self._complete_json(system, user, image_png=None, max_tokens=max_tokens, temperature=temperature)
-                    raise LLMQuotaExhausted(f"{model}: provider quota exhausted ({ra.detail}); falling back") from None
+                    raise LLMQuotaExhausted(f"{model}: provider quota exhausted ({ra.detail})") from None
                 rate_limited += 1
                 if rate_limited <= settings.llm_rate_limit_retries:
                     attempt -= 1  # rate limits are waited out, not counted as failures
@@ -253,8 +230,8 @@ class LLMClient:
                 time.sleep(ra.seconds)
             except (httpx.TransportError, httpx.HTTPStatusError) as exc:
                 last_error = exc
-                time.sleep(min(2 ** attempt + random.random(), 20))
-        raise LLMUnavailable(f"LLM call failed after {attempt} attempts: {last_error}")
+                time.sleep(min(2 ** attempt + random.random(), 20))  # exponential backoff with jitter
+        raise LLMUnavailable(f"LLM call failed after {attempt} attempts: {redact_text(str(last_error))}")
 
 
 class _RetryAfter(Exception):
@@ -310,31 +287,80 @@ def _retry_after_seconds(resp: httpx.Response) -> float:
     return min(wait + 0.5 + random.random(), settings.llm_rate_limit_wait_max_seconds)
 
 
-# In-process sliding window of tokens used per model, so bursts stay within the per-minute quota.
-_usage_lock = threading.Lock()
-_usage: dict[str, deque] = {}
+# ---------------------------------------------------------------------------------------------------- rate limiter
+class RateLimiter:
+    """Requests and tokens per minute, in fixed one-minute windows. Shared by all workers through Redis when it is
+    reachable, otherwise per process. A request waits for the next window instead of exceeding the budget."""
 
+    def __init__(self, rpm: int, tpm: int, redis_client=None, clock=time.time, sleep=time.sleep) -> None:
+        self.rpm, self.tpm = rpm, tpm
+        self.redis = redis_client
+        self.clock, self.sleep = clock, sleep
+        self._lock = threading.Lock()
+        self._local: dict[int, list[int]] = {}
 
-def _record_usage(model: str, tokens: int) -> None:
-    with _usage_lock:
-        _usage.setdefault(model, deque()).append((time.monotonic(), tokens))
+    def _window(self) -> int:
+        return int(self.clock() // 60)
 
+    def _add(self, window: int, requests: int, tokens: int) -> tuple[int, int]:
+        if self.redis is not None:
+            try:
+                pipe = self.redis.pipeline()
+                pipe.incrby(f"llm:rl:{window}:req", requests)
+                pipe.incrby(f"llm:rl:{window}:tok", tokens)
+                pipe.expire(f"llm:rl:{window}:req", 120)
+                pipe.expire(f"llm:rl:{window}:tok", 120)
+                req, tok, *_ = pipe.execute()
+                return int(req), int(tok)
+            except Exception:  # Redis down: fall back to a per-process window rather than not limiting at all
+                self.redis = None
+        with self._lock:
+            cur = self._local.setdefault(window, [0, 0])
+            cur[0] += requests
+            cur[1] += tokens
+            for w in [w for w in self._local if w < window - 1]:
+                del self._local[w]
+            return cur[0], cur[1]
 
-def _throttle(model: str, needed: int, tpm: int) -> None:
-    if tpm <= 0:
-        return
-    while True:
-        with _usage_lock:
-            window = _usage.setdefault(model, deque())
-            now = time.monotonic()
-            while window and now - window[0][0] > 60:
-                window.popleft()
-            used = sum(t for _, t in window)
-            if used + needed <= tpm or not window:
+    def acquire(self, tokens: int) -> None:
+        if self.rpm <= 0 and self.tpm <= 0:
+            return
+        while True:
+            window = self._window()
+            req, tok = self._add(window, 1, tokens)
+            over = (self.rpm > 0 and req > self.rpm) or (self.tpm > 0 and tok > self.tpm and tok != tokens)
+            if not over:
                 return
-            wait = 60 - (now - window[0][0]) + 0.5
-        logger.info("LLM throttle: waiting %.1fs to stay under %s tokens/minute", wait, tpm)
-        time.sleep(max(0.5, wait))
+            self._add(window, -1, -tokens)  # give the reservation back and wait for the next window
+            wait = 60 - (self.clock() % 60) + 0.2
+            logger.info("LLM rate limiter: waiting %.1fs (budget %s req / %s tokens per minute)", wait, self.rpm, self.tpm)
+            self.sleep(wait)
+
+    def record(self, correction: int) -> None:
+        """Adjust the window by the difference between estimated and actual tokens."""
+        if correction and self.tpm > 0:
+            self._add(self._window(), 0, correction)
+
+
+_limiter: RateLimiter | None = None
+_limiter_lock = threading.Lock()
+
+
+def limiter() -> RateLimiter:
+    global _limiter
+    with _limiter_lock:
+        if _limiter is None:
+            client = None
+            if settings.llm_requests_per_minute > 0 or settings.llm_tokens_per_minute > 0:
+                try:
+                    import redis
+
+                    client = redis.Redis.from_url(settings.redis_url, socket_connect_timeout=1, socket_timeout=1)
+                    client.ping()
+                except Exception:
+                    client = None
+            _limiter = RateLimiter(settings.llm_requests_per_minute, settings.llm_tokens_per_minute, client)
+        return _limiter
 
 
 def get_llm() -> LLMClient:

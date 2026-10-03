@@ -40,9 +40,11 @@ cd backend && .venv/bin/python scripts/llm_smoke_test.py   # key + billing, JSON
 ```
 
 - **Full context, no trimming.** With `LLM_COMPACT_CONTEXT=false` (the default), the model receives the complete Application Map for each page batch, every requirement, all previous failures, and the complete failure evidence. That includes every element, state, heading, validation message and the page text at the point of failure. Trimming only happens if one request would overflow the 128k-token context window. When that happens it is logged and added to the generation's coverage notes, so it never happens silently.
-- **Limits used:** 128,000-token context window, 16,384 output tokens (`LLM_CONTEXT_WINDOW_TOKENS`, `LLM_MAX_OUTPUT_TOKENS`). There is no client-side pacing (`LLM_TOKENS_PER_MINUTE=0`); OpenAI rate-limit responses are waited out using the retry time OpenAI returns.
-- **Screenshots:** GPT-4o mini accepts images, so `LLM_VISION_MODEL=gpt-4o-mini` lets failure analysis look at the failure screenshot.
-- **Other providers:** any OpenAI-compatible endpoint still works through `LLM_BASE_URL`, `LLM_API_KEY` and `LLM_MODEL`. For Groq's free tier, set `LLM_COMPACT_CONTEXT=true` and `LLM_TOKENS_PER_MINUTE=8000` (see `.env.example`).
+- **Limits used:** 128,000-token context window, 16,384 output tokens. A rate limiter shared by all workers keeps calls under `LLM_REQUESTS_PER_MINUTE` / `LLM_TOKENS_PER_MINUTE`; 429s wait for OpenAI's retry hint, transient errors back off exponentially.
+- **Per-stage models:** `LLM_MODEL` is the default; `LLM_MODEL_GENERATION`, `LLM_MODEL_DISCOVERY`, `LLM_MODEL_ANALYSIS`, `LLM_MODEL_RUN_ANALYSIS` override it per stage.
+- **Structured outputs:** every stage sends its JSON schema and validates the answer (one repair round), cached for identical prompts (`LLM_CACHE_*`). Tokens and estimated cost are logged per call and shown per run in the report.
+- **No silent fallback:** there is no backup provider. A failed call is recorded and listed in the report; affected conclusions are marked "needs review".
+- **Screenshots:** `LLM_VISION_MODEL=gpt-4o-mini` lets failure analysis look at the failure screenshot.
 
 **Without a key the platform still works end-to-end.** A deterministic rule-based generator and analyzer take over, and everything they produce is labelled `heuristic / rule-engine`, so nobody mistakes it for LLM output.
 

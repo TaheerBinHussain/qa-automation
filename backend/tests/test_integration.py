@@ -588,3 +588,84 @@ def test_report_layout_never_clips_a_column(client, app_map):
 
     out = asyncio.run(overflow())
     assert out["bad"] == [] and out["docWidth"] <= 794
+
+
+def test_llm_layer_validates_caches_logs_cost_and_reports_failures(client, app_map, monkeypatch):
+    """Phase 5: schema validation with one repair, prompt cache, per-run cost logging, failures shown in the report."""
+    import uuid as _uuid
+
+    from app.core.config import settings
+    from app.db.session import SessionLocal
+    from app.models import AIGeneration, TestResult, TestRun
+    from app.services.analysis.analyzer import analyze_failures
+    from app.services.llm.client import LLMResponse, LLMUnavailable
+    from app.services.llm.prompts import FAILURE_ANALYSIS
+    from app.services.llm.records import run_llm
+    from app.services.reports.builder import build_report_data, render_html
+
+    class Model:
+        provider, model, vision_model = "openai", "gpt-4o-mini", ""
+        calls = 0
+
+        def is_available(self):
+            return True
+
+        supports_vision = False
+
+        def for_task(self, task):
+            return self
+
+        def complete_json(self, system, user, **kw):
+            Model.calls += 1
+            assert kw["schema"]["title"] == "FailureAnalysisOutput"  # the stage's schema is sent
+            data = {"classification": "test_defect"} if "did not match the required schema" not in user else \
+                {"summary": "Fixed answer", "classification": "test_defect", "confidence": 0.8}
+            return LLMResponse(data=data, raw_text=json.dumps(data), provider="openai", model="gpt-4o-mini",
+                               tokens_in=1000, tokens_out=200)
+
+    monkeypatch.setattr(settings, "llm_cache_enabled", True)
+    marker = _uuid.uuid4().hex  # a prompt no earlier test run has cached
+    with SessionLocal() as db:
+        resp, gen = run_llm(db, template=FAILURE_ANALYSIS, context={"case": marker}, org_id=None, project_id=None,
+                            run_id="run-x", llm=Model())
+        assert resp.data["summary"] == "Fixed answer" and Model.calls == 2  # one repair round
+        assert gen.status == "succeeded" and gen.run_id == "run-x" and gen.tokens_in == 2000
+        assert gen.cost_usd == round(2000 / 1e6 * 0.15 + 400 / 1e6 * 0.60, 6)
+        assert any("schema repair" in n for n in gen.output_summary["notes"])
+        again, gen2 = run_llm(db, template=FAILURE_ANALYSIS, context={"case": marker}, org_id=None, project_id=None,
+                              llm=Model())
+        assert Model.calls == 2 and gen2.cached and gen2.cost_usd == 0.0 and again.data["summary"] == "Fixed answer"
+        db.commit()
+
+    # A failing provider: recorded, the undecided cluster stays open, and the report says so.
+    class Down(Model):
+        def complete_json(self, system, user, **kw):
+            raise LLMUnavailable("LLM call failed after 3 attempts: 503 Service Unavailable")
+
+    monkeypatch.setattr("app.services.analysis.analyzer.get_llm", lambda: Down())
+    monkeypatch.setattr("app.services.llm.records.get_llm", lambda: Down())
+    h, pid, target, env, dr_id, org_id = _seed_project_with_map(client, app_map)
+    r = client.post(f"/api/v1/projects/{pid}/tests", headers=h, json={
+        "title": "Banner text", "expected_result": "works", "steps": [{"action": "goto", "value": "/"}, {"action": "assert_http_ok"}]})
+    client.post(f"/api/v1/tests/{r.json()['id']}/approve", headers=h)
+    run_id = client.post(f"/api/v1/projects/{pid}/runs", headers=h, json={}).json()["id"]
+    now = datetime.now(timezone.utc)
+    with SessionLocal() as db:
+        run = db.get(TestRun, run_id)
+        p = run.config["tests"][0]
+        res = TestResult(run_id=run.id, test_case_id=p["test_case_id"], test_case_version_id=p["version_id"],
+                         test_key=p["test_key"], test_version=1, status="FAILED", error_type="Assertion",
+                         error_message="Expected page to contain 'Welcome back'", actual="Hello", expected="works",
+                         started_at=now, finished_at=now, finalized=True, failed_step_index=2)
+        db.add(res)
+        db.commit()
+        (a,) = analyze_failures(db, run, [res], org_id=org_id, job_id=None)
+        db.commit()
+        assert a.details["bucket"] == "needs_review" and a.classification == "inconclusive"
+        assert a.details["ai_status"].startswith("failed") and "provisional verdict" in a.root_cause_hypothesis
+        failed = db.scalars(select(AIGeneration).where(AIGeneration.run_id == run.id, AIGeneration.status == "failed")).all()
+        assert len(failed) == 1 and "503" in failed[0].error
+        data = build_report_data(db, run)
+    assert data["ai_usage"]["failed_calls"] == 1 and data["headline"]["by_bucket"]["needs_review"] == 1
+    html = render_html(data, include_images=False)
+    assert "Failed AI calls" in html and "Nothing fell back silently" in html

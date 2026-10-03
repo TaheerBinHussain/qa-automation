@@ -70,21 +70,20 @@ def test_never_claims_fixed():
     assert "fixed" not in no_fix_claims("The bug has been fixed in this build").replace("not proof of a fix", "")
 
 
-def test_daily_quota_fails_fast_and_vision_falls_back_to_text_model(monkeypatch):
+def test_daily_quota_fails_fast_without_switching_model(monkeypatch):
     seen = []
 
     def handler(req):
         body = json.loads(req.content)
         seen.append(body["model"])
-        if body["model"] == "vision-m":
-            return httpx.Response(429, headers={"retry-after": "1520"}, json={"error": {
-                "message": "Rate limit reached on tokens per day (TPD): Limit 200000. Please try again in 25m19.7s."}})
-        return _ok('{"summary": "ok"}')
+        return httpx.Response(429, headers={"retry-after": "1520"}, json={"error": {
+            "message": "Rate limit reached on tokens per day (TPD): Limit 200000. Please try again in 25m19.7s."}})
 
     c = _client_with(handler, monkeypatch)
     c.vision_model = "vision-m"
-    r = c.complete_json("s", "u", image_png=b"\x89PNG")
-    assert r.data == {"summary": "ok"} and seen == ["vision-m", "m"]  # one try on vision, then text model
+    with pytest.raises(LLMUnavailable):
+        c.complete_json("s", "u", image_png=b"\x89PNG")
+    assert seen == ["vision-m"]  # no silent retry on another model
 
 
 def test_daily_quota_does_not_wait(monkeypatch):
@@ -93,23 +92,21 @@ def test_daily_quota_does_not_wait(monkeypatch):
         c2.complete_json("s", "u")  # no long waiting loop
 
 
-def test_backup_provider_used_when_primary_out_of_quota(monkeypatch):
-    from app.core.config import settings
-
+def test_no_backup_provider_even_if_old_fallback_variables_are_set(monkeypatch):
+    """Phase 5: a failed call is reported, never answered by another provider (the RUN-21 Gemini fallback)."""
+    monkeypatch.setenv("LLM_FALLBACK_BASE_URL", "https://backup.test/v1")
+    monkeypatch.setenv("LLM_FALLBACK_API_KEY", "backup-key-123456")
+    monkeypatch.setenv("LLM_FALLBACK_MODEL", "backup-m")
     hosts = []
 
     def handler(req):
         hosts.append(req.url.host)
-        if req.url.host == "llm.test":
-            return httpx.Response(429, json={"error": {"message": "tokens per day (TPD) limit reached, try again in 20m1s"}})
-        return _ok('{"from": "backup"}')
+        return httpx.Response(429, json={"error": {"message": "tokens per day (TPD) limit reached, try again in 20m1s"}})
 
-    monkeypatch.setattr(settings, "llm_fallback_base_url", "https://backup.test/v1")
-    monkeypatch.setattr(settings, "llm_fallback_api_key", "backup-key-123456")
-    monkeypatch.setattr(settings, "llm_fallback_model", "backup-m")
     c = _client_with(handler, monkeypatch)
-    r = c.complete_json("s", "u")
-    assert r.data == {"from": "backup"} and r.provider.startswith("fallback:") and hosts == ["llm.test", "backup.test"]
+    with pytest.raises(LLMUnavailable):
+        c.complete_json("s", "u")
+    assert hosts == ["llm.test"]
 
 
 def test_analysis_tasks_use_analysis_model(monkeypatch):
@@ -221,7 +218,7 @@ def test_defaults_target_gpt_4o_mini():
 
     d = {k: f.default for k, f in Settings.model_fields.items()}
     assert (d["llm_provider"], d["llm_model"], d["llm_base_url"]) == ("openai", "gpt-4o-mini", "https://api.openai.com/v1")
-    assert d["llm_tokens_per_minute"] == 0 and d["llm_compact_context"] is False
+    assert (d["llm_requests_per_minute"], d["llm_tokens_per_minute"]) == (300, 150000) and d["llm_compact_context"] is False
     assert (d["llm_context_window_tokens"], d["llm_max_output_tokens"]) == (128000, 16384)
 
 
@@ -278,7 +275,7 @@ def test_run_llm_sends_placeholders_and_restores_real_values(tmp_path, monkeypat
     import json
 
     from app.services.llm.client import LLMResponse
-    from app.services.llm.prompts import TEST_GENERATION
+    from app.services.llm.prompts import MANUAL_CONVERSION
     from app.services.llm.records import run_llm
 
     sent = {}
@@ -286,7 +283,7 @@ def test_run_llm_sends_placeholders_and_restores_real_values(tmp_path, monkeypat
     class Model:
         provider, model, vision_model = "fake", "fake-1", ""
 
-        def complete_json(self, system, user, image_png=None, max_tokens=0):
+        def complete_json(self, system, user, image_png=None, max_tokens=0, **kw):
             sent["user"] = user
             data = {"steps": [{"action": "assert_attribute", "value": "href=mailto:[EMAIL_1]"}]}
             return LLMResponse(data=data, raw_text=json.dumps(data), provider="fake", model="fake-1")
@@ -298,9 +295,118 @@ def test_run_llm_sends_placeholders_and_restores_real_values(tmp_path, monkeypat
         def flush(self):
             pass
 
+        def get(self, *a):
+            return None
+
+        def merge(self, obj):
+            pass
+
     monkeypatch.setattr("app.services.llm.records.get_storage", lambda: type("S", (), {
         "put": lambda self, key, data, ct: type("O", (), {"key": key})()})())
-    resp, _ = run_llm(DB(), template=TEST_GENERATION, context={"text": "Email Info@zahrun.com, password=hunter2"},
+    resp, _ = run_llm(DB(), template=MANUAL_CONVERSION, context={"text": "Email Info@zahrun.com, password=hunter2"},
                       org_id=None, project_id=None, llm=Model())
     assert "Info@zahrun.com" not in sent["user"] and "[EMAIL_1]" in sent["user"] and "hunter2" not in sent["user"]
     assert resp.data["steps"][0]["value"] == "href=mailto:Info@zahrun.com"
+
+
+# ---------------- Phase 5: provider layer ----------------
+def test_each_stage_uses_its_configured_model(monkeypatch):
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "llm_model", "gpt-4o-mini")
+    monkeypatch.setattr(settings, "llm_model_analysis", "gpt-4o")
+    monkeypatch.setattr(settings, "llm_model_generation", "")
+    assert LLMClient().for_task("failure_analysis").model == "gpt-4o"
+    assert LLMClient().for_task("run_analysis").model == "gpt-4o"  # follows analysis unless set on its own
+    assert LLMClient().for_task("test_generation").model == "gpt-4o-mini"
+    monkeypatch.setattr(settings, "llm_model_run_analysis", "gpt-4.1-mini")
+    assert LLMClient().for_task("run_analysis").model == "gpt-4.1-mini"
+
+
+def test_structured_output_schema_is_sent_and_downgraded_only_when_rejected(monkeypatch):
+    bodies = []
+
+    def handler(req):
+        body = json.loads(req.content)
+        bodies.append(body["response_format"])
+        if body["response_format"]["type"] == "json_schema" and len(bodies) == 1:
+            return httpx.Response(400, json={"error": {"message": "Invalid parameter: 'response_format' of type 'json_schema' "
+                                                                  "is not supported with this model"}})
+        return _ok('{"summary": "fine"}')
+
+    c = _client_with(handler, monkeypatch)
+    r = c.complete_json("s", "u", schema={"type": "object", "properties": {"summary": {"type": "string"}}}, schema_name="failure_analysis")
+    assert bodies[0]["type"] == "json_schema" and bodies[0]["json_schema"]["name"] == "failure_analysis"
+    assert bodies[1] == {"type": "json_object"} and r.data == {"summary": "fine"}
+    assert any("JSON schema" in n for n in r.notes)  # recorded, not silent
+
+
+def test_transient_errors_back_off_exponentially(monkeypatch):
+    sleeps, calls = [], []
+
+    def handler(req):
+        calls.append(1)
+        return httpx.Response(503) if len(calls) < 3 else _ok('{"ok": true}')
+
+    c = _client_with(handler, monkeypatch)
+    monkeypatch.setattr(llm_client.time, "sleep", lambda s: sleeps.append(s))
+    assert c.complete_json("s", "u").data == {"ok": True}
+    assert len(sleeps) == 2 and 2 <= sleeps[0] < 3 and 4 <= sleeps[1] < 5
+
+
+def test_rate_limiter_holds_requests_and_tokens_per_minute():
+    from app.services.llm.client import RateLimiter
+
+    now = [120.0]
+    waits = []
+
+    def sleep(s):
+        waits.append(s)
+        now[0] += s
+
+    rl = RateLimiter(rpm=2, tpm=1000, clock=lambda: now[0], sleep=sleep)
+    rl.acquire(100)
+    rl.acquire(100)
+    assert waits == []
+    rl.acquire(100)  # third request in the same minute waits for the next window
+    assert len(waits) == 1 and int(now[0] // 60) == 3
+    rl.acquire(950)  # 100 + 950 tokens exceed 1000 in this window
+    assert len(waits) == 2
+    big = RateLimiter(rpm=0, tpm=1000, clock=lambda: now[0], sleep=sleep)
+    big.acquire(5000)  # a single request larger than the budget is let through rather than blocked forever
+    assert len(waits) == 2
+
+
+def test_cost_estimates_from_token_counts(monkeypatch):
+    from app.core.config import settings
+    from app.services.llm.client import LLMResponse, cost_usd
+
+    assert cost_usd("gpt-4o-mini", 1_000_000, 1_000_000) == 0.75
+    assert cost_usd("gpt-4o-mini-2024-07-18", 2000, 1000) == round(2000 / 1e6 * 0.15 + 1000 / 1e6 * 0.60, 6)
+    assert cost_usd("some-unknown-model", 1000, 1000) is None  # never guessed
+    monkeypatch.setattr(settings, "llm_prices", '{"some-unknown-model": [1.0, 2.0]}')
+    assert cost_usd("some-unknown-model", 1_000_000, 1_000_000) == 3.0
+    assert LLMResponse(data={}, raw_text="", provider="openai", model="gpt-4o", tokens_in=10, cached=True).cost_usd == 0.0
+
+
+def test_api_key_never_leaves_the_process(monkeypatch, caplog):
+    import logging
+
+    from app.core.logging import RedactingJsonFormatter as JsonFormatter
+    from app.core.redaction import redact_obj, redact_text
+
+    key = "sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcd"
+    c = _client_with(lambda req: httpx.Response(401, json={"error": {"message": f"Incorrect API key provided: {key}"}}),
+                     monkeypatch)
+    c.api_key = key
+    from app.core.redaction import secret_registry
+
+    secret_registry.register(key)
+    assert key not in repr(c)
+    with pytest.raises(LLMUnavailable) as exc:
+        c.complete_json("s", "u")
+    assert key not in str(exc.value)  # provider echoes the key: scrubbed
+    record = logging.LogRecord("t", logging.ERROR, __file__, 1, f"calling with {key}", None, None)
+    assert key not in JsonFormatter().format(record)
+    assert key not in str(redact_obj({"report": {"note": f"key {key}"}}, mask_keys=False))
+    assert redact_text(f"Bearer {key}") == "Bearer [REDACTED]"

@@ -216,7 +216,8 @@ def _ai_review(db: Session, run: TestRun, rep: TestResult, test: TestCase, verdi
                 image = None
     try:
         resp, gen = run_llm(db, template=FAILURE_ANALYSIS, context=ctx, org_id=org_id, project_id=run.project_id,
-                            job_id=job_id, image_png=image, max_tokens=1500 if settings.llm_compact_context else 4000)
+                            job_id=job_id, run_id=run.id, image_png=image,
+                            max_tokens=1500 if settings.llm_compact_context else 4000)
     except LLMUnavailable as exc:
         return None, None, f"failed: {str(exc)[:200]}"
     try:
@@ -287,6 +288,13 @@ def analyze_failures(db: Session, run: TestRun, results: list[TestResult], *, or
                 ai_used += int(gen is not None)
         final_cls = ai.classification if ai is not None else verdict.classification
         bucket = verdict.bucket if ai is None else _BUCKET_OF.get(final_cls, BUCKET_REVIEW)
+        provisional = ""
+        if ai is None and not verdict.decisive and (ai_status.startswith("failed") or ai_status.startswith("skipped")):
+            # No silent fallback: an undecided cluster whose AI review failed (or was skipped by the configured limit)
+            # stays open for a person instead of taking the rule engine's provisional verdict.
+            provisional = (f"AI analysis {ai_status}. The rule engine's provisional verdict was "
+                           f"'{verdict.classification.replace('_', ' ')}'; a person needs to decide.")
+            final_cls, bucket = FC.INCONCLUSIVE.value, BUCKET_REVIEW
         confirmed = bucket == BUCKET_DEFECT
         dev_actions = (ai.developer_remediation if ai is not None and ai.developer_remediation else verdict.developer_actions) \
             if confirmed else []
@@ -294,6 +302,8 @@ def analyze_failures(db: Session, run: TestRun, results: list[TestResult], *, or
         if ai is not None and not confirmed:
             test_actions = test_actions + [a for a in ai.qa_remediation if a not in test_actions]
         reason = ai.root_cause_hypothesis if ai is not None and ai.root_cause_hypothesis else verdict.reason
+        if provisional:
+            reason = f"{provisional} {verdict.reason}"
         source = (gen.provider, gen.model, gen.prompt_version) if ai is not None and gen is not None else \
             ("rules", "rule-engine", RULES_VERSION)
         for m in members:
@@ -304,7 +314,7 @@ def analyze_failures(db: Session, run: TestRun, results: list[TestResult], *, or
                        "security_finding": mv.security_finding and confirmed,
                        "developer_actions": dev_actions, "test_actions": [a.replace(rep.test_key, m.test_key) for a in test_actions],
                        "uncertainty_reason": ai.uncertainty_reason if ai is not None else
-                       ("Needs a person to decide" if bucket == BUCKET_REVIEW else "")}
+                       (provisional or ("Needs a person to decide" if bucket == BUCKET_REVIEW else ""))}
             a = AIAnalysis(
                 run_id=run.id, test_result_id=m.id, scope="failure", test_key=m.test_key, classification=final_cls,
                 summary=no_fix_claims(f"{tests[m.test_case_id].title}: {reason}")[:2000],
@@ -407,7 +417,7 @@ def analyze_run(db: Session, run: TestRun, *, org_id: str, job_id: str | None) -
         }
         try:
             resp, gen = run_llm(db, template=RUN_ANALYSIS, context=ctx, org_id=org_id, project_id=run.project_id,
-                                job_id=job_id, max_tokens=2500 if settings.llm_compact_context else 8000)
+                                job_id=job_id, run_id=run.id, max_tokens=2500 if settings.llm_compact_context else 8000)
             try:
                 out = RunAnalysisOutput.model_validate(resp.data)
                 provider, model, version = gen.provider, gen.model, gen.prompt_version

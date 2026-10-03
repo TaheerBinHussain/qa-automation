@@ -104,6 +104,26 @@ class AIGeneration(IdMixin, TimestampMixin, Base):
     error: Mapped[str] = mapped_column(Text, default="", nullable=False)
     output_summary: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
     job_id: Mapped[str | None] = mapped_column(String(36))
+    run_id: Mapped[str | None] = mapped_column(String(36), index=True)  # set for analysis of a test run
+    cost_usd: Mapped[float | None] = mapped_column(Float)  # estimate from token counts; None = price unknown
+    cached: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)  # answered from the prompt cache
+    attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+
+
+class LLMCacheEntry(Base):
+    """Answer to an identical prompt (same model, prompt version, input, image and output budget)."""
+
+    __tablename__ = "llm_cache"
+
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    purpose: Mapped[str] = mapped_column(String(40), nullable=False)
+    model: Mapped[str] = mapped_column(String(120), nullable=False)
+    data: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    raw_text: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    tokens_in: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    tokens_out: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    hits: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
 class TestCase(IdMixin, TimestampMixin, Base):

@@ -17,6 +17,7 @@ from app.models.testing import (
     ApplicationElement,
     ApplicationPage,
     DiscoveryRun,
+    LLMCacheEntry,
     TestCase,
     TestCaseVersion,
 )
@@ -24,7 +25,7 @@ from app.models.testing import (
 __all__ = [
     "Base", "Organization", "User", "Membership", "RefreshToken", "ApiKey", "Project", "ProjectMember",
     "Environment", "Target", "Secret", "Credential", "AuthSession", "Requirement", "DiscoveryRun",
-    "ApplicationPage", "ApplicationElement", "AIGeneration", "TestCase", "TestCaseVersion", "TestRun",
+    "ApplicationPage", "ApplicationElement", "AIGeneration", "LLMCacheEntry", "TestCase", "TestCaseVersion", "TestRun",
     "TestResult", "StepResult", "EvidenceArtifact", "AIAnalysis", "Recommendation", "Report", "Job",
     "AuditLog", "UsageRecord", "Webhook", "WebhookDelivery",
 ]
