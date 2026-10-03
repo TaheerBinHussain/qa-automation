@@ -94,6 +94,8 @@ def update_test_case(db: Session, tc: TestCase, changes: dict, *, user_id: str |
         tc.confidence = report.confidence
         tc.priority = report.priority
         tc.validated_at = datetime.now(timezone.utc)
+        # Review flags always reflect the latest validation.
+        tc.tags = [t for t in (tc.tags or []) if t not in ("needs-review", "hypothesis")] + report.tags
         if report.is_destructive:
             tc.is_destructive = True
     tc.current_version += 1

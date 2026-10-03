@@ -2,6 +2,13 @@
 
 * Validates each test against the Application Map: element references must exist,
   otherwise the step is labelled `inferred` (the AI may not silently invent UI).
+* Grounding: a test whose expectation contradicts what discovery observed (a redirect on a page that loaded
+  publicly, an age gate that is hidden, access control where no page needs login) is a hypothesis. It needs review,
+  is never P0 and never runs unreviewed.
+* Expected text that was never observed on the site becomes a soft check: if it fails, the expectation is
+  unverified, not an application defect.
+* Locators are checked against the observed element (exists, visible to users, enabled, on the page the step is on,
+  unique); an invented locator next to a valid element reference is replaced by the observed one.
 * Every navigation target must be inside the configured scope.
 * Destructive actions are detected and the test is marked destructive (disabled by default).
 * Structural completeness: starts with navigation, contains at least one assertion.
@@ -15,7 +22,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qsl, urljoin, urlparse
 
 from app.services.scope import Scope
 
@@ -28,6 +35,30 @@ ASSERT_ACTIONS_PREFIX = "assert_"
 ACCESS_CLAIM = re.compile(
     r"access control|unauthori[sz]ed|unauthenticated|protected (page|content|product|area)|restricted (content|access|page|catalog)|"
     r"age[\s-]?(verification|restricted|gate)|redirect\w* (to |unauthenticated \w+ to )?(the )?log ?in", re.I)
+# A test claiming to act as a signed-in user.
+AUTH_CLAIM = re.compile(r"\b(as (an? )?(authenticated|logged[- ]in|signed[- ]in) (user|customer)|while (logged|signed) in|"
+                        r"after (logging|signing) in|authenticated user)\b", re.I)
+NAVIGATION_TITLE = re.compile(r"\b(navigat\w*|between|from\b.+\bto\b|go(es)? to|goes? back|journey|opens?|visits?)\b", re.I)
+# Pages a navigation title may name, and the paths that count as visiting them.
+PAGE_CONCEPTS: dict[str, tuple[str, str]] = {
+    "home": (r"\b(home|start) ?page\b|\bhome\b", r"^/$"),
+    "catalog": (r"\bcatalog(ue)?\b|\bshop all\b|\ball products\b|\bcollections? (page|list)",
+                r"^/(collections(/[^/]+)?|catalog|shop|products)$"),
+    "cart": (r"\b(cart|basket|bag) page\b|\bto (the )?(cart|basket)\b", r"^/cart\b"),
+    "contact": (r"\bcontact (us )?page\b", r"contact"),
+    "blog": (r"\bblog\b", r"/blogs?\b"),
+    "search": (r"\bsearch (results )?page\b", r"^/search"),
+}
+LOGIN_URL = re.compile(r"log[-_ ]?in|sign[-_ ]?in|(^|/)account\b|(^|/)auth\b|(^|/)sso\b", re.I)
+CREDENTIAL_PLACEHOLDER = re.compile(r"\{\{\s*credential\.", re.I)
+TEXT_EXPECTATIONS = ("assert_text", "assert_validation_message", "assert_title")
+ELEMENT_ACTIONS = ("click", "dblclick", "fill", "clear", "type", "select_option", "check", "uncheck", "press", "hover",
+                   "upload_file")
+# Generic CSS that matches many elements; never a usable primary locator on its own.
+GENERIC_CSS = re.compile(r"^\s*(button|a|input|div|span|form|textarea|select|li|img|\*)\s*$", re.I)
+_CLICK_TARGET = re.compile(r"\b(?i:click|press|tap|select|open|choose|toggle)\s+(?i:on\s+)?(?i:the\s+)?"
+                           r"((?:[A-Z][\w'&-]*|[A-Z]{2,})(?:\s+(?:[A-Z][\w'&-]*|[A-Z]{2,}|to|of|and|&|a|the))*)")
+_STOP = {"the", "a", "an", "to", "of", "and", "on", "in", "for", "with", "button", "link", "page", "icon", "tab"}
 
 
 @dataclass
@@ -40,21 +71,131 @@ class ValidationReport:
     priority: str = "P2"
     dedupe_hash: str = ""
     title_key: str = ""
+    # Must be reviewed by a person before it can run: it contradicts observation or cannot act as written.
+    needs_review: bool = False
+    review_reasons: list[str] = field(default_factory=list)
+    hypothesis: bool = False  # the expected behaviour contradicts what discovery observed
+
+    def review(self, reason: str, *, hypothesis: bool = False) -> None:
+        self.needs_review = True
+        self.hypothesis = self.hypothesis or hypothesis
+        if reason not in self.review_reasons:
+            self.review_reasons.append(reason)
+
+    @property
+    def tags(self) -> list[str]:
+        return (["needs-review"] if self.needs_review else []) + (["hypothesis"] if self.hypothesis else [])
 
 
-def _index_elements(app_map: dict) -> tuple[dict[str, dict], dict[str, dict]]:
+def _norm_text(s: Any) -> str:
+    s = str(s or "").lower().replace("’", "'").replace("‘", "'").replace("–", "-").replace("—", "-")
+    s = s.replace("“", '"').replace("”", '"')
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _path(url_or_route: str) -> str:
+    p = urlparse(url_or_route or "").path or "/"
+    return p.rstrip("/") or "/"
+
+
+@dataclass
+class MapIndex:
+    """Everything the validator needs from an Application Map, computed once per validation job."""
+
+    by_key: dict[str, dict]
+    by_locator: dict[str, list[dict]]
+    pages_by_path: dict[str, dict]
+    observed_text: str  # every text discovery saw rendered (lower-cased, normalized)
+    hidden_text: dict[str, str]  # page_key -> texts that exist on the page but are not shown
+    page_names: list[tuple[str, str]]  # (lower-cased page title, path)
+    protected_paths: set[str] = field(default_factory=set)  # observed to need login (incl. login redirects' targets)
+
+    def is_protected(self, path: str) -> bool:
+        path = _path(path)
+        return any(path == p or path.startswith(p.rstrip("/") + "/") for p in self.protected_paths)
+
+    def page_at(self, url_or_route: str) -> dict | None:
+        return self.pages_by_path.get(_path(url_or_route))
+
+    def page_like(self, url_or_route: str) -> dict | None:
+        """The observed page, or one built from the same template: shops serve a product under several paths
+        (/products/x, /collections/all/products/x), and sibling pages (/products/y) share their controls."""
+        path = _path(url_or_route)
+        if path in self.pages_by_path:
+            return self.pages_by_path[path]
+        slug = re.search(r"/products/[^/]+$", path)
+        if slug:
+            same = next((p for k, p in self.pages_by_path.items() if k.endswith(slug.group(0))), None)
+            if same is not None:
+                return same
+            return next((p for k, p in self.pages_by_path.items() if "/products/" in k), None)
+        parent = path.rsplit("/", 1)[0]
+        return next((p for k, p in self.pages_by_path.items() if k.rsplit("/", 1)[0] == parent and parent), None)
+
+    def observed(self, text: str) -> bool:
+        t = _norm_text(text).strip("'\"")
+        return bool(t) and t in self.observed_text
+
+    def hidden_on(self, text: str, page: dict | None) -> bool:
+        t = _norm_text(text).strip("'\"")
+        if not t:
+            return False
+        pages = [page] if page else []
+        hidden = " | ".join(self.hidden_text.get(p.get("page_key", ""), "") for p in pages) if pages else \
+            " | ".join(self.hidden_text.values())
+        return t in hidden and t not in self.observed_text
+
+
+def build_index(app_map: dict) -> MapIndex:
     by_key: dict[str, dict] = {}
-    by_locator: dict[str, dict] = {}
+    by_locator: dict[str, list[dict]] = {}
+    pages_by_path: dict[str, dict] = {}
+    texts: list[str] = []
+    hidden: dict[str, str] = {}
+    names: dict[str, str] = {}
+    protected: set[str] = set()
     for p in app_map.get("pages", []):
+        pages_by_path.setdefault(_path(p.get("route", "")), p)
+        if p.get("requires_auth"):
+            protected.add(_path(p.get("route", "")))
+        # Discovery that lands on a login page carrying a return URL saw that URL redirect to login.
+        for key, val in parse_qsl(urlparse(p.get("url") or p.get("route") or "").query):
+            if key.lower() in ("return_url", "returnurl", "return_to", "redirect", "redirect_uri", "next", "continue") \
+                    and "login" in (p.get("page_kinds") or []) and val.startswith("/"):
+                protected.add(_path(val))
+        texts += [p.get("visible_text", ""), p.get("title", ""), p.get("meta_description", "")]
+        texts += [h.get("text", "") for h in p.get("headings", [])]
+        texts += list(p.get("observed_error_texts", []))
+        for f in p.get("forms", []):
+            for v in f.get("validation_observed", []):
+                texts += [pr.get("message", "") for pr in v.get("probes", [])]
+        for st in p.get("states", []) or []:
+            texts += [c.get("after", "") for c in st.get("changes", [])] + list(st.get("revealed_names", []))
+        if p.get("hidden_texts"):
+            hidden[p.get("page_key", "")] = _norm_text(" | ".join(p["hidden_texts"]))
+        title = re.split(r"\s[|\-–—]\s", p.get("title") or "")[0].strip()
+        if len(title) >= 4:
+            names.setdefault(title.lower(), _path(p.get("route", "")))
         for e in p.get("elements", []):
-            by_key[e["element_key"]] = {**e, "_page": p["page_key"], "_route": p["route"]}
-            for l in e.get("locators", []):
-                by_locator[_loc_key(l)] = by_key[e["element_key"]]
-    return by_key, by_locator
+            item = {**e, "_page": p.get("page_key", ""), "_route": p.get("route", "")}
+            by_key[e["element_key"]] = item
+            for loc in e.get("locators", []):
+                by_locator.setdefault(_loc_key(loc), []).append(item)
+            texts += [e.get("accessible_name", ""), e.get("text", ""), e.get("label", ""), e.get("placeholder", "")]
+    return MapIndex(by_key=by_key, by_locator=by_locator, pages_by_path=pages_by_path,
+                    observed_text=_norm_text(" | ".join(t for t in texts if t)), hidden_text=hidden,
+                    page_names=sorted(names.items(), key=lambda kv: -len(kv[0])), protected_paths=protected)
+
+
+# Kept for callers that index once per job.
+_index_elements = build_index
 
 
 def _loc_key(l: dict) -> str:
-    return f"{l.get('strategy')}|{(l.get('role') or '').lower()}|{str(l.get('value', '')).strip().lower()}"
+    value = str(l.get("value", "")).strip().lower()
+    if l.get("strategy") in ("css", "xpath"):
+        value = value.replace("'", '"')  # input[name='x'] and input[name="x"] are the same selector
+    return f"{l.get('strategy')}|{(l.get('role') or '').lower()}|{value}"
 
 
 def _norm_value(v: Any) -> str:
@@ -77,13 +218,56 @@ def title_key(title: str) -> str:
     return " ".join(sorted(w for w in t.split() if w not in stop))
 
 
-def validate_test(spec: dict, app_map: dict, scope: Scope, base_url: str, *, indexes=None) -> tuple[dict, ValidationReport]:
-    """Return (possibly annotated spec, report). The spec's steps get element_ref / inferred filled in."""
-    by_key, by_locator = indexes or _index_elements(app_map)
+def _words(s: str) -> set[str]:
+    return {w for w in re.findall(r"[a-z0-9]{3,}", _norm_text(s)) if w not in _STOP}
+
+
+def _best_locator(el: dict) -> dict | None:
+    locs = [dict(l) for l in el.get("locators", [])]
+    for l in locs:
+        l.pop("attr", None)
+    semantic = [l for l in locs if l["strategy"] not in ("css", "xpath")]
+    structural = [l for l in locs if l["strategy"] in ("css", "xpath")]
+    ordered = (structural + semantic) if el.get("ambiguous_name") else (semantic + structural)
+    return (ordered[0] | {"element_ref": el["element_key"]}) if ordered else None
+
+
+_TEXT_INPUT_TYPES = ("", "text", "email", "password", "search", "tel", "url", "number", "date", "time", "datetime-local", "month", "week")
+_ACTION_TARGETS = {
+    "fill": lambda e: (e.get("element_type") in ("input", "textarea", "textbox", "searchbox", "combobox", "spinbutton")
+                       and (e.get("input_type") or "") in _TEXT_INPUT_TYPES) or e.get("tag") == "textarea",
+    "clear": lambda e: e.get("element_type") in ("input", "textarea", "textbox", "searchbox", "combobox", "spinbutton"),
+    "type": lambda e: e.get("element_type") in ("input", "textarea", "textbox", "searchbox", "combobox", "spinbutton"),
+    "select_option": lambda e: e.get("element_type") in ("dropdown", "combobox", "listbox"),
+    "check": lambda e: e.get("element_type") in ("checkbox", "radio", "switch"),
+    "uncheck": lambda e: e.get("element_type") in ("checkbox", "switch"),
+    "upload_file": lambda e: e.get("element_type") == "file_upload" or e.get("input_type") == "file",
+}
+
+
+def _equivalent_on_page(el: dict, page: dict, idx: MapIndex) -> dict | None:
+    """The same control on another page (a footer field gets a new element key on every page)."""
+    name = _norm_text(el.get("accessible_name"))
+    for e in page.get("elements", []):
+        if e.get("element_type") == el.get("element_type") and _norm_text(e.get("accessible_name")) == name and name:
+            return idx.by_key.get(e["element_key"])
+    for e in page.get("elements", []):
+        if e.get("css") and e.get("css") == el.get("css"):
+            return idx.by_key.get(e["element_key"])
+    return None
+
+
+def validate_test(spec: dict, app_map: dict, scope: Scope, base_url: str, *, indexes: MapIndex | None = None,
+                  has_credentials: bool = False) -> tuple[dict, ValidationReport]:
+    """Return (possibly annotated spec, report). The spec's steps get element_ref / inferred / soft filled in."""
+    idx = indexes if isinstance(indexes, MapIndex) else build_index(app_map)
     rep = ValidationReport(confidence=float(spec.get("confidence", 0.5)), priority=spec.get("priority", "P2"))
     inferred = list(spec.get("inferred_items") or [])
     steps = spec.get("steps") or []
-    route_to_page = {p["route"]: p for p in app_map.get("pages", [])}
+    claim = " ".join(str(spec.get(k) or "") for k in ("title", "test_condition", "expected_result"))
+    visited: list[str] = []  # paths the test navigates to or asserts (what its title may refer to)
+    navigated: list[str] = []  # paths the test actually opens (what its access checks run against)
+    current: dict | None = None  # the observed page the next step runs on (None when unknown)
 
     if not steps or steps[0].get("action") not in ("goto", "set_viewport", "api_request"):
         rep.issues.append("Test does not start by navigating to an in-scope URL")
@@ -95,85 +279,91 @@ def validate_test(spec: dict, app_map: dict, scope: Scope, base_url: str, *, ind
         rep.blocking = True
 
     for i, s in enumerate(steps, start=1):
-        # Auto-correct a common AI mistake: checking visible text via assert_attribute("text=...").
-        if s.get("action") == "assert_attribute" and re.match(r"^\s*(text|innertext|textcontent|label)\s*=", str(s.get("value") or ""), re.I):
-            s["action"] = "assert_text"
-            s["value"] = str(s["value"]).split("=", 1)[1].strip()
-            rep.issues.append(f"Step {i}: auto-corrected assert_attribute(text=…) to assert_text")
+        _fix_assertion_shape(s, i, rep)
         action = s.get("action")
-        if action in ("goto", "api_request") and s.get("value") and "{{" not in str(s.get("value")):
-            url = urljoin(base_url, s["value"])
+        value = s.get("value")
+        if action in ("goto", "api_request") and value and "{{" not in str(value):
+            url = urljoin(base_url, value)
             if not scope.is_url_allowed(url):
-                rep.issues.append(f"Step {i}: URL {s['value']} is outside the allowed testing scope")
+                rep.issues.append(f"Step {i}: URL {value} is outside the allowed testing scope")
                 rep.blocking = True
             elif scope.is_path_excluded(url):
-                rep.issues.append(f"Step {i}: URL {s['value']} is in an excluded path")
+                rep.issues.append(f"Step {i}: URL {value} is in an excluded path")
                 rep.blocking = True
             elif action == "goto":
                 route = urlparse(url).path or "/"
-                if route not in route_to_page and not s.get("inferred") and "qa-nonexistent" not in route:
+                visited.append(_path(route))
+                navigated.append(_path(route))
+                current = idx.page_at(route)
+                if current is None and not s.get("inferred") and "qa-nonexistent" not in route:
                     s["inferred"] = True
                     inferred.append(f"Step {i}: route {route} was not observed during discovery")
-        if action in ("assert_url", "wait_for_url", "goto") and re.match(r"^\s*(tel|mailto|sms|whatsapp|intent):", str(s.get("value") or ""), re.I):
-            rep.issues.append(f"Step {i}: browsers do not navigate to '{str(s.get('value')).split(':')[0]}:' links during "
+        elif action in ("go_back", "go_forward", "reload", "clear_cookies"):
+            current = None if action != "reload" else current
+        if action in ("assert_url", "wait_for_url", "goto") and re.match(r"^\s*(tel|mailto|sms|whatsapp|intent):", str(value or ""), re.I):
+            rep.issues.append(f"Step {i}: browsers do not navigate to '{str(value).split(':')[0]}:' links during "
                               "automation; assert the link's href instead (assert_attribute value=\"href=tel:...\")")
             rep.blocking = True
+        if action == "assert_url" and value:
+            raw = str(value).strip("/") if str(value).startswith("/") and str(value).endswith("/") and len(str(value)) > 2 else str(value)
+            if not raw.startswith("^"):
+                visited.append(_path(raw if raw.startswith("/") else "/" + raw))
+            # Expecting a login redirect on a page discovery loaded publicly contradicts what was observed.
+            if (current is not None and LOGIN_URL.search(raw) and not LOGIN_URL.search(current.get("route", ""))
+                    and not idx.is_protected(current.get("route", "")) and (current.get("status_code") or 200) < 400
+                    and not any(st.get("action") in ("click", "press") for st in steps[:i - 1])):
+                rep.review(f"Step {i} expects a redirect to login from {current.get('route')}, but discovery loaded that "
+                           "page publicly without signing in", hypothesis=True)
         if action == "api_request" and s.get("method") in ("POST", "PUT", "PATCH", "DELETE"):
             if s.get("method") == "DELETE":
                 rep.is_destructive = True
+        if CREDENTIAL_PLACEHOLDER.search(str(value or "")) and not has_credentials:
+            msg = "Uses the project's login credentials, but none are configured: it will be reported Blocked until they are"
+            if msg not in rep.issues:
+                rep.issues.append(msg)
+
         loc = s.get("locator")
+        el = None
         if loc:
-            ref = loc.get("element_ref")
-            el = by_key.get(ref) if ref else None
-            if "[REDACTED" in str(loc.get("value", "")):
-                # Privacy redaction hid real page text from the AI; rebuild the locator from the observed element.
-                if el is not None and el.get("locators"):
-                    s["locator"] = loc = dict(next((l for l in el["locators"] if l["strategy"] in ("css", "testid")), el["locators"][0]),
-                                              element_ref=el["element_key"])
-                    loc.pop("attr", None)
-                    rep.issues.append(f"Step {i}: locator rebuilt from the application map (page text was redacted for the AI)")
-                else:
-                    rep.issues.append(f"Step {i}: locator refers to redacted text and cannot be resolved")
-                    rep.blocking = True
-            if ref and el is None:
-                s["inferred"] = True
-                loc["element_ref"] = None
-                inferred.append(f"Step {i}: element {ref} does not exist in the Application Map")
-            if el is None:
-                el = by_locator.get(_loc_key(loc))
-                if el is not None:
-                    loc["element_ref"] = el["element_key"]
-            if el is None and not s.get("inferred"):
-                s["inferred"] = True
-                inferred.append(f"Step {i}: locator {loc.get('strategy')}={str(loc.get('value'))[:60]!r} not observed in the Application Map")
-            if el is not None and str(action).startswith("assert_") and loc.get("strategy") in ("role", "text") \
-                    and re.search(r"\d", str(loc.get("value", ""))):
-                # Labels containing numbers (cart counters, totals) change during the test: use a structural locator first.
-                css = next((l for l in el.get("locators", []) if l["strategy"] in ("testid", "css")), None)
-                if css and css.get("value") != loc.get("value"):
-                    s["fallback_locators"] = [dict(loc)] + list(s.get("fallback_locators") or [])
-                    s["locator"] = loc = {k: v for k, v in css.items() if k != "attr"} | {"element_ref": el["element_key"]}
-            if el is not None:
-                # Enrich with fallbacks from the observed element to reduce locator fragility.
-                if not s.get("fallback_locators"):
-                    fb = [dict(l, element_ref=el["element_key"]) for l in el.get("locators", [])
-                          if _loc_key(l) != _loc_key(loc)][:3]
-                    for l in fb:
-                        l.pop("attr", None)
-                    s["fallback_locators"] = fb
-                if action in ("click", "press", "dblclick") and el.get("is_destructive"):
-                    rep.is_destructive = True
-        if str(action).startswith("assert_") and "[REDACTED" in str(s.get("value") or ""):
+            el = _check_locator(s, i, loc, current, idx, rep, inferred)
+            loc = s.get("locator")
+            if el is not None and action in ("click", "press", "dblclick") and el.get("is_destructive"):
+                rep.is_destructive = True
+            if el is not None and action in ELEMENT_ACTIONS:
+                _check_description_matches(s, i, el, rep)
+        if str(action).startswith("assert_") and "[REDACTED" in str(value or ""):
             rep.issues.append(f"Step {i}: expected value was redacted for privacy; edit the test to use the real text")
             rep.blocking = True
         if action in ("click", "press") and DESTRUCTIVE_TEXT.search(f"{s.get('description', '')} {loc.get('value', '') if loc else ''}"):
             rep.is_destructive = True
+        _check_expectation(s, i, current, idx, rep, inferred)
+        # Track the page the next step runs on: a link moves the test to its target, submitting a form may navigate
+        # anywhere, an unknown control may too. Other clicks (menus, filters, add-to-cart) stay on the page.
+        if action in ("click", "press"):
+            href = (el or {}).get("href") or ""
+            same_page_anchor = "#" in href and current is not None and _path(href) == _path(current.get("route", ""))
+            if href and not same_page_anchor and scope.is_url_allowed(urljoin(base_url, href)):
+                visited.append(_path(href))
+                navigated.append(_path(href))
+                exact = idx.page_at(href)
+                like = exact or idx.page_like(href)
+                # A page of the same template is good enough to find shared controls, not to say one is missing.
+                current = exact if exact is not None else ({**like, "_exact": False} if like is not None else None)
+            elif el is None or el.get("form_key"):
+                current = None
 
-    claim = " ".join(str(spec.get(k) or "") for k in ("title", "test_condition", "expected_result"))
-    if ACCESS_CLAIM.search(claim) and not any(p.get("requires_auth") for p in app_map.get("pages", [])):
-        rep.issues.append("Assumes access control that discovery did not observe (no page requires login); age-verification "
-                          "and consent popups are not access control")
-        rep.blocking = True
+    # ---- whole-test checks ----
+    pages_visited = [idx.pages_by_path[p] for p in navigated if p in idx.pages_by_path]
+    if ACCESS_CLAIM.search(claim) and not any(idx.is_protected(p) for p in navigated):
+        if not idx.protected_paths:
+            rep.review("Assumes access control that discovery did not observe (no page requires login); age-verification "
+                       "and consent popups are not access control", hypothesis=True)
+        else:
+            rep.review("Assumes " + (", ".join(sorted({p.get("route", "") for p in pages_visited})) or "a page") +
+                       " is protected, but discovery loaded it publicly without signing in (observed protected: " +
+                       ", ".join(sorted(idx.protected_paths)[:5]) + ")", hypothesis=True)
+    _check_auth(spec, steps, claim, pages_visited, navigated, idx, has_credentials, rep)
+    _check_title_matches_steps(spec, visited, idx, rep)
 
     if spec.get("is_destructive"):
         rep.is_destructive = True
@@ -181,16 +371,221 @@ def validate_test(spec: dict, app_map: dict, scope: Scope, base_url: str, *, ind
     inferred = list(dict.fromkeys(inferred))
     rep.inferred_items = inferred
     # Confidence: penalize inferred elements and structural issues, never raise above the AI's own estimate.
-    penalty = 0.07 * len([x for x in inferred if x.startswith("Step")]) + 0.1 * len(rep.issues)
+    penalty = 0.07 * len([x for x in inferred if x.startswith("Step")]) + 0.1 * len(rep.issues) + 0.1 * len(rep.review_reasons)
     rep.confidence = round(max(0.05, min(rep.confidence, 1.0) - penalty), 2)
     # Prioritization: critical user flows are never below P1.
     critical = re.search(r"\b(login|log in|sign in|checkout|payment|register|sign up|password)\b", spec.get("title", ""), re.I)
     if critical and rep.priority in ("P2", "P3") and spec.get("category") in ("functional", "authentication", "security"):
         rep.priority = "P1"
+    if rep.hypothesis:
+        # A hypothesis is never top priority (and therefore never rated Critical) until a person confirms it.
+        rep.priority = "P2" if PRIORITY_ORDER.get(rep.priority, 2) < 2 else rep.priority
+        rep.confidence = min(rep.confidence, 0.3)
+    rep.issues += [f"Needs review: {r}" for r in rep.review_reasons]
     rep.dedupe_hash = steps_hash(steps)
     rep.title_key = title_key(spec.get("title", ""))
     spec["steps"] = steps
+    spec["tags"] = list(dict.fromkeys(list(spec.get("tags") or []) + rep.tags))
     return spec, rep
+
+
+def _fix_assertion_shape(s: dict, i: int, rep: ValidationReport) -> None:
+    """Repair assertions the engine cannot evaluate as written (audit item 8)."""
+    action, value, loc = s.get("action"), s.get("value"), s.get("locator") or {}
+    # Checking visible text via assert_attribute("text=...").
+    if action == "assert_attribute" and re.match(r"^\s*(text|innertext|textcontent|label)\s*=", str(value or ""), re.I):
+        s["action"] = "assert_text"
+        s["value"] = str(value).split("=", 1)[1].strip()
+        rep.issues.append(f"Step {i}: auto-corrected assert_attribute(text=…) to assert_text")
+        return
+    # The document title is not an element attribute (TC-0138).
+    if action in ("assert_attribute", "assert_text", "assert_visible") and (
+            loc.get("strategy") == "title" and re.match(r"^\s*title\s*=", str(value or ""), re.I)
+            or (loc.get("strategy") == "css" and str(loc.get("value", "")).strip().lower() in ("title", "head > title"))):
+        expected = str(value or loc.get("value") or "").split("=", 1)[-1].strip() if action != "assert_visible" else ""
+        s.update(action="assert_title", value=expected or loc.get("value", ""), locator=None, fallback_locators=[])
+        rep.issues.append(f"Step {i}: auto-corrected a page-title check to assert_title")
+        return
+    if action == "assert_attribute":
+        name = str(value or "").partition("=")[0].strip()
+        if not name:
+            rep.issues.append(f"Step {i}: assert_attribute has no attribute name")
+            rep.blocking = True
+        elif "=" not in str(value) and re.match(r"^meta\[name=['\"]?" + re.escape(name), str(loc.get("value", "")), re.I):
+            # assert_attribute("description") on meta[name=description] meant: the tag has content (TC-0119).
+            s["value"] = "content"
+            rep.issues.append(f"Step {i}: auto-corrected to check that the meta tag has content")
+    if action in ("assert_text", "assert_not_text", "assert_title") and str(value or "").strip() in ("", "//"):
+        rep.issues.append(f"Step {i}: {action} has an empty expected value, so it would match anything")
+        rep.blocking = True
+
+
+def _check_locator(s: dict, i: int, loc: dict, current: dict | None, idx: MapIndex, rep: ValidationReport,
+                   inferred: list[str]) -> dict | None:
+    """Bind the step to an observed element and verify it is usable (audit item 9). Returns the element or None."""
+    action = s.get("action")
+    acts = action in ELEMENT_ACTIONS
+    ref = loc.get("element_ref")
+    # What the locator matches wins over the element reference: references are only meaningful within the
+    # discovery run that produced them, and tests are re-validated against newer maps.
+    matches = idx.by_locator.get(_loc_key(loc), [])
+    by_loc = next((c for c in matches if current is not None and c["_page"] == current.get("page_key")), None) or \
+        (matches[0] if matches else None)
+    if by_loc is not None and by_loc["element_key"] != ref:
+        loc["element_ref"] = ref = by_loc["element_key"]
+    el = idx.by_key.get(ref) if ref else None
+    if "[REDACTED" in str(loc.get("value", "")):
+        # Secret redaction hid text from the AI; rebuild the locator from the observed element.
+        if el is not None and el.get("locators"):
+            s["locator"] = loc = _best_locator(el)
+            rep.issues.append(f"Step {i}: locator rebuilt from the application map (text was redacted for the AI)")
+        else:
+            rep.issues.append(f"Step {i}: locator refers to redacted text and cannot be resolved")
+            rep.blocking = True
+    if ref and el is None:
+        s["inferred"] = True
+        loc["element_ref"] = None
+        inferred.append(f"Step {i}: element {ref} does not exist in the Application Map")
+    if el is None:
+        if not s.get("inferred"):
+            s["inferred"] = True
+            inferred.append(f"Step {i}: locator {loc.get('strategy')}={str(loc.get('value'))[:60]!r} not observed in the Application Map")
+        if acts:
+            rep.review(f"Step {i} acts on an element discovery never observed ({loc.get('strategy')}="
+                       f"{str(loc.get('value'))[:50]!r})")
+        return None
+
+    # The element must be on the page the step runs on; a footer field has a different key on every page.
+    if current is not None and current.get("_exact", True) and el["_page"] and current.get("page_key") \
+            and el["_page"] != current.get("page_key"):
+        twin = _equivalent_on_page(el, current, idx)
+        if twin is not None:
+            el = twin
+        elif acts:
+            rep.review(f"Step {i}: '{el.get('accessible_name') or el['element_key']}' was observed on {el['_route']}, "
+                       f"not on {current.get('route')} where this step runs")
+
+    # The element reference is the ground truth: an invented locator next to it is replaced (audit item 9).
+    observed = {_loc_key(l) for l in el.get("locators", [])}
+    invalid = (loc.get("strategy") == "role" and not str(loc.get("value", "")).strip()) or \
+              (loc.get("strategy") == "css" and ("," in str(loc.get("value", "")) or GENERIC_CSS.match(str(loc.get("value", "")))))
+    replaced_by_ai: list[dict] = []
+    if _loc_key(loc) not in observed or invalid:
+        best = _best_locator(el)
+        if best is not None:
+            if not invalid:
+                replaced_by_ai = [dict(loc, element_ref=None)]
+            s["locator"] = loc = best
+            rep.issues.append(f"Step {i}: locator replaced by the one observed for {el['element_key']}")
+    else:
+        loc["element_ref"] = el["element_key"]
+    # Fallbacks come from the observed element only (AI-written fallbacks pointed at unrelated controls, TC-0191).
+    s["fallback_locators"] = []
+
+    if acts and not el.get("visible", True) and not el.get("revealed_by") and el.get("element_type") not in ("checkbox", "radio"):
+        rep.review(f"Step {i}: '{el.get('accessible_name') or el['element_key']}' is not visible to users "
+                   f"(e.g. screen-reader-only), so it cannot be clicked or typed into")
+    if acts and el.get("disabled"):
+        rep.review(f"Step {i}: '{el.get('accessible_name') or el['element_key']}' was disabled when observed")
+    kind = _ACTION_TARGETS.get(action)
+    if kind and not kind(el):
+        rep.review(f"Step {i}: {action} cannot apply to '{el.get('accessible_name') or el['element_key']}' "
+                   f"({el.get('element_type')}{'/' + el['input_type'] if el.get('input_type') else ''})")
+
+    if str(s.get("action")).startswith("assert_") and loc.get("strategy") in ("role", "text") \
+            and re.search(r"\d", str(loc.get("value", ""))):
+        # Labels containing numbers (cart counters, totals) change during the test: use a structural locator first.
+        css = next((l for l in el.get("locators", []) if l["strategy"] in ("testid", "css")), None)
+        if css and css.get("value") != loc.get("value"):
+            s["fallback_locators"] = [dict(loc)] + list(s.get("fallback_locators") or [])
+            s["locator"] = loc = {k: v for k, v in css.items() if k != "attr"} | {"element_ref": el["element_key"]}
+    # Fallbacks from the observed element reduce locator fragility; a replaced AI locator is tried last.
+    fb = [dict(l, element_ref=el["element_key"]) for l in el.get("locators", []) if _loc_key(l) != _loc_key(loc)][:3]
+    for l in fb:
+        l.pop("attr", None)
+    s["fallback_locators"] = (list(s.get("fallback_locators") or []) + fb + replaced_by_ai)[:5]
+    return el
+
+
+def _check_description_matches(s: dict, i: int, el: dict, rep: ValidationReport) -> None:
+    """'Click Add to Cart' bound to the AVAILABILITY filter (TC-0134) does not test what it says."""
+    desc = s.get("description") or ""
+    if s.get("action") in ("fill", "clear", "type"):
+        # Fill descriptions quote the typed value; only a named field ("into 'Email'", "'Email' field") is a target.
+        phrases = re.findall(r"\b(?:in|into)\s+(?:the\s+)?['\"“‘]([^'\"”’]{3,60})['\"”’]", desc) + \
+            re.findall(r"['\"“‘]([^'\"”’]{3,60})['\"”’]\s+(?:field|box|input)\b", desc)
+    else:
+        quoted = re.findall(r"['\"“‘]([^'\"”’]{3,60})['\"”’]", desc)
+        m = _CLICK_TARGET.search(desc)
+        phrases = quoted or ([m.group(1)] if m else [])
+    name = " ".join([el.get("accessible_name") or "", el.get("text") or "", el.get("label") or "", el.get("placeholder") or ""])
+    target_words = _words(name)
+    for ph in phrases:
+        want = _words(ph)
+        if want and target_words and not (want & target_words):
+            rep.review(f"Step {i} says '{ph.strip()}' but its locator targets "
+                       f"'{(el.get('accessible_name') or el['element_key'])[:60]}'")
+            return
+
+
+def _check_expectation(s: dict, i: int, current: dict | None, idx: MapIndex, rep: ValidationReport,
+                       inferred: list[str]) -> None:
+    """Hidden content expected as visible is a contradiction; text never observed is a soft expectation."""
+    action, value, loc = s.get("action"), s.get("value"), s.get("locator") or {}
+    texts: list[str] = []
+    if action in TEXT_EXPECTATIONS and value and "{{" not in str(value):
+        v = str(value)
+        if not (v.startswith("/") and v.endswith("/") and len(v) > 2):
+            texts.append(v)
+    if action in ("assert_visible", "assert_text") and loc.get("strategy") in ("text", "role", "label") and loc.get("value"):
+        texts.append(str(loc["value"]))
+    for t in texts:
+        if idx.hidden_on(t, current):
+            rep.review(f"Step {i} expects '{t[:60]}' to be shown, but discovery observed it only as hidden content "
+                       "(e.g. a closed popup or age gate)", hypothesis=True)
+            return
+    unobserved = [t for t in texts if not idx.observed(t)]
+    if unobserved and action in TEXT_EXPECTATIONS + ("assert_visible",):
+        s["soft"] = True
+        inferred.append(f"Step {i}: expected text {unobserved[0][:60]!r} was never observed on the site; "
+                        "checked as a soft expectation (a mismatch means unverified, not a defect)")
+
+
+def _check_auth(spec: dict, steps: list[dict], claim: str, pages_visited: list[dict], visited: list[str], idx: MapIndex,
+                has_credentials: bool, rep: ValidationReport) -> None:
+    descriptions = " ".join(str(s.get("description") or "") for s in steps)
+    logs_in = any(CREDENTIAL_PLACEHOLDER.search(str(s.get("value") or "")) for s in steps)
+    claims_auth = bool(AUTH_CLAIM.search(claim + " " + descriptions))
+    needs_auth_page = any(p.get("requires_auth") for p in pages_visited) or any(idx.is_protected(v) for v in visited)
+    if claims_auth and not has_credentials and not logs_in:
+        rep.review("Claims to act as a signed-in user, but no test credentials are configured and it never logs in")
+    if spec.get("requires_auth") and not (claims_auth or logs_in or needs_auth_page) and pages_visited:
+        spec["requires_auth"] = False
+        rep.issues.append("requires_auth cleared: every page it visits was observed without signing in")
+    elif claims_auth and has_credentials and not spec.get("requires_auth"):
+        spec["requires_auth"] = True
+
+
+def _check_title_matches_steps(spec: dict, visited: list[str], idx: MapIndex, rep: ValidationReport) -> None:
+    """'Navigation between home and product catalog' that never opens the catalog (TC-0030).
+
+    Only titles that describe moving between pages are checked: 'add to cart updates the cart counter' is about the
+    cart feature and rightly never opens /cart."""
+    title = _norm_text(spec.get("title"))
+    if not NAVIGATION_TITLE.search(title):
+        return
+    for concept, (words, paths) in PAGE_CONCEPTS.items():
+        if re.search(words, title) and not any(re.search(paths, v) for v in visited):
+            rep.review(f"Title mentions the {concept} page, but the test never opens it")
+            return
+    seen: set[str] = set()
+    for name, path in idx.page_names:
+        if path in seen or len(name) < 4 or name in ("home", "page") or not re.search(rf"\b{re.escape(name)}\b", title):
+            continue
+        seen.add(path)
+        if path not in visited and path != "/":
+            rep.review(f"Title mentions '{name}' ({path}), but the test never opens that page")
+            return
 
 
 def dedupe(items: list[tuple[str, ValidationReport]], existing: dict[str, str] | None = None,

@@ -76,12 +76,12 @@ def test_validator_blocks_protocol_link_navigation(app_map, scope):
     assert rep.blocking and any("tel:" in i for i in rep.issues)
 
 
-def test_access_control_claims_rejected_without_observed_login_pages(scope):
+def test_access_control_claims_without_observed_login_pages_need_review(scope):
     steps = [{"action": "goto", "value": "/"}, {"action": "assert_visible", "locator": {"strategy": "css", "value": "body"}}]
     public = {"pages": [{"route": "/", "requires_auth": False, "elements": []}]}
     spec = {"title": "Access control enforcement for home page (age verification)", "steps": steps}
-    assert validate_test(json.loads(json.dumps(spec)), public, scope, "http://localhost:8088")[1].blocking
-    guarded = {"pages": [{"route": "/account", "requires_auth": True, "elements": []}]}
-    assert not validate_test(json.loads(json.dumps(spec)), guarded, scope, "http://localhost:8088")[1].blocking
+    # A false premise is a hypothesis for review (audit item 5), not a hard rejection.
+    rep = validate_test(json.loads(json.dumps(spec)), public, scope, "http://localhost:8088")[1]
+    assert rep.hypothesis and rep.needs_review and not rep.blocking
     ok = {"title": "Login rejected with wrong password", "steps": steps}
-    assert not validate_test(ok, public, scope, "http://localhost:8088")[1].blocking
+    assert not validate_test(ok, public, scope, "http://localhost:8088")[1].needs_review

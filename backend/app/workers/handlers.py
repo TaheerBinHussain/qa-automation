@@ -296,12 +296,13 @@ def handle_validation(db: Session, job: Job) -> dict:
     env = db.get(Environment, target.environment_id) if target else None
     scope = scope_for(target, env) if target else Scope(allowed_domains=[])
     base_url = (env.base_url if env else "") or (target.url if target else "")
-    from app.services.generation.validator import _index_elements
+    from app.services.generation.validator import build_index
 
-    indexes = _index_elements(app_map)
+    indexes = build_index(app_map)
+    has_creds = bool(env and env.credential_id)
     validated = []
     for i, c in enumerate(payload["candidates"]):
-        spec, rep = validate_test(dict(c["spec"]), app_map, scope, base_url, indexes=indexes)
+        spec, rep = validate_test(dict(c["spec"]), app_map, scope, base_url, indexes=indexes, has_credentials=has_creds)
         validated.append((f"cand-{i}", spec, rep, c["origin"], c.get("generation_id")))
     # Preference for dedup: higher confidence first, then priority.
     validated.sort(key=lambda v: (-v[2].confidence, PRIORITY_ORDER.get(v[2].priority, 2)))
@@ -753,7 +754,8 @@ def handle_conversion(db: Session, job: Job) -> dict:
             except Exception as exc:
                 failed.append({"test_id": tc.test_key, "error": f"AI output invalid: {str(exc)[:160]}"})
                 continue
-            spec, rep = validate_test(spec, dr.app_map, scope, env.base_url if env else "")
+            spec, rep = validate_test(spec, dr.app_map, scope, env.base_url if env else "",
+                                      has_credentials=bool(env and env.credential_id))
             spec["test_data"] = {**(tc.test_data or {}), **(spec.get("test_data") or {})}
             update_test_case(db, tc, {k: spec[k] for k in ("steps", "test_data", "target_url", "category", "preconditions", "priority")
                                       if spec.get(k) not in (None, "", [])},

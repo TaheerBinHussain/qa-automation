@@ -97,7 +97,8 @@ def _import_tests(db: Session, req: Requirement, tests: list[dict], user_id: str
             # keep a non-executable placeholder so imported work is never silently dropped
             t["steps"] = [{"action": "screenshot", "description": "[NOT CONVERTED] invalid steps", "inferred": True}]
             spec = TestCaseSpec.model_validate(t).model_dump()
-        spec, rep = validate_test(spec, app_map, scope, env.base_url if env else "")
+        spec, rep = validate_test(spec, app_map, scope, env.base_url if env else "",
+                                  has_credentials=_has_credentials(db, req.project_id))
         tc = create_test_case(db, req.project_id, spec, origin="imported", report=rep, user_id=user_id,
                               reason=f"imported from {req.filename}")
         created.append(tc.test_key)
@@ -382,7 +383,12 @@ def list_tests(project_id: str, status: str | None = None, category: str | None 
     return db.scalars(stmt.order_by(TestCase.priority, TestCase.test_key).offset(offset).limit(limit)).all()
 
 
-def _ctx(db: Session, project_id: str) -> tuple[dict, Scope, str]:
+def _has_credentials(db: Session, project_id: str) -> bool:
+    return db.scalar(select(Environment.id).where(Environment.project_id == project_id,
+                                                  Environment.credential_id.is_not(None)).limit(1)) is not None
+
+
+def _ctx(db: Session, project_id: str) -> tuple[dict, Scope, str, bool]:
     target = db.scalars(select(Target).join(Environment, Environment.id == Target.environment_id)
                         .where(Target.project_id == project_id, Environment.is_default.is_(True))
                         .order_by(Target.created_at.desc())).first() or \
@@ -393,7 +399,7 @@ def _ctx(db: Session, project_id: str) -> tuple[dict, Scope, str]:
                     .order_by(DiscoveryRun.created_at.desc())).first()
     return (dr.app_map if dr else {"pages": []}, Scope(allowed_domains=target.allowed_domains if target else [],
                                                        excluded_paths=target.excluded_paths if target else []),
-            (env.base_url if env else (target.url if target else "")))
+            (env.base_url if env else (target.url if target else "")), _has_credentials(db, project_id))
 
 
 def _validate_spec(raw: dict) -> dict:
@@ -407,8 +413,8 @@ def _validate_spec(raw: dict) -> dict:
 def create_manual_test(project_id: str, body: TestCaseIn, p: Principal = Depends(get_principal), db: Session = Depends(get_db)):
     project = load_project(db, project_id, p, Role.EDITOR)
     spec = _validate_spec(body.model_dump() | {"source": {"type": "manual"}})
-    app_map, scope, base = _ctx(db, project.id)
-    spec, rep = validate_test(spec, app_map, scope, base)
+    app_map, scope, base, creds = _ctx(db, project.id)
+    spec, rep = validate_test(spec, app_map, scope, base, has_credentials=creds)
     tc = create_test_case(db, project.id, spec, origin="manual", report=rep, user_id=p.user_id, reason="created manually")
     audit(db, action="test.created", actor=p.actor(), org_id=p.org_id, project_id=project.id, entity_type="test_case",
           entity_id=tc.test_key)
@@ -460,8 +466,8 @@ def edit_test(test_id: str, body: TestCaseUpdate, p: Principal = Depends(get_pri
                                           "source", "confidence")} | changes
     merged["inferred_items"] = [i for i in tc.inferred_items if not i.startswith("Step ")]  # step-level ones are recomputed
     spec = _validate_spec(merged)
-    app_map, scope, base = _ctx(db, tc.project_id)
-    spec, rep = validate_test(spec, app_map, scope, base)
+    app_map, scope, base, creds = _ctx(db, tc.project_id)
+    spec, rep = validate_test(spec, app_map, scope, base, has_credentials=creds)
     if "is_destructive" in changes and not changes["is_destructive"] and rep.is_destructive:
         rep.issues.append("Marked non-destructive by a reviewer, but destructive actions were detected")
     update_test_case(db, tc, {k: spec[k] for k in spec if k in changes or k == "steps"}, user_id=p.user_id,
@@ -556,13 +562,14 @@ def delete_test(test_id: str, p: Principal = Depends(get_principal), db: Session
 @router.post("/projects/{project_id}/tests/deduplicate")
 def deduplicate(project_id: str, p: Principal = Depends(get_principal), db: Session = Depends(get_db)):
     project = load_project(db, project_id, p, Role.EDITOR)
-    app_map, scope, base = _ctx(db, project.id)
+    app_map, scope, base, creds = _ctx(db, project.id)
     tests = db.scalars(select(TestCase).where(TestCase.project_id == project.id, TestCase.deleted_at.is_(None))
                        .order_by(TestCase.status != "approved", TestCase.confidence.desc(), TestCase.test_key)).all()
     reps = []
     for t in tests:
         _, rep = validate_test({"title": t.title, "steps": json.loads(json.dumps(t.steps)), "priority": t.priority,
-                                "confidence": t.confidence, "category": t.category}, app_map, scope, base)
+                                "confidence": t.confidence, "category": t.category}, app_map, scope, base,
+                               has_credentials=creds)
         reps.append((t.test_key, rep))
     dups = dedupe(reps)
     marked = []
@@ -599,8 +606,8 @@ def regression_from_failure(result_id: str, p: Principal = Depends(get_principal
     spec["steps"] = list(spec["steps"]) + [{"action": "assert_http_ok", "description": "No HTTP errors (regression guard)"},
                                            {"action": "assert_no_console_errors", "description": "No console errors"}]
     spec = _validate_spec(spec)
-    app_map, scope, base = _ctx(db, tc.project_id)
-    spec, rep = validate_test(spec, app_map, scope, base)
+    app_map, scope, base, creds = _ctx(db, tc.project_id)
+    spec, rep = validate_test(spec, app_map, scope, base, has_credentials=creds)
     new = create_test_case(db, tc.project_id, spec, origin="manual", report=rep, user_id=p.user_id,
                            reason=f"regression from result {r.id}")
     new.derived_from_result_id = r.id
