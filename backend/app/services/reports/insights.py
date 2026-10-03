@@ -115,10 +115,11 @@ def verdict(score: dict, finals: list[dict], counts: dict | None = None) -> dict
     s = score.get("score")
     review = hc["by_bucket"].get(NEEDS_REVIEW, 0)
     review_note = f" {review} result(s) still need review, so this verdict is provisional." if review else ""
-    if hc["critical_defects"] or hc["p0_defects"]:
+    if hc.get("critical_causes") or hc.get("p0_causes"):
         return {"level": "blocked", "label": "Not ready for release",
-                "reason": f"{hc['critical_defects']} critical defect(s) and {hc['p0_defects']} P0 defect(s) were confirmed "
-                          f"and must be fixed first.{review_note}"}
+                "reason": f"{hc['critical_causes']} critical issue(s) and {hc['p0_causes']} P0 issue(s) were confirmed "
+                          f"({_affected(rows, lambda c: c['severity'] == 'Critical' or c['weight'] == 4)}) and must be "
+                          f"fixed first.{review_note}"}
     runnable = hc["total"] - hc["by_bucket"].get(SKIPPED, 0)
     if s is not None and s < 55 and not (runnable and hc["evaluated"] / runnable < 0.5):
         return {"level": "blocked", "label": "Not ready for release",
@@ -127,16 +128,42 @@ def verdict(score: dict, finals: list[dict], counts: dict | None = None) -> dict
         return {"level": "unknown", "label": "No verdict",
                 "reason": f"Only {hc['evaluated']} of {runnable} test case(s) evaluated the product; the rest were blocked, "
                           "affected by the environment, test issues or open questions. Resolve those and re-run."}
-    high = hc["defects_by_severity"].get("High", 0)
+    high = hc.get("causes_by_severity", {}).get("High", 0)
     if high or s < 80:
         return {"level": "caution", "label": "Release with caution",
-                "reason": (f"{high} high-severity defect(s) should be fixed or explicitly accepted before release."
+                "reason": (f"{_describe_causes(rows, 'High')} should be fixed or explicitly accepted before release."
                            if high else "Overall quality is below the release threshold.") + review_note}
     if review:
         return {"level": "caution", "label": "Release with caution",
                 "reason": f"No confirmed high-severity defects, but {review} result(s) need review before release."}
     return {"level": "ready", "label": "Ready for release",
             "reason": "No critical or high-severity defects were confirmed in the tested scope."}
+
+
+def _cause_groups(rows: list[dict], keep) -> tuple[list[dict], set[str]]:
+    from app.services.reports.summary import distinct_causes
+
+    by_id = {r["test_id"]: r for r in rows}
+    causes = [c for c in distinct_causes(rows).values() if keep(c)]
+    pages = {by_id[t].get("url") or by_id[t].get("target_url") or "" for c in causes for t in c["tests"]} - {""}
+    return causes, pages
+
+
+def _affected(rows: list[dict], keep) -> str:
+    _, pages = _cause_groups(rows, keep)
+    return f"affecting {len(pages)} page{'s' if len(pages) != 1 else ''}"
+
+
+def _describe_causes(rows: list[dict], severity: str) -> str:
+    """'4 high-severity accessibility issues, affecting 8 pages': causes counted once, pages listed separately."""
+    by_id = {r["test_id"]: r for r in rows}
+    causes, pages = _cause_groups(rows, lambda c: c["severity"] == severity)
+    areas = Counter(_AREA_WORDS.get(area_of(by_id[c["tests"][0]]["category"]), "other") for c in causes)
+    n = len(causes)
+    noun = f"issue{'s' if n != 1 else ''}"
+    what = (f"{n} {severity.lower()}-severity {next(iter(areas))} {noun}" if len(areas) == 1 else
+            f"{n} {severity.lower()}-severity {noun} ({', '.join(f'{k} {a}' for a, k in areas.most_common())})")
+    return f"{what}, affecting {len(pages)} page{'s' if len(pages) != 1 else ''},"
 
 
 def reproduce_steps(snapshot: dict, failed_index: int | None) -> list[str]:

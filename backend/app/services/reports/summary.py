@@ -130,6 +130,7 @@ def headline_counts(rows: list[dict]) -> dict[str, Any]:
     defects = [r for r in rows if r["bucket"] == DEFECT]
     sev = Counter(r["severity"] for r in defects)
     evaluated = by_bucket[PASSED] + by_bucket[DEFECT]
+    causes = distinct_causes(rows)
     return {
         "total": len(rows),
         "by_bucket": {b: by_bucket.get(b, 0) for b in BUCKETS},
@@ -142,7 +143,12 @@ def headline_counts(rows: list[dict]) -> dict[str, Any]:
         "behaviour_passes": by_bucket[PASSED] - sum(1 for r in rows if r.get("smoke_only")),
         # Tests whose outcome says something about the product (a pass or a confirmed defect).
         "evaluated": evaluated,
-        "distinct_defect_causes": len(distinct_causes(rows)),
+        "distinct_defect_causes": len(causes),
+        # The verdict counts causes, not tests or pages (the same header issue on 8 pages is one issue).
+        "causes_by_severity": {sv: sum(1 for c in causes.values() if c["severity"] == sv)
+                               for sv in ("Critical", "High", "Medium", "Low")},
+        "critical_causes": sum(1 for c in causes.values() if c["severity"] == "Critical"),
+        "p0_causes": sum(1 for c in causes.values() if c["weight"] == 4),
     }
 
 
@@ -169,7 +175,7 @@ def consistency_errors(data: dict) -> list[str]:
         if stray:
             errors.append(f"key finding '{f.get('headline')}' lists tests that are not confirmed defects: {sorted(stray)}")
     v = (data.get("overview") or {}).get("verdict") or {}
-    for n, what in ((hc.get("critical_defects"), "critical"), (hc.get("p0_defects"), "P0")):
+    for n, what in ((hc.get("critical_causes"), "critical"), (hc.get("p0_causes"), "P0")):
         m = re.search(rf"(\d+) {what}", v.get("reason", ""))
         if m and int(m.group(1)) != n:
             errors.append(f"verdict says {m.group(1)} {what} but the inventory has {n}")

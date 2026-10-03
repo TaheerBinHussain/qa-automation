@@ -554,7 +554,7 @@ def test_report_numbers_come_from_one_source(client, app_map):
     # Key findings are confirmed defects only, and the verdict cites the same numbers.
     assert [f["tests"] for f in data["overview"]["key_findings"]] == [[t["test_id"] for t in inv.values() if t["bucket"] == "application_defect"]]
     assert data["overview"]["verdict"]["level"] == "blocked"
-    assert "1 critical defect(s) and 1 P0 defect(s)" in data["overview"]["verdict"]["reason"]
+    assert "1 critical issue(s) and 1 P0 issue(s)" in data["overview"]["verdict"]["reason"]
     # Detailed cards only for the defect and the open question; ACTUAL is concise; placeholders are readable.
     cards = data["observed_facts"]["failures"]
     assert sorted(c["bucket"] for c in cards) == ["application_defect", "needs_review"]

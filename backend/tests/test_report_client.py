@@ -142,3 +142,14 @@ def test_template_shows_not_run_and_lets_long_cards_break():
     card = next(line for line in tpl.splitlines() if line.strip().startswith(".card {"))
     assert "break-inside: auto" in card and "avoid" not in card  # a card taller than the page left page 9 blank
     assert tpl.count("not run") >= 3  # conditions drill-down, inventory and execution log
+
+
+def test_verdict_counts_causes_not_tests_or_pages():
+    """RUN-27 v2 said '8 high-severity defect(s)' while listing 4 High causes."""
+    rows = run27_rows() + annotate([{"test_id": f"P{i}", "title": "x", "category": "navigation", "priority": "P1",
+                                     "status": "PASSED", "url": "", "target_url": "/",
+                                     "step_log": [{"action": "assert_url", "is_check": True}]} for i in range(60)])
+    ins = build_insights(rows)
+    high = [f for f in ins["key_findings"] if f["severity"] == "High"]
+    assert ins["verdict"]["reason"].startswith(f"{len(high)} high-severity accessibility issues, affecting 5 pages,")
+    assert "defect(s)" not in ins["verdict"]["reason"]
