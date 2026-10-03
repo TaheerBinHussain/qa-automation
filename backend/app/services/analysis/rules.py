@@ -172,6 +172,13 @@ def _classify(f: FailureFacts) -> Verdict:
     if f.error_type == "Quality" or f.audit.get("type"):
         return _quality_verdict(f)
 
+    noise = _background_noise_only(f)
+    if noise:
+        return Verdict(FC.ENVIRONMENT_ISSUE.value, BUCKET_ENV, 0.9,
+                       "Only background noise failed (analytics beacons, platform or third-party scripts). Under the current "
+                       "origin rules this is recorded as an observation and does not fail the test.", [noise[:200]],
+                       test_actions=["Re-run: results recorded before origin classification counted this noise as a failure."])
+
     security = next((c for c in f.check_failures if c.get("kind") == "security"), None)
     if security is not None or (f.failed_action == "assert_no_script_execution"):
         return Verdict(FC.APPLICATION_DEFECT.value, BUCKET_DEFECT, 0.95,
@@ -208,6 +215,27 @@ def _classify(f: FailureFacts) -> Verdict:
                        [msg[:200]], decisive=False, test_actions=[f"{f.test_key}: re-run and review the trace."])
     return Verdict(FC.INCONCLUSIVE.value, BUCKET_REVIEW, 0.3, "The evidence does not determine a cause.", [msg[:200]],
                    decisive=False, test_actions=[f"{f.test_key}: review the screenshot and trace."])
+
+
+def _background_noise_only(f: FailureFacts) -> str:
+    """For results recorded before origin classification: the failed HTTP / console check cites only telemetry,
+    platform or third-party sources. Returns what it cited, or '' when a first-party problem is involved."""
+    from app.services.execution.origin import FIRST_PARTY, OriginClassifier, OriginRules
+
+    if f.failed_action not in ("assert_http_ok", "assert_no_console_errors") or not f.final_url:
+        return ""
+    oc = OriginClassifier(f.final_url, OriginRules(platform=f.platform or "auto"))
+    msg = f.error_message or ""
+    for url in [f.final_url, *re.findall(r"https?://\S+", msg)]:
+        oc.observe_url(url)  # older results did not record the platform: detect it from the URLs involved
+    m = re.search(r"HTTP error observed:\s*(\w+)\s+(\S+)\s*->\s*(\d+)", msg)
+    if m:
+        return msg if oc.classify_url(m.group(2), "fetch") != FIRST_PARTY else ""
+    if f.failed_action == "assert_no_console_errors":
+        entries = f.console_errors or [{"type": "error", "text": msg.split(":", 1)[-1].strip()}]
+        if all(oc.classify_console(e) != FIRST_PARTY or (e.get("type") != "pageerror") for e in entries):
+            return msg
+    return ""
 
 
 def _assertion_verdict(f: FailureFacts) -> Verdict:

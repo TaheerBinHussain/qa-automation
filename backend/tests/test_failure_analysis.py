@@ -84,6 +84,7 @@ def test_first_party_http_error_is_a_confirmed_defect_with_platform_aware_advice
     assert "POST /cart/add.js returned 500 on /cart" in v.developer_actions[0]
     assert "server" not in v.developer_actions[0].lower().replace("serves", "")  # no 'inspect server logs' on Shopify
     generic = classify(facts(platform="", error_type="Application", failed_action="assert_http_ok",
+                             final_url="https://app.example.com/orders",
                              error_message="HTTP error observed: POST https://app.example.com/api/orders -> 500"))
     assert "logs" in generic.developer_actions[0]
 
@@ -128,3 +129,16 @@ def test_hard_assertion_is_a_defect_candidate_with_its_own_evidence():
                               inferred_items=["Step 5: locator text='Cart (1)' not observed in the Application Map"],
                               error_message="Expected element to contain text 'Cart (1)'"))
     assert inferred.bucket == BUCKET_REVIEW
+
+
+def test_old_results_that_failed_only_on_noise_are_reclassified():
+    # RUN-2026-000021 recorded the monorail beacon and third-party console messages as failures.
+    beacon = classify(facts(error_type="Application", failed_action="assert_http_ok", final_url=SITE + "/pages/contact",
+                            error_message="HTTP error observed: POST https://www.zahrun.com/.well-known/shopify/monorail/unstable/produce_batch -> 503"))
+    console = classify(facts(error_type="Application", failed_action="assert_no_console_errors",
+                             error_message="4 console error(s): Suppressed error while exporting metrics: TypeError: Failed to fetch",
+                             console_errors=[{"type": "error", "text": "Suppressed error while exporting metrics: TypeError: Failed to fetch"}]))
+    assert beacon.bucket == console.bucket == BUCKET_ENV and beacon.developer_actions == []
+    real = classify(facts(error_type="Application", failed_action="assert_http_ok", final_url=SITE + "/cart",
+                          error_message="HTTP error observed: POST https://www.zahrun.com/cart/add.js -> 500"))
+    assert real.bucket == BUCKET_DEFECT
