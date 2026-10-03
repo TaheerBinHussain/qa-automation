@@ -76,6 +76,9 @@ def test_form_purpose_comes_from_the_form_not_the_page():
     assert form_purpose(contact, fields) == "contact"
     assert form_purpose(_form("/search", "q:search", "Search"), [{"input_type": "search", "field_name": "q"}]) == "search"
     assert form_purpose(_form("/account/login", "", "Sign in", password_fields=1), [email]) == "login"
+    # Shopify's login form contains a "Create account" link (acceptance run, 2026-10-03).
+    assert form_purpose(_form("/account/login", "", "Sign in", password_fields=1,
+                              text_excerpt="EMAIL PASSWORD Forgot password? SIGN IN Create account"), [email]) == "login"
     assert form_purpose(_form("/cart/add", "id:select", "Add to cart"), []) == "add_to_cart"
     assert form_purpose(_form("", "filter.v.availability:checkbox", ""),
                         [{"input_type": "checkbox"}, {"input_type": "checkbox"}]) == "filter"

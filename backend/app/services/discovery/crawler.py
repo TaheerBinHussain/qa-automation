@@ -144,10 +144,13 @@ def form_purpose(form: dict, fields: list[dict]) -> str:
     types = [(f.get("input_type") or f.get("tag") or "").lower() for f in fields]
     names = " ".join(f"{f.get('field_name', '')} {f.get('label', '')} {f.get('accessible_name', '')}" for f in fields).lower()
     pw = form.get("password_fields", 0)
-    if pw >= 2 or re.search(r"\b(sign ?up|register|create (an )?account)\b", text):
+    if pw >= 2:
         return "registration"
     if pw == 1:
-        return "login"
+        # A login form often links to "Create account" (Shopify does): one password field means login.
+        return "login" if not re.search(r"\b(confirm|repeat|retype) password\b", text) else "registration"
+    if re.search(r"\b(sign ?up|register|create (an )?account)\b", text) and len(fields) >= 2:
+        return "registration"
     if "search" in types or re.search(r"/search\b|\bsearch\b", action) or re.search(r"\b(q|query|search)\b", names):
         return "search"
     if re.search(r"/cart/add|add[ _-]?to[ _-]?(cart|bag|basket)", text):
