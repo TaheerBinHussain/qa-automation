@@ -33,6 +33,7 @@ from app.models import (
     StepResult,
     TestCaseVersion,
 )
+from app.services.llm.budget import SKIPPED
 from app.services.reports.comparison import compare_runs, previous_run, run_trend
 from app.services.reports.insights import (
     AREAS,
@@ -593,7 +594,10 @@ def llm_usage(gens, run, executed_tests) -> dict:
     Calls, cache hits, failures, tokens and estimated cost per stage; failed calls are listed (never hidden)."""
     gen_ids = {t.generation_id for t in executed_tests if t.generation_id}
     jobs = {g.job_id for g in gens if g.id in gen_ids and g.job_id}
-    relevant = [g for g in gens if g.provider != "heuristic" and (g.run_id == run.id or (g.job_id and g.job_id in jobs))]
+    every = [g for g in gens if g.provider != "heuristic" and (g.run_id == run.id or (g.job_id and g.job_id in jobs))]
+    # Calls the spend limit did not allow were never sent: listed separately, not counted as calls.
+    stopped = [g for g in every if g.status == SKIPPED]
+    relevant = [g for g in every if g.status != SKIPPED]
     stages: dict[str, dict] = {}
     for g in relevant:
         s = stages.setdefault(g.purpose, {"stage": g.purpose, "calls": 0, "cached": 0, "failed": 0, "tokens_in": 0,
@@ -616,4 +620,30 @@ def llm_usage(gens, run, executed_tests) -> dict:
             "cached_calls": sum(r["cached"] for r in rows),
             "tokens": sum(r["tokens_in"] + r["tokens_out"] for r in rows),
             "cost_usd": round(sum(r["cost_usd"] for r in rows), 4),
-            "cost_complete": all(r["cost_unknown"] == 0 for r in rows)}
+            "cost_complete": all(r["cost_unknown"] == 0 for r in rows),
+            "provider_cached_tokens": sum((g.output_summary or {}).get("provider_cached_tokens", 0) for g in relevant),
+            "budget": budget_summary(run, stopped)}
+
+
+def budget_summary(run, stopped) -> dict:
+    """The run's AI spend limit and, when it stopped AI work, a plain statement of what was not done."""
+    cfg = (run.config or {}).get("ai_budget") or {}
+    by_stage: dict[str, int] = {}
+    for g in stopped:
+        by_stage[g.purpose] = by_stage.get(g.purpose, 0) + 1
+    limit = cfg.get("limit_usd")
+    message = ""
+    if stopped:
+        parts = ", ".join(f"{n} {k.replace('_', ' ')}" for k, n in sorted(by_stage.items()))
+        effects = []
+        if "test_generation" in by_stage:
+            effects.append("fewer AI-generated tests were written (the rule-based tests still ran)")
+        if "failure_analysis" in by_stage:
+            effects.append("failures that needed an AI review are marked “needs review”")
+        if "run_analysis" in by_stage:
+            effects.append("the overall assessment is rule-based")
+        message = (f"AI spend limit reached{f' (${limit:.2f} per run)' if limit is not None else ''}: {len(stopped)} AI "
+                   f"call(s) were not made ({parts}). As a result, {'; '.join(effects) or 'some AI work was not done'}. "
+                   "The limit can be raised in the project settings.")
+    return {"limit_usd": limit, "spent_usd": cfg.get("spent_usd"), "reached": bool(stopped), "stopped_calls": len(stopped),
+            "stopped_by_stage": by_stage, "message": message}

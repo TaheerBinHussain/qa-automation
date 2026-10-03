@@ -23,6 +23,7 @@ from app.schemas.domain import Conflict, GeneratedSuite, TestCaseSpec
 from app.services.generation.heuristic import CONDITION_RULES, HEURISTIC_VERSION, generate_heuristic
 from app.services.llm.client import LLMUnavailable, cap, get_llm
 from app.services.llm.prompts import DISCOVERY_ANALYSIS, TEST_GENERATION
+from app.services.llm.budget import BudgetExceeded
 from app.services.llm.records import heuristic_record, run_llm
 
 logger = logging.getLogger(__name__)
@@ -48,6 +49,8 @@ class GenerationOutcome:
     generation_ids: list[str] = field(default_factory=list)
     llm_used: bool = False
     llm_error: str = ""
+    budget_stop: str = ""  # set when the AI spend limit stopped generation
+    ai_test_cap_reached: bool = False
 
 
 def compact_page(p: dict, global_first: dict[str, str] | None = None) -> dict:
@@ -245,12 +248,16 @@ def generate_tests(
     has_credentials: bool,
     include_baseline: bool = True,
     focus: str = "",
+    budget=None,
+    max_ai_tests: int | None = None,
+    use_cache: bool = True,
 ) -> GenerationOutcome:
     out = GenerationOutcome()
     llm = get_llm()
     pages = app_map.get("pages", [])
 
-    if llm.is_available() and pages:
+    ai_cap = max_tests if max_ai_tests is None else min(max_tests, max_ai_tests)
+    if llm.is_available() and pages and ai_cap > 0:
         from app.services.generation.heuristic import route_template
 
         seen_tpl: set[str] = set()
@@ -269,12 +276,18 @@ def generate_tests(
         passes = passes[:max(len(batches), 6)]
         # Detailed tests are ~600-900 output tokens each; stay inside the model's output limit.
         per_batch_max = 10 if settings.llm_compact_context else max(10, min(15, settings.llm_max_output_tokens // 1000))
-        per_batch = max(4, min(per_batch_max, -(-max_tests // max(1, len(passes)))))
+        per_batch = max(4, min(per_batch_max, -(-ai_cap // max(1, len(passes)))))
         req_ctx = _requirements_context(requirements)
         for bi, (batch, lens) in enumerate(passes):
+            ai_so_far = sum(c.origin == "ai_generated" for c in out.candidates)
+            if ai_so_far >= ai_cap:
+                out.ai_test_cap_reached = True
+                out.coverage_notes.append(f"AI test cap reached ({ai_cap} per run): {len(passes) - bi} generation pass(es) "
+                                          "were not requested")
+                break
+            # What is the same on every run comes first (system prompt, conditions, application, pages), so the
+            # provider's automatic prompt caching can bill the repeated prefix at a discount.
             context = {
-                "task": f"Generate up to {per_batch} high-value test cases for the pages below.",
-                "focus": (focus + " | " if focus else "") + lens,
                 "preferred_test_conditions": sorted({c for _, c in CONDITION_RULES}),
                 "note": "Reuse a preferred test_condition whenever it fits so related test cases group together. Standard audits (accessibility, performance, SEO, security headers, broken links, images, viewport "
                         "overflow) are generated automatically - concentrate on behaviour, not on repeating those audits.",
@@ -288,9 +301,11 @@ def generate_tests(
                                              for j in cap(app_map.get("journeys", []), 12)]},
                 "pages": batch,
                 "requirements": req_ctx,
+                "task": f"Generate up to {min(per_batch, ai_cap - ai_so_far)} high-value test cases for the pages above.",
+                "focus": (focus + " | " if focus else "") + lens,
+                "batch": f"{bi + 1}/{len(passes)}",
                 "previous_failures": cap(prior_failures, 10),
                 "existing_test_titles": cap(existing_titles, 60),
-                "batch": f"{bi + 1}/{len(passes)}",
             }
             before = json.dumps(context, default=str)
             # Work on a copy: the page dicts are shared by every lens pass over the same batch.
@@ -299,10 +314,19 @@ def generate_tests(
                 note = f"Batch {bi + 1}: context exceeded the model's context window and was trimmed to fit"
                 logger.warning(note)
                 out.coverage_notes.append(note)
+            # Cached by what the answer depends on: the site as discovered, not the titles and failures that change
+            # between runs (duplicates of existing tests are removed by validation anyway).
+            basis = {k: v for k, v in context.items() if k not in ("previous_failures", "existing_test_titles")}
             try:
                 resp, gen = run_llm(db, template=TEST_GENERATION, context=context, org_id=org_id,
-                                    project_id=project_id, job_id=job_id,
+                                    project_id=project_id, job_id=job_id, budget=budget, cache_basis=basis,
+                                    use_cache=use_cache,
                                     max_tokens=6000 if settings.llm_compact_context else settings.llm_max_output_tokens)
+            except BudgetExceeded as exc:
+                out.budget_stop = str(exc)[:500]
+                out.coverage_notes.append(f"Generation stopped at pass {bi + 1}/{len(passes)}: {out.budget_stop}")
+                logger.warning("generation stopped by the AI spend limit: %s", exc)
+                break
             except LLMUnavailable as exc:
                 out.llm_error = str(exc)[:500]
                 logger.warning("LLM generation failed on batch %s: %s", bi + 1, exc)
@@ -324,6 +348,10 @@ def generate_tests(
                     out.rejected.append({"title": str(raw.get("title", ""))[:200] if isinstance(raw, dict) else "",
                                          "reason": "test case schema invalid", "detail": redact_text(str(exc))[:600]})
                     continue
+                if accepted + ai_so_far >= ai_cap:
+                    out.ai_test_cap_reached = True
+                    out.rejected.append({"title": spec.title[:200], "reason": f"AI test cap reached ({ai_cap} per run)"})
+                    continue
                 out.candidates.append(Candidate(spec=spec, origin="ai_generated", generation_id=gen.id))
                 accepted += 1
             gen.output_summary = {"accepted": accepted, "rejected": len(suite.test_cases) - accepted,
@@ -333,8 +361,14 @@ def generate_tests(
             out.assumptions += suite.assumptions[:10]
 
     if include_baseline or not out.llm_used:
-        note = "" if out.llm_used else ("LLM unavailable: " + (out.llm_error or "no provider configured") +
-                                        " — rule-based generator used")
+        if out.llm_used:
+            note = ""
+        elif out.budget_stop:
+            note = "AI generation not run: " + out.budget_stop + " — rule-based generator used"
+        elif llm.is_available() and pages and ai_cap <= 0:
+            note = "AI test cap is 0 — rule-based generator used"
+        else:
+            note = "LLM unavailable: " + (out.llm_error or "no provider configured") + " — rule-based generator used"
         # De-duplication and the per-condition cap (TEST_VALIDATION) keep the suite proportionate; cutting the rule-based
         # list here by priority dropped whole conditions (security headers, keyboard access) before they were seen.
         heuristic = generate_heuristic(app_map, has_credentials=has_credentials, max_tests=max(300, max_tests * 2))

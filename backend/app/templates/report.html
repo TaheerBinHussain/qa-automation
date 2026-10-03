@@ -143,6 +143,7 @@
     {% if ov.key_findings %}<p>The most important confirmed defects are:</p>
     <ol>{% for f in ov.key_findings[:5] %}<li><b>{{ f.headline }}</b> <span class="pill sev-{{ f.severity }}">{{ f.severity }}</span> — {{ f.what_it_means }}</li>{% endfor %}</ol>
     {% else %}<p class="ok">✓ No application defects were confirmed in the tested scope.</p>{% endif %}
+    {% if r.ai_usage.budget.reached %}<p class="bad"><b>AI work stopped:</b> {{ r.ai_usage.budget.message }}</p>{% endif %}
     {% if r.ai_usage.failed_calls %}<p class="warn">{{ r.ai_usage.failed_calls }} AI call(s) failed during this run's analysis or test
       generation. Nothing fell back silently: affected conclusions are marked “needs review” (see {{ r.sec.audit }}).</p>{% endif %}
     {% if r.ai_hypotheses.run_assessment %}<div class="aibox">{% if (r.ai_hypotheses.run_assessment_source or {}).provider == 'rules' %}<span class="band fact">Rule-based</span>{% else %}<span class="band ai">AI-inferred</span>{% endif %} {{ r.ai_hypotheses.run_assessment }}</div>{% endif %}
@@ -441,9 +442,12 @@
     <h2>{{ r.sec.audit }}</h2>
     {% set au = r.ai_usage %}
     <h3>AI usage</h3>
+    {% if au.budget.limit_usd is not none %}<p>AI spend limit: <b>${{ '%.2f' | format(au.budget.limit_usd) }} per run</b>{% if au.budget.reached %} —
+      <span class="bad">{{ au.budget.message }}</span>{% else %}; not reached.{% endif %}</p>
+    {% elif au.budget.reached %}<p class="bad">{{ au.budget.message }}</p>{% endif %}
     {% if au.total_calls %}
     <p>{{ au.total_calls }} AI call(s) for this report ({{ au.cached_calls }} answered from the prompt cache), {{ au.tokens }} tokens,
-      estimated cost <b>${{ '%.4f' | format(au.cost_usd) }}</b>{% if not au.cost_complete %} (some models have no price configured){% endif %}.
+      estimated cost <b>${{ '%.4f' | format(au.cost_usd) }}</b>{% if not au.cost_complete %} (some models have no price configured){% endif %}{% if au.provider_cached_tokens %}; {{ au.provider_cached_tokens }} input tokens were billed at the provider's cached rate{% endif %}.
       {% if au.failed_calls %}<span class="bad">{{ au.failed_calls }} call(s) failed</span>; conclusions that depended on them are marked “needs review”.{% else %}No call failed.{% endif %}</p>
     <table><tr><th>Stage</th><th>Model(s)</th><th>Calls</th><th>Cached</th><th>Failed</th><th>Tokens in / out</th><th>Est. cost (USD)</th></tr>
     {% for s in au.stages %}<tr><td>{{ s.stage | replace('_', ' ') }}</td><td class="mono">{{ s.models | join(', ') }}</td><td>{{ s.calls }}</td><td>{{ s.cached }}</td><td>{{ s.failed }}</td><td>{{ s.tokens_in }} / {{ s.tokens_out }}</td><td>{{ '%.4f' | format(s.cost_usd) }}</td></tr>{% endfor %}</table>

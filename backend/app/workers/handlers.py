@@ -52,6 +52,7 @@ from app.services.discovery.crawler import DiscoveryConfig, discover
 from app.services.execution.adapter import ExecutableTest, ExecutionContext, ExecutionSettings, get_adapter
 from app.services.execution.safety import SafetyPolicy, plan_run
 from app.services.generation.generator import analyze_discovery, generate_tests
+from app.services.llm.budget import generation_budget, max_ai_tests, run_budget
 from app.services.generation.validator import PRIORITY_ORDER, cap_per_condition, dedupe, scenario_key, validate_test
 from app.services.inputs.openapi import generate_api_tests
 from app.services.llm.client import cap
@@ -270,14 +271,18 @@ def handle_generation(db: Session, job: Job) -> dict:
     existing_titles = list(db.scalars(select(TestCase.title).where(TestCase.project_id == project.id,
                                                                    TestCase.deleted_at.is_(None))).all())
     jobsvc.update_progress(job.id, 10, "Generating test cases")
+    budget = generation_budget(db, project, job.id)
     outcome = generate_tests(db, app_map=app_map, requirements=requirements, prior_failures=_prior_failures(db, project.id),
                              existing_titles=existing_titles, org_id=project.org_id, project_id=project.id, job_id=job.id,
                              max_tests=max_tests, has_credentials=has_creds,
-                             include_baseline=job.input.get("include_baseline", True), focus=job.input.get("focus", ""))
+                             include_baseline=job.input.get("include_baseline", True), focus=job.input.get("focus", ""),
+                             budget=budget, max_ai_tests=max_ai_tests(project.settings),
+                             use_cache=not job.input.get("bypass_cache", False))
     candidates = [{"spec": c.spec.model_dump(), "origin": c.origin, "generation_id": c.generation_id} for c in outcome.candidates]
     candidates += [{"spec": t, "origin": "api_spec", "generation_id": None} for t in api_tests]
     payload = {"discovery_run_id": dr.id if dr else None, "candidates": candidates, "conflicts": outcome.conflicts,
-               "rejected": outcome.rejected, "coverage_notes": outcome.coverage_notes, "assumptions": outcome.assumptions}
+               "rejected": outcome.rejected, "coverage_notes": outcome.coverage_notes, "assumptions": outcome.assumptions,
+               "ai_budget": budget.as_dict(), "max_ai_tests": max_ai_tests(project.settings)}
     obj = get_storage().put(f"projects/{project.id}/generation/{job.id}/candidates.json",
                             json.dumps(payload, default=str).encode(), "application/json")
     audit(db, action="tests.generation_completed", org_id=project.org_id, project_id=project.id, entity_type="job",
@@ -287,7 +292,8 @@ def handle_generation(db: Session, job: Job) -> dict:
     _chain(db, job, JobType.TEST_VALIDATION, {"candidates_key": obj.key, "discovery_run_id": payload["discovery_run_id"]})
     return {"candidates": len(candidates), "rejected": len(outcome.rejected), "llm_used": outcome.llm_used,
             "llm_error": outcome.llm_error, "conflicts": outcome.conflicts[:50], "coverage_notes": outcome.coverage_notes[:20],
-            "assumptions": outcome.assumptions[:20], "generation_ids": outcome.generation_ids, "candidates_key": obj.key}
+            "assumptions": outcome.assumptions[:20], "generation_ids": outcome.generation_ids, "candidates_key": obj.key,
+            "ai_budget": budget.as_dict(), "ai_test_cap_reached": outcome.ai_test_cap_reached}
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -332,6 +338,8 @@ def handle_validation(db: Session, job: Job) -> dict:
     for c in payload.get("conflicts", []):
         conflicts_by_title.setdefault(c.get("test_title", ""), []).append(c)
     created, duplicates, blocked, over_cap = [], [], 0, []
+    ai_cap = int(payload.get("max_ai_tests", max_ai_tests(project.settings)))
+    ai_created, over_ai_cap = 0, []
     tmp_to_key: dict[str, str] = {}
     from app.models import AIGeneration
 
@@ -344,6 +352,11 @@ def handle_validation(db: Session, job: Job) -> dict:
             over_cap.append({"title": spec["title"], "test_condition": spec.get("test_condition") or condition_for(spec),
                              "origin": origin})
             continue
+        if origin == "ai_generated":
+            if ai_created >= ai_cap:
+                over_ai_cap.append({"title": spec["title"], "origin": origin})
+                continue
+            ai_created += 1
         spec["conflicts"] = spec.get("conflicts", []) + conflicts_by_title.get(spec["title"], [])
         gen = db.get(AIGeneration, gen_id) if gen_id else None
         tc = create_test_case(db, project.id, spec, origin=origin, report=rep, generation_id=gen_id,
@@ -356,6 +369,7 @@ def handle_validation(db: Session, job: Job) -> dict:
           details={"created": len(created), "duplicates": len(duplicates), "over_condition_cap": len(over_cap),
                    "blocking_issues": blocked})
     out = {"created": created, "duplicates": duplicates, "over_condition_cap": over_cap[:100], "blocking_issues": blocked,
+           "over_ai_test_cap": over_ai_cap[:100], "ai_budget": payload.get("ai_budget"),
            "conflicts": payload.get("conflicts", [])[:50], "rejected": payload.get("rejected", [])[:50],
            "coverage_notes": payload.get("coverage_notes", [])[:20], "assumptions": payload.get("assumptions", [])[:20]}
     job.output = out
@@ -642,13 +656,15 @@ def handle_analysis(db: Session, job: Job) -> dict:
     todo = [f for f in failures if (not only or f.id in only) and (f.id not in already or job.input.get("force"))]
     errors: list[dict] = []
     analyzed = 0
+    budget = run_budget(db, project, run)
     if todo:
         def progress(i: int, n: int, key: str) -> None:
             jobsvc.update_progress(job.id, int(90 * i / max(1, n)), f"Analyzing failure cluster {i + 1}/{n} ({key})")
 
         try:
             # Every failure is classified by rules; identical failures form one cluster with one conclusion.
-            analyzed = len(analyze_failures(db, run, todo, org_id=project.org_id, job_id=job.id, progress=progress))
+            analyzed = len(analyze_failures(db, run, todo, org_id=project.org_id, job_id=job.id, progress=progress,
+                                            budget=budget))
             db.commit()
         except Exception as exc:
             db.rollback()
@@ -656,19 +672,21 @@ def handle_analysis(db: Session, job: Job) -> dict:
             errors.append({"scope": "failures", "error": str(exc)[:200]})
     if not only:
         try:
-            analyze_run(db, run, org_id=project.org_id, job_id=job.id)
+            analyze_run(db, run, org_id=project.org_id, job_id=job.id, budget=budget)
             db.commit()
         except Exception as exc:
             db.rollback()
             errors.append({"scope": "run", "error": str(exc)[:200]})
+    # The report states the limit and, when it was reached, what was not done.
+    run.config = {**(run.config or {}), "ai_budget": budget.as_dict()}
     audit(db, action="run.analyzed", org_id=project.org_id, project_id=project.id, entity_type="test_run", entity_id=run.id,
-          details={"analyzed": analyzed, "errors": len(errors)})
+          details={"analyzed": analyzed, "errors": len(errors), "ai_budget": budget.as_dict()})
     db.commit()
     if job.input.get("chain_report", True) and run.config.get("auto_report", True):
         _chain(db, job, JobType.REPORT_GENERATION, {"run_id": run.id}, run_id=run.id)
     else:
         _finish_run(db, run)
-    return {"analyzed": analyzed, "errors": errors}
+    return {"analyzed": analyzed, "errors": errors, "ai_budget": budget.as_dict()}
 
 
 # ---------------------------------------------------------------------------------------------------------------------

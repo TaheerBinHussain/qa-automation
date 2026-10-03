@@ -33,6 +33,10 @@ logger = logging.getLogger(__name__)
 class LLMUnavailable(Exception):
     """No LLM is configured, or the provider failed after retries."""
 
+    # Tokens billed by replies that were received but unusable (set when the provider was reached).
+    tokens_in = tokens_out = tokens_cached = 0
+    model = ""
+
 
 class LLMQuotaExhausted(LLMUnavailable):
     """The provider's quota needs longer than we are willing to wait (daily limit, no credit)."""
@@ -58,14 +62,20 @@ def prices() -> dict[str, tuple[float, float]]:
     return table
 
 
-def cost_usd(model: str, tokens_in: int, tokens_out: int) -> float | None:
-    """Estimated cost; None when the model's price is unknown (never guessed)."""
+# OpenAI bills input tokens served from its automatic prompt cache at a discount (half price or better).
+CACHED_INPUT_FACTOR = 0.5
+
+
+def cost_usd(model: str, tokens_in: int, tokens_out: int, tokens_cached: int = 0) -> float | None:
+    """Estimated cost; None when the model's price is unknown (never guessed). `tokens_cached` is the part of
+    `tokens_in` the provider served from its prompt cache."""
     table = prices()
     base = model if model in table else next((k for k in sorted(table, key=len, reverse=True) if model.startswith(k)), None)
     if base is None:
         return None
     pin, pout = table[base]
-    return round(tokens_in / 1e6 * pin + tokens_out / 1e6 * pout, 6)
+    cached = min(max(0, tokens_cached), tokens_in)
+    return round((tokens_in - cached + cached * CACHED_INPUT_FACTOR) / 1e6 * pin + tokens_out / 1e6 * pout, 6)
 
 
 @dataclass
@@ -79,11 +89,12 @@ class LLMResponse:
     latency_ms: int = 0
     attempts: int = 1
     notes: list[str] = field(default_factory=list)
-    cached: bool = False
+    cached: bool = False  # answered from our own prompt cache (no call made)
+    tokens_cached: int = 0  # input tokens the provider served from its prompt cache (billed at a discount)
 
     @property
     def cost_usd(self) -> float | None:
-        return 0.0 if self.cached else cost_usd(self.model, self.tokens_in, self.tokens_out)
+        return 0.0 if self.cached else cost_usd(self.model, self.tokens_in, self.tokens_out, self.tokens_cached)
 
 
 def _extract_json(text: str) -> dict[str, Any]:
@@ -169,6 +180,8 @@ class LLMClient:
         started = time.monotonic()
         attempt = 0
         rate_limited = 0
+        # Tokens of replies that had to be asked again are billed too.
+        used_in = used_out = used_cached = 0
         while attempt < settings.llm_max_retries:
             attempt += 1
             limiter().acquire(prompt_est + body[tok_key])
@@ -204,6 +217,9 @@ class LLMClient:
                 limiter().record(int(usage.get("total_tokens", 0)) - (prompt_est + body[tok_key]))
                 choice = payload["choices"][0]
                 text = choice["message"].get("content") or ""
+                used_in += int(usage.get("prompt_tokens", 0))
+                used_out += int(usage.get("completion_tokens", 0))
+                used_cached += int((usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
                 try:
                     data = _extract_json(text)
                 except (ValueError, json.JSONDecodeError) as exc:
@@ -216,7 +232,7 @@ class LLMClient:
                     continue
                 return LLMResponse(
                     data=data, raw_text=text, provider=self.provider, model=payload.get("model") or model,
-                    tokens_in=int(usage.get("prompt_tokens", 0)), tokens_out=int(usage.get("completion_tokens", 0)),
+                    tokens_in=used_in, tokens_out=used_out, tokens_cached=used_cached,
                     latency_ms=int((time.monotonic() - started) * 1000), attempts=attempt, notes=notes,
                 )
             except _RetryAfter as ra:
@@ -231,7 +247,9 @@ class LLMClient:
             except (httpx.TransportError, httpx.HTTPStatusError) as exc:
                 last_error = exc
                 time.sleep(min(2 ** attempt + random.random(), 20))  # exponential backoff with jitter
-        raise LLMUnavailable(f"LLM call failed after {attempt} attempts: {redact_text(str(last_error))}")
+        exc = LLMUnavailable(f"LLM call failed after {attempt} attempts: {redact_text(str(last_error))}")
+        exc.tokens_in, exc.tokens_out, exc.tokens_cached, exc.model = used_in, used_out, used_cached, model
+        raise exc
 
 
 class _RetryAfter(Exception):

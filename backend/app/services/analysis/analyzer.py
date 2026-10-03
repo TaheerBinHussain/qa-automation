@@ -42,6 +42,7 @@ from app.services.analysis.rules import (
 )
 from app.services.llm.client import LLMUnavailable, cap, get_llm
 from app.services.llm.prompts import FAILURE_ANALYSIS, RUN_ANALYSIS
+from app.services.llm.budget import BudgetExceeded
 from app.services.llm.records import heuristic_record, run_llm
 from app.services.storage import get_storage
 
@@ -192,8 +193,21 @@ _HOSTED_IMPOSSIBLE = re.compile(r"middleware|server[- ]side logs?|server logs?|u
                                 r"auth(entication)? (layer|check) on the (route|server)", re.I)
 
 
+def failure_cache_basis(ctx: dict) -> dict:
+    """What a failure analysis depends on, without what differs on every run of the same failure (timings, attempt
+    numbers, evidence ids, history, the screenshot): a repeat of the same failure is answered from the cache."""
+    basis = json.loads(json.dumps(ctx, default=str))
+    for k in ("duration_ms", "attempt"):
+        basis.get("result", {}).pop(k, None)
+    basis["evidence"] = sorted({e.get("kind", "") for e in basis.get("evidence", [])})
+    basis.pop("history_for_this_test", None)
+    basis.pop("background_noise_not_counted", None)
+    return basis
+
+
 def _ai_review(db: Session, run: TestRun, rep: TestResult, test: TestCase, verdict: Verdict, members: list[TestResult],
-               app_map: dict, *, org_id: str, job_id: str | None) -> tuple[FailureAnalysisOutput | None, Any, str]:
+               app_map: dict, *, org_id: str, job_id: str | None,
+               budget=None) -> tuple[FailureAnalysisOutput | None, Any, str]:
     """Ask the model to explain one cluster. Returns (validated output or None, generation, status)."""
     llm = get_llm()
     if not llm.is_available():
@@ -216,8 +230,11 @@ def _ai_review(db: Session, run: TestRun, rep: TestResult, test: TestCase, verdi
                 image = None
     try:
         resp, gen = run_llm(db, template=FAILURE_ANALYSIS, context=ctx, org_id=org_id, project_id=run.project_id,
-                            job_id=job_id, run_id=run.id, image_png=image,
+                            job_id=job_id, run_id=run.id, image_png=image, budget=budget,
+                            cache_basis=failure_cache_basis(ctx),
                             max_tokens=1500 if settings.llm_compact_context else 4000)
+    except BudgetExceeded as exc:
+        return None, None, f"skipped: {str(exc)[:240]}"
     except LLMUnavailable as exc:
         return None, None, f"failed: {str(exc)[:200]}"
     try:
@@ -242,7 +259,7 @@ _BUCKET_OF = {FC.APPLICATION_DEFECT.value: BUCKET_DEFECT, FC.TEST_DEFECT.value: 
 
 
 def analyze_failures(db: Session, run: TestRun, results: list[TestResult], *, org_id: str, job_id: str | None,
-                     ai_budget: int | None = None, progress=None) -> list[AIAnalysis]:
+                     ai_budget: int | None = None, progress=None, budget=None) -> list[AIAnalysis]:
     """Classify every failure by rules, cluster identical ones and conclude once per cluster (audit items 14, 15).
 
     The rule verdict is final when its evidence is decisive. Otherwise the AI may explain or reclassify the cluster,
@@ -250,7 +267,7 @@ def analyze_failures(db: Session, run: TestRun, results: list[TestResult], *, or
     application defects; test fixes in their own list."""
     from app.models import TestCaseVersion
 
-    budget = settings.max_ai_failure_analyses if ai_budget is None else ai_budget
+    limit = settings.max_ai_failure_analyses if ai_budget is None else ai_budget
     tests = {t.id: t for t in db.scalars(select(TestCase).where(TestCase.id.in_([r.test_case_id for r in results] or [""])))}
     versions = {v.id: v for v in db.scalars(select(TestCaseVersion).where(
         TestCaseVersion.id.in_([r.test_case_version_id for r in results] or [""])))}
@@ -281,10 +298,12 @@ def analyze_failures(db: Session, run: TestRun, results: list[TestResult], *, or
         test = tests[rep.test_case_id]
         ai, gen, ai_status = None, None, "not needed: the evidence is decisive"
         if not verdict.decisive:
-            if budget and ai_used >= budget:
+            if limit and ai_used >= limit:
                 ai_status = "skipped: AI analysis limit for this run reached"
             else:
-                ai, gen, ai_status = _ai_review(db, run, rep, test, verdict, members, app_map, org_id=org_id, job_id=job_id)
+                # Past the spend limit only free answers (prompt cache hits) are still used; the rest say why they stopped.
+                ai, gen, ai_status = _ai_review(db, run, rep, test, verdict, members, app_map, org_id=org_id, job_id=job_id,
+                                                budget=budget)
                 ai_used += int(gen is not None)
         final_cls = ai.classification if ai is not None else verdict.classification
         bucket = verdict.bucket if ai is None else _BUCKET_OF.get(final_cls, BUCKET_REVIEW)
@@ -380,7 +399,7 @@ def missing_coverage(db: Session, run: TestRun) -> list[str]:
     return cap(gaps, 30)
 
 
-def analyze_run(db: Session, run: TestRun, *, org_id: str, job_id: str | None) -> AIAnalysis:
+def analyze_run(db: Session, run: TestRun, *, org_id: str, job_id: str | None, budget=None) -> AIAnalysis:
     finals = list(db.scalars(select(TestResult).where(TestResult.run_id == run.id, TestResult.is_final.is_(True))))
     failures = [r for r in finals if r.status in ("FAILED", "BLOCKED", "ENVIRONMENT")]
     per_failure = {a.test_result_id: a for a in db.scalars(select(AIAnalysis).where(AIAnalysis.run_id == run.id,
@@ -417,7 +436,10 @@ def analyze_run(db: Session, run: TestRun, *, org_id: str, job_id: str | None) -
         }
         try:
             resp, gen = run_llm(db, template=RUN_ANALYSIS, context=ctx, org_id=org_id, project_id=run.project_id,
-                                job_id=job_id, run_id=run.id, max_tokens=2500 if settings.llm_compact_context else 8000)
+                                job_id=job_id, run_id=run.id, budget=budget,
+                                cache_basis={k: v for k, v in ctx.items() if k != "run"} | {"run": {
+                                    k: v for k, v in ctx["run"].items() if k != "id"}},
+                                max_tokens=2500 if settings.llm_compact_context else 8000)
             try:
                 out = RunAnalysisOutput.model_validate(resp.data)
                 provider, model, version = gen.provider, gen.model, gen.prompt_version
@@ -426,6 +448,8 @@ def analyze_run(db: Session, run: TestRun, *, org_id: str, job_id: str | None) -
                 gen.schema_valid = False
                 gen.error = str(exc)[:1000]
                 ai_status = "failed: output did not match the schema"
+        except BudgetExceeded as exc:
+            ai_status = f"skipped: {str(exc)[:240]}"
         except LLMUnavailable as exc:
             logger.warning("run analysis LLM unavailable: %s", exc)
             ai_status = f"failed: {str(exc)[:200]}"

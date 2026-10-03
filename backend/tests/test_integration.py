@@ -138,6 +138,14 @@ def test_target_rejects_out_of_scope_and_metadata(client):
 
 
 # --------------------------------------------------------------------------------------------- pipeline
+@pytest.fixture(autouse=True)
+def _fake_model_has_a_price(monkeypatch):
+    """The AI spend limit refuses models without a price; the fake model costs gpt-4o-mini rates."""
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "llm_prices", '{"fake-model": [0.15, 0.6]}')
+
+
 class FakeLLM:
     provider, model, vision_model = "groq", "fake-model", ""
 
@@ -685,3 +693,54 @@ def test_safe_mode_settings_reach_the_run(client, app_map):
     run = client.post(f"/api/v1/projects/{pid}/runs", headers=h, json={}).json()
     assert run["config"]["environment_type"] == "production"
     assert run["config"]["safe_mode"]["test_email"] == "qa@zahrun.com" and run["config"]["safe_mode"]["max_form_submissions"] == 3
+
+
+def test_ai_spend_per_run_pays_for_generation_once(client, app_map):
+    """A run's AI spend: its own analysis plus the generation that produced its tests, the first time they run."""
+    from app.db.session import SessionLocal
+    from app.models import AIGeneration, Project, TestCase, TestResult, TestRun
+    from app.models.enums import JobType
+    from app.services import jobs
+    from app.services.llm.budget import run_budget
+
+    h, pid, target, env, dr_id, org_id = _seed_project_with_map(client, app_map)
+    r = client.post(f"/api/v1/projects/{pid}/tests", headers=h, json={
+        "title": "Home page loads", "expected_result": "Things work", "steps": [{"action": "goto", "value": "/"},
+                                                                            {"action": "assert_http_ok"}]})
+    assert r.status_code == 201, r.text
+    tc_id = r.json()["id"]
+    assert client.post(f"/api/v1/tests/{tc_id}/approve", headers=h).status_code == 200
+    run_ids = []
+    for _ in range(2):
+        r = client.post(f"/api/v1/projects/{pid}/runs", headers=h, json={})
+        assert r.status_code == 202, r.text
+        run_ids.append(r.json()["id"])
+        with SessionLocal() as db:  # one run at a time per project
+            db.get(TestRun, run_ids[-1]).status = "completed"
+            db.commit()
+    now = datetime.now(timezone.utc)
+    with SessionLocal() as db:
+        gjob = jobs.create_job(db, JobType.TEST_GENERATION, org_id=org_id, project_id=pid)
+        db.flush()
+
+        def gen(cost, **kw):
+            g = AIGeneration(org_id=org_id, project_id=pid, provider="openai", model="gpt-4o-mini", prompt_version="v",
+                             prompt_hash="h", context_hash="c", cost_usd=cost, **kw)
+            db.add(g)
+            db.flush()
+            return g
+
+        g1 = gen(0.04, purpose="test_generation", job_id=gjob.id)
+        gen(0.01, purpose="test_generation", job_id=gjob.id)
+        db.get(TestCase, tc_id).generation_id = g1.id
+        gen(0.003, purpose="failure_analysis", run_id=run_ids[0])
+        gen(0.002, purpose="failure_analysis", run_id=run_ids[1])
+        for rid in run_ids:
+            p = db.get(TestRun, rid).config["tests"][0]
+            db.add(TestResult(run_id=rid, test_case_id=tc_id, test_case_version_id=p["version_id"], test_key=p["test_key"],
+                              test_version=1, status="PASSED", started_at=now, finished_at=now, finalized=True))
+        db.commit()
+        project = db.get(Project, pid)
+        first, second = run_budget(db, project, db.get(TestRun, run_ids[0])), run_budget(db, project, db.get(TestRun, run_ids[1]))
+        assert first.spent_usd == pytest.approx(0.053) and first.limit_usd == 0.25
+        assert second.spent_usd == pytest.approx(0.002)  # the generation was paid by the first run

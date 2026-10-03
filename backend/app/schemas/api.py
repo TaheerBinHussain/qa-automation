@@ -137,6 +137,8 @@ class ProjectSettings(BaseModel):
     allow_destructive: bool | None = None
     max_tests_per_generation: int | None = Field(default=None, ge=1, le=300)
     max_tests_per_condition: int | None = Field(default=None, ge=1, le=100)
+    ai_budget_usd_per_run: float | None = Field(default=None, ge=0, le=100)  # 0 = no paid AI calls
+    max_ai_tests_per_run: int | None = Field(default=None, ge=0, le=300)
     auto_analyze: bool | None = None
     auto_report: bool | None = None
     origin_rules: OriginRulesIn | None = None

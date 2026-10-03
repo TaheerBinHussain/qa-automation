@@ -26,7 +26,7 @@ export default function ProjectSettings() {
     <div className="space-y-4">
       <Card title="General & execution settings" actions={editable && <Button variant="primary" busy={busy === "s"} onClick={() => run("s", async () => {
         const settings: any = {};
-        for (const k of ["screenshot_every_step", "trace_on_failure", "video_enabled", "retries", "workers", "step_timeout_ms", "test_timeout_ms", "navigation_timeout_ms", "max_tests_per_generation", "auto_analyze", "auto_report", "allow_destructive", "retry_on"]) settings[k] = (f as any)[k];
+        for (const k of ["screenshot_every_step", "trace_on_failure", "video_enabled", "retries", "workers", "step_timeout_ms", "test_timeout_ms", "navigation_timeout_ms", "max_tests_per_generation", "ai_budget_usd_per_run", "max_ai_tests_per_run", "auto_analyze", "auto_report", "allow_destructive", "retry_on"]) settings[k] = (f as any)[k] === "" ? null : (f as any)[k];
         if (!can("admin")) delete settings.allow_destructive;
         await api(`/projects/${project.id}`, { method: "PATCH", body: { name: f.name, description: f.description, retention_days: f.retention_days === "" ? null : f.retention_days, settings } });
         reload();
@@ -45,6 +45,10 @@ export default function ProjectSettings() {
           <Field label="Per-test (global) timeout (ms)"><Input type="number" value={f.test_timeout_ms} onChange={num("test_timeout_ms")} /></Field>
           <Field label="Navigation timeout (ms)"><Input type="number" value={f.navigation_timeout_ms} onChange={num("navigation_timeout_ms")} /></Field>
           <Field label="AI tests per generation"><Input type="number" value={f.max_tests_per_generation} onChange={num("max_tests_per_generation")} /></Field>
+          <Field label="Max AI spend per run (USD)" hint="Generation + failure analysis. AI work stops at the limit and the report says what was skipped. 0 = no paid AI calls.">
+            <Input type="number" min={0} step={0.05} placeholder="0.25" value={f.ai_budget_usd_per_run ?? ""} onChange={num("ai_budget_usd_per_run")} /></Field>
+          <Field label="Max AI-generated tests per run" hint="Hard cap; rule-based tests are not counted.">
+            <Input type="number" min={0} max={300} placeholder="30" value={f.max_ai_tests_per_run ?? ""} onChange={num("max_ai_tests_per_run")} /></Field>
           <Field label="Data retention (days)" hint="Empty = organization default. Older runs, evidence and discovery data are deleted automatically."><Input type="number" value={f.retention_days} onChange={num("retention_days")} /></Field>
           <div className="space-y-2">
             <Check label="Screenshot every step" checked={f.screenshot_every_step} onChange={(v) => setF({ ...f, screenshot_every_step: v })} />
