@@ -382,6 +382,16 @@ def handle_validation(db: Session, job: Job) -> dict:
 # ---------------------------------------------------------------------------------------------------------------------
 # TEST_EXECUTION
 # ---------------------------------------------------------------------------------------------------------------------
+def _baseline_for(db: Session, project_id: str) -> dict:
+    """Per-page errors learned during the latest discovery (empty for discoveries made before baselines existed)."""
+    from app.services.execution.baseline import Baseline
+
+    dr = db.scalars(select(DiscoveryRun).where(DiscoveryRun.project_id == project_id,
+                                               DiscoveryRun.status.in_(["completed", "partial"]))
+                    .order_by(DiscoveryRun.created_at.desc()).limit(1)).first()
+    return Baseline.from_app_map(dr.app_map if dr else None).as_dict()
+
+
 def _ext(content_type: str) -> str:
     return {"image/png": "png", "application/zip": "zip", "video/webm": "webm", "application/json": "json",
             "text/html": "html"}.get(content_type, "bin")
@@ -455,7 +465,7 @@ def handle_execution(db: Session, job: Job) -> dict:
         trace_on_failure=cfg.get("trace_on_failure", True), video_enabled=cfg.get("video_enabled", False),
         allow_destructive=cfg.get("allow_destructive", False), origin_rules=cfg.get("origin_rules") or {},
         session_spacing_ms=cfg.get("session_spacing_ms", 1500), user_agent_suffix=cfg.get("user_agent_suffix", ""),
-        locale=cfg.get("locale", "en-US"), test_email=policy.test_email)
+        locale=cfg.get("locale", "en-US"), test_email=policy.test_email, baseline=_baseline_for(db, project.id))
     storage = get_storage()
     pending_evidence: dict[tuple[str, int], list[str]] = {}
     cancelled = _Throttled(job.id, run.id)

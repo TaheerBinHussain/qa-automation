@@ -158,7 +158,7 @@ def _describe_causes(rows: list[dict], severity: str) -> str:
     """'4 high-severity accessibility issues, affecting 8 pages': causes counted once, pages listed separately."""
     by_id = {r["test_id"]: r for r in rows}
     causes, pages = _cause_groups(rows, lambda c: c["severity"] == severity)
-    areas = Counter(_AREA_WORDS.get(area_of(by_id[c["tests"][0]]["category"]), "other") for c in causes)
+    areas = Counter(_AREA_WORDS.get(cause_area(c["key"], by_id[c["tests"][0]]["category"]), "other") for c in causes)
     n = len(causes)
     noun = f"issue{'s' if n != 1 else ''}"
     what = (f"{n} {severity.lower()}-severity {next(iter(areas))} {noun}" if len(areas) == 1 else
@@ -484,10 +484,18 @@ def cause_findings(rows: list[dict]) -> list[dict]:
     return out
 
 
+def cause_area(key: str, category: str) -> str:
+    """Area key of a cause: the site's own script and request errors are functionality problems, whichever test
+    (page load, navigation, form) happened to see them."""
+    if key.startswith(("script|", "http|")):
+        return "functionality"
+    return area_of(category)
+
+
 def _new_finding(key: str, label: str, r: dict, audit: dict, severity: str) -> dict:
     t = audit.get("type")
     base = {"key": key, "severity": severity, "tests": [], "pages": [], "failed_checks": [], "sample": "", "rule": "",
-            "area": dict((a[0], a[1]) for a in AREAS).get(area_of(r["category"]), ""), "security_finding": False,
+            "area": dict((a[0], a[1]) for a in AREAS).get(cause_area(key, r["category"]), ""), "security_finding": False,
             "test_condition": r.get("test_condition", ""), "evidence": []}
     if t == "accessibility":
         v = next((v for v in audit.get("violations", []) if key.startswith(f"a11y|{v.get('id')}|")), {})
@@ -508,7 +516,7 @@ def _new_finding(key: str, label: str, r: dict, audit: dict, severity: str) -> d
                 "how_to_fix": fix_guidance(audit, r["category"], r["error_type"])[:4],
                 "security_finding": t == "security"}
     ai = r.get("ai") or {}
-    return {**base, "headline": plain_headline(r), "what_it_means": r.get("risk") or PLAIN_ERROR.get(r["error_type"], ""),
+    return {**base, "headline": label if key.startswith(("script|", "http|")) else plain_headline(r), "what_it_means": r.get("risk") or PLAIN_ERROR.get(r["error_type"], ""),
             "what_happened": clip(ai.get("hypothesis") or r.get("error_message", ""), 400),
             "evidence": ai.get("evidence", [])[:3],
             "how_to_fix": (ai.get("developer_actions") or fix_guidance(audit, r["category"], r["error_type"]))[:3],

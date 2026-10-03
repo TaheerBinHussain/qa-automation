@@ -74,14 +74,39 @@ SHOPIFY = PlatformProfile(
 PLATFORM_PROFILES: dict[str, PlatformProfile] = {"shopify": SHOPIFY}
 
 
+_TLD = None
+
+
+def _tld():
+    """Public-suffix list (bundled snapshot, never fetched at run time), private suffixes included so customers of
+    shared hosts (name.github.io, shop.myshopify.com) are separate sites."""
+    global _TLD
+    if _TLD is None:
+        try:
+            import tldextract
+
+            _TLD = tldextract.TLDExtract(suffix_list_urls=(), cache_dir=None, include_psl_private_domains=True)
+        except Exception:  # library missing: fall back to the built-in guess below
+            _TLD = False
+    return _TLD
+
+
 def registrable_domain(host: str) -> str:
-    """Best-effort eTLD+1 without a public-suffix list: example.com, example.co.uk."""
+    """eTLD+1 from the public-suffix list: example.com, example.co.uk, example.com.au, name.github.io."""
     host = normalize_host(host)
     try:
         ipaddress.ip_address(host)
         return host  # an IP address has no parent domain
     except ValueError:
         pass
+    ex = _tld()
+    if ex:
+        r = ex(host)
+        dom = getattr(r, "top_domain_under_public_suffix", None) or r.registered_domain
+        if dom:
+            return dom
+        if "." not in host:
+            return host
     labels = host.split(".")
     if len(labels) >= 3 and len(labels[-1]) == 2 and labels[-2] in ("co", "com", "org", "net", "ac", "gov", "edu", "ne", "or"):
         return ".".join(labels[-3:])
@@ -119,6 +144,28 @@ class OriginRules:
                    ignore_console_patterns=list(raw.get("ignore_console_patterns") or []))
 
 
+# Hosting/CDN/storage providers a site may serve its own files from. Such a host is the site's own only when it carries
+# the site's brand (zahrun.b-cdn.net, res.cloudinary.com/zahrun/, storage.googleapis.com/zahrun-media/).
+CDN_PROVIDERS = ("cloudfront.net", "b-cdn.net", "azureedge.net", "akamaized.net", "akamaihd.net", "fastly.net",
+                 "imgix.net", "cloudinary.com", "googleapis.com", "amazonaws.com", "digitaloceanspaces.com",
+                 "wp.com", "netlify.app", "vercel.app", "pages.dev", "r2.dev", "bunnycdn.com", "kxcdn.com",
+                 "jsdelivr.net", "sanity.io", "ctfassets.net", "prismic.io", "storyblok.com", "squarespace-cdn.com",
+                 "wixstatic.com", "website-files.com")
+
+
+def brand_of(host: str) -> str:
+    dom = registrable_domain(host)
+    return dom.split(".")[0] if dom and not _is_ip(dom) else ""
+
+
+def _is_ip(h: str) -> bool:
+    try:
+        ipaddress.ip_address(h)
+        return True
+    except ValueError:
+        return False
+
+
 class OriginClassifier:
     """Classifies URLs and console messages for one target. Shared by all tests of a run, so detection carries over."""
 
@@ -131,6 +178,9 @@ class OriginClassifier:
         self._ignore_console = _compile_any(self.rules.ignore_console_patterns)
         self.profile: PlatformProfile | None = PLATFORM_PROFILES.get(self.rules.platform)
         self._detect = self.rules.platform == "auto"
+        self.root = root
+        self.brand = brand_of(host) if host else ""
+        self.learned_hosts: set[str] = set()  # CDN hosts recognised as serving the site's own files
 
     @property
     def platform(self) -> str:
@@ -153,9 +203,36 @@ class OriginClassifier:
                     return
 
     # ---- classification ----
-    def is_first_party_host(self, host: str) -> bool:
+    def is_first_party_host(self, host: str, url: str = "") -> bool:
         host = normalize_host(host)
-        return bool(host) and any(_host_matches(host, p) for p in self.first_party_hosts)
+        if not host:
+            return False
+        if any(_host_matches(host, p) for p in self.first_party_hosts):
+            return True
+        return self._own_cdn(host, url)
+
+    def _own_cdn(self, host: str, url: str) -> bool:
+        """A CDN, storage or headless-CMS host that carries the site's brand serves the site's own files."""
+        b = self.brand
+        if len(b) < 4:
+            return False
+        dom = registrable_domain(host)
+        sub = host[: -len(dom)].rstrip(".") if dom and host.endswith(dom) else ""
+        first_seg = (urlparse(url).path or "/").strip("/").split("/")[0].lower() if url else ""
+        provider = any(dom == p or dom.endswith("." + p) for p in CDN_PROVIDERS) or \
+            any(host.endswith("." + p) or host == p for p in CDN_PROVIDERS)
+        own = False
+        if provider:
+            label = dom.split(".")[0] if dom else ""
+            own = b in sub.lower() or b in label.lower() or (first_seg and b in first_seg)
+        elif dom and dom != self.root:
+            # A separate asset domain named after the brand (zahrun-cdn.com, zahrunstatic.net).
+            label = dom.split(".")[0].lower()
+            own = len(b) >= 5 and label != b and label.startswith(b) and re.fullmatch(
+                rf"{re.escape(b)}[-_]?(cdn|static|assets?|media|img|images|files|content|uploads?)\d*", label) is not None
+        if own:
+            self.learned_hosts.add(host)
+        return own
 
     def classify_url(self, url: str, resource_type: str = "") -> str:
         parsed = urlparse(url or "")
@@ -166,7 +243,7 @@ class OriginClassifier:
             return UNKNOWN
         if any(_host_matches(host, p) for p in self.rules.third_party_hosts):
             return THIRD_PARTY
-        first = self.is_first_party_host(host)
+        first = self.is_first_party_host(host, url)
         if self._telemetry and self._telemetry.search(url):
             return PLATFORM_TELEMETRY if first else THIRD_PARTY
         p = self.profile

@@ -25,10 +25,11 @@ from playwright.async_api import Browser, async_playwright
 from pydantic import ValidationError
 
 from app.core.redaction import redact_text
-from app.models.enums import ResultStatus, StepStatus
+from app.models.enums import ErrorType, ResultStatus, StepStatus
 from app.schemas.domain import TestStep
 from app.services.execution.actions import DataContext, StepContext, StepFailure, execute_step
 from app.services.execution.adapter import ExecutableTest, ExecutionAdapter, ExecutionContext
+from app.services.execution.baseline import Baseline
 from app.services.execution.browser import (
     AuthConfig,
     PageTelemetry,
@@ -82,6 +83,7 @@ class PlaywrightAdapter(ExecutionAdapter):
             self._pw = pw
             # One classifier per run: once a test reveals the platform (e.g. Shopify), every test uses its profile.
             self._origins = OriginClassifier(ctx.base_url, OriginRules.from_settings(ctx.settings.origin_rules))
+            self._baseline = Baseline.from_dict(ctx.settings.baseline) or None
             sem = asyncio.Semaphore(max(1, ctx.settings.workers))
             done = 0
             total = len(tests)
@@ -133,6 +135,26 @@ class PlaywrightAdapter(ExecutionAdapter):
                 and attempt < max_attempts
                 and not ctx.is_cancelled()
             )
+            if not retry and needs_confirmation(raw, test, ctx):
+                # Confirm before reporting: one more run. Agreement confirms; disagreement is intermittent.
+                confirm = await self._run_attempt(test, ctx, attempt + 1)
+                normalize(confirm, priority=test.priority, category=test.category, requires_auth=test.requires_auth)
+                if confirm["status"] == ResultStatus.FAILED.value:
+                    raw["is_final"] = False
+                    await ctx.result_sink(test, raw)
+                    confirm["is_final"] = True
+                    confirm["confirmed_by_rerun"] = True
+                    await ctx.result_sink(test, confirm)
+                else:
+                    raw["is_final"] = True
+                    raw["error_type"] = ErrorType.INTERMITTENT.value
+                    raw["error_message"] = ("Intermittent: failed, then " + confirm["status"].lower() +
+                                            " when re-run to confirm. First failure: " + (raw.get("error_message") or ""))[:2000]
+                    raw["severity"] = ""
+                    await ctx.result_sink(test, raw)
+                    confirm["is_final"] = False
+                    await ctx.result_sink(test, confirm)
+                return
             raw["is_final"] = not retry
             await ctx.result_sink(test, raw)
             if not retry:
@@ -220,7 +242,8 @@ class PlaywrightAdapter(ExecutionAdapter):
                 tracing = True
             except Exception as exc:
                 logger.warning("tracing unavailable: %s", exc)
-        telemetry = PageTelemetry(secrets=secrets, classifier=self._origins)
+        telemetry = PageTelemetry(secrets=secrets, classifier=self._origins, baseline=self._baseline,
+                                  report_baseline=reports_baseline(test))
         telemetry.attach(page)
         data = DataContext(run_key=ctx.run_key, test_key=test.test_key, attempt=attempt, base_url=ctx.base_url,
                            auth=ctx.auth, test_data=test.test_data or {}, env_vars=ctx.env_vars,
@@ -429,6 +452,27 @@ _LOGOUT_RE = re.compile(r"log[\s_-]?out|sign[\s_-]?out|log[\s_-]?off", re.I)
 SOFT_KINDS = {"assertion", "quality", "application", "locator", "auth", "unverified", "security"}
 # Outcomes that could not evaluate the product at all (reported BLOCKED, with no severity).
 NOT_EVALUATED_KINDS = {"captcha", "credentials"}
+
+
+# Failures that can become confirmed defects; locator problems, unverified expectations and outcomes that never judged
+# the site are not re-run to confirm.
+CONFIRMABLE = {"Application", "Assertion", "Quality"}
+
+
+def needs_confirmation(raw: dict, test, ctx) -> bool:
+    """Re-run once before confirming, except tests that must not repeat (form submissions, logins, data changes:
+    safe mode marks them no_retry) and audits whose measurements already settle the outcome."""
+    if not ctx.settings.confirm_failures or test.no_retry or raw["status"] != ResultStatus.FAILED.value:
+        return False
+    if raw.get("error_type") not in CONFIRMABLE or ctx.is_cancelled():
+        return False
+    return not any(str(s.get("action", "")).startswith("audit_performance") for s in test.steps)
+
+
+def reports_baseline(test) -> bool:
+    """Page-load (smoke) and regression-guard tests report errors a page always has; tests that act on a page
+    judge only what their own actions caused."""
+    return "smoke" in (test.tags or []) or test.category == "regression"
 CREDENTIAL_PLACEHOLDER = re.compile(r"\{\{\s*credential\.", re.I)
 
 _CHALLENGE_JS = r"""() => {

@@ -56,6 +56,10 @@ class ExecutionSettings:
     user_agent_suffix: str = ""  # optional identifier appended to the user agent, e.g. for allowlisting
     locale: str = "en-US"
     test_email: str = ""  # safe mode: {{unique.email}} uses this address (plus-addressed per execution)
+    # Re-run a failing test once before a failure can be confirmed (never for tests that must not repeat).
+    confirm_failures: bool = True
+    # Errors each page had before any test acted, learned during discovery (execution/baseline.py).
+    baseline: dict = field(default_factory=dict)
 
 
 # Evidence sink: (test_key, attempt, kind, data, content_type, step_index, meta) -> {"artifact_id", "kind", "object_key"}

@@ -31,6 +31,8 @@ from playwright.async_api import Page, async_playwright
 from app.core.redaction import redact_text
 from app.schemas.domain import APP_MAP_SCHEMA_VERSION
 from app.services.discovery.extract import EXTRACT_JS, PROBE_VALIDATION_JS
+from app.services.execution.baseline import console_signature, learn as learn_baseline, request_signature, \
+    signatures as baseline_signatures
 from app.services.execution.browser import (
     AuthConfig,
     PageTelemetry,
@@ -305,6 +307,7 @@ class Crawler:
         self.screenshot_sink = screenshot_sink
         self.robots: robotparser.RobotFileParser | None = None
         self.errors: list[dict] = []
+        self.non_html: list[dict] = []  # linked non-HTML resources (feeds, PDFs, JSON)
         self.element_counter = 0
         self.form_counter = 0
         self.secrets = config.auth.secret_values() if config.auth else []
@@ -434,6 +437,9 @@ class Crawler:
             "errors": self.errors,
             "platform": self.origins.platform,
             "global_forms": mark_global_forms(pages),
+            # Hosts treated as the site's own besides its domain (brand-named CDN/storage hosts), so it is visible.
+            "first_party_hosts_learned": sorted(self.origins.learned_hosts) if self.origins else [],
+            "non_html_resources": self.non_html[:100],
             "stats": {
                 "pages": len(pages),
                 "elements": sum(len(p["elements"]) for p in pages),
@@ -525,6 +531,12 @@ class Crawler:
         try:
             resp = await page.goto(url, wait_until="domcontentloaded", timeout=self.cfg.page_timeout_ms)
             status = resp.status if resp else None
+            ctype = ((resp.headers if resp else {}) or {}).get("content-type", "text/html").lower()
+            if not any(t in ctype for t in ("text/html", "application/xhtml")):
+                # Feeds, PDFs, JSON, images: linked resources, not pages a visitor reads; HTML audits do not apply.
+                self.non_html.append({"url": redact_text(url, extra_secrets=self.secrets), "content_type": ctype[:60],
+                                      "status": status})
+                return None
             try:
                 await page.wait_for_load_state("networkidle", timeout=5000)
             except Exception:
@@ -615,6 +627,15 @@ class Crawler:
             "screenshot_key": screenshot_key,
             "has_logout": any(e["is_logout"] for e in elements),
         }
+        # Baseline (Part 1): a second plain load, no interaction. What fails on both loads is how the page always is;
+        # what fails on one load only is flaky. Discovery's own error lists keep only what happened on both.
+        first = baseline_signatures(telemetry)
+        second = await self._plain_load(page, final_url)
+        if second is not None:
+            info["baseline"] = learn_baseline(first, second)
+            stable = set(info["baseline"]["stable"])
+            info["console_errors"] = [c for c in info["console_errors"] if console_signature(c) in stable]
+            info["network_errors"] = [e for e in info["network_errors"] if request_signature(e) in stable]
         _mark_ambiguous(elements)
         info["fragment_targets"] = extracted.get("fragment_targets", [])
         info["page_kinds"] = classify_page(extracted, final_url)
@@ -625,6 +646,27 @@ class Crawler:
             except Exception as exc:
                 self.errors.append({"stage": "interaction_exploration", "url": url, "error": redact_text(str(exc))[:300]})
         return info
+
+    async def _plain_load(self, page: Page, url: str) -> set[str] | None:
+        """Load the page again without interacting and return the signatures of what failed (None if it failed)."""
+        telemetry = PageTelemetry(secrets=self.secrets, classifier=self.origins)
+        telemetry.attach(page)
+        await self._pace()
+        try:
+            await page.goto(url, wait_until="domcontentloaded", timeout=self.cfg.page_timeout_ms)
+            try:
+                await page.wait_for_load_state("networkidle", timeout=5000)
+            except Exception:
+                pass
+            return baseline_signatures(telemetry)
+        except Exception as exc:
+            self.errors.append({"stage": "baseline_load", "url": redact_text(url), "error": redact_text(str(exc))[:300]})
+            return None
+        finally:
+            for ev, fn in (("console", telemetry._on_console), ("pageerror", telemetry._on_pageerror),
+                           ("response", telemetry._on_response), ("requestfailed", telemetry._on_requestfailed),
+                           ("request", telemetry._on_request), ("requestfinished", telemetry._on_request_done)):
+                page.remove_listener(ev, fn)
 
     def _make_element(self, el: dict, form_key: str = "", revealed_by: str | None = None) -> dict:
         self.element_counter += 1

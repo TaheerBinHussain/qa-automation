@@ -89,17 +89,18 @@ DEFAULT_BUDGET = "ttfb_ms<=800;dcl_ms<=2500;load_ms<=4000;lcp_ms<=2500;weight_kb
 TIMING_TOLERANCE = 0.05
 
 
-async def audit_performance(page: Page, budget: str | None, classifier=None) -> AuditResult:
-    """Measures real navigation timings, Largest Contentful Paint, transfer size and request count against a budget.
+TIMING_KEYS = ("ttfb_ms", "dcl_ms", "load_ms", "lcp_ms")
 
-    The request budget counts the site's own requests only; platform and third-party requests (pixels, apps,
-    analytics) are reported as information. Timing budgets allow a small tolerance."""
-    budgets = {k: int(v) for k, v in _BUDGET_RE.findall(budget or DEFAULT_BUDGET)}
+
+async def _measure(page: Page) -> dict:
     try:
         await page.wait_for_load_state("load", timeout=15000)
     except Exception:
         pass
-    m = await page.evaluate("""() => new Promise(resolve => {
+    return await page.evaluate(_MEASURE_JS)
+
+
+_MEASURE_JS = """() => new Promise(resolve => {
         let lcp = null;
         try {
             new PerformanceObserver(list => { const e = list.getEntries(); if (e.length) lcp = e[e.length - 1].startTime; })
@@ -120,7 +121,31 @@ async def audit_performance(page: Page, budget: str | None, classifier=None) -> 
                      weight_kb: Math.round(bytes / 1024), document_kb: Math.round(docBytes / 1024), requests: res.length + 1,
                      by_type_kb: Object.fromEntries(Object.entries(byType).map(([k, v]) => [k, Math.round(v / 1024)])), largest});
         }, 600);
-    })""")
+    })"""
+
+
+async def audit_performance(page: Page, budget: str | None, classifier=None, samples_n: int = 3) -> AuditResult:
+    """Measures real navigation timings, Largest Contentful Paint, transfer size and request count against a budget.
+
+    The request budget counts the site's own requests only; platform and third-party requests (pixels, apps,
+    analytics) are reported as information. Timing budgets allow a small tolerance; each timing is the median of
+    three loads."""
+    budgets = {k: int(v) for k, v in _BUDGET_RE.findall(budget or DEFAULT_BUDGET)}
+    # Timings vary from load to load: measure three loads and use the middle value of each timing, so one slow load
+    # never becomes a finding. Size and request counts come from the first (cold) load.
+    m = await _measure(page)
+    samples = [m]
+    for _ in range(max(0, samples_n - 1)):
+        try:
+            await page.reload(wait_until="load", timeout=30000)
+            samples.append(await _measure(page))
+        except Exception:
+            break
+    m["timing_samples"] = {k: [x.get(k) for x in samples] for k in TIMING_KEYS}
+    for k in TIMING_KEYS:
+        vals = sorted(v for v in (x.get(k) for x in samples) if v is not None)
+        m[k] = vals[len(vals) // 2] if vals else None
+    m["samples"] = len(samples)
     from app.services.execution.origin import FIRST_PARTY, PLATFORM, PLATFORM_TELEMETRY, OriginClassifier
 
     oc = classifier or OriginClassifier(page.url)
@@ -146,7 +171,9 @@ async def audit_performance(page: Page, budget: str | None, classifier=None) -> 
     over_keys = {o["metric"] for o in over}
     tolerated_keys = {o["metric"] for o in tolerated}
     items = [{"name": f"{labels[k]} ≤ {limit}",
-              "detail": f"measured {m.get(k)}" + (" (within the 5% timing tolerance)" if k in tolerated_keys else "") +
+              "detail": f"measured {m.get(k)}" + (f" (middle of {m['samples']} loads: {m['timing_samples'][k]})"
+                                                   if k in TIMING_KEYS and m.get("samples", 1) > 1 else "") +
+                        (" (within the 5% timing tolerance)" if k in tolerated_keys else "") +
                         (f"; plus {m['requests_platform']} platform and {m['requests_third_party']} third-party requests "
                          "(information)" if k == "requests" else ""),
               "status": "failed" if k in over_keys else ("warning" if m.get(k) is None or k in tolerated_keys else "passed")}
@@ -233,7 +260,9 @@ async def audit_security(page: Page, scope: Scope, mode: str | None) -> AuditRes
     h = {k.lower(): v for k, v in resp.headers.items()}
     mixed = await page.evaluate("""() => location.protocol === 'https:' ?
         performance.getEntriesByType('resource').map(r => r.name).filter(n => n.startsWith('http:')).slice(0, 10) : []""")
-    insecure_forms = await page.evaluate("""() => Array.from(document.forms).filter(f => f.action && f.action.startsWith('http:')).length""")
+    # Only an https page posting to http is a downgrade; a plain-http site is already covered by the HTTPS rule.
+    insecure_forms = await page.evaluate("""() => location.protocol === 'https:' ?
+        Array.from(document.forms).filter(f => f.action && f.action.startsWith('http:')).length : 0""")
     required, advisory = [], []
     if parsed.scheme != "https" and not local:
         required.append("Page is not served over HTTPS")
@@ -355,31 +384,65 @@ async def audit_links(page: Page, scope: Scope, limit: str | None) -> AuditResul
     return True, f"{len(links)} links OK ({len(checked)} fetched, {len(external)} external not fetched)", details
 
 
-async def audit_images(page: Page) -> AuditResult:
+async def audit_images(page: Page, classifier=None) -> AuditResult:
+    """Images the site shows that fail to load. Tracking pixels and third-party images a visitor cannot see are
+    recorded as noise: a failing ad pixel is not a broken page (fixture 'store', planted noise)."""
     await _scroll_through(page)
     await page.wait_for_timeout(400)
-    imgs = await page.evaluate("""() => Array.from(document.images).map(i => ({src: (i.currentSrc || i.src || '').slice(0, 160),
+    imgs = await page.evaluate("""() => Array.from(document.images).map(i => { const r = i.getBoundingClientRect();
+        return {src: (i.currentSrc || i.src || '').slice(0, 160),
         loaded: i.complete && i.naturalWidth > 0, alt: i.getAttribute('alt'), w: i.naturalWidth, h: i.naturalHeight,
-        shown_w: i.clientWidth, lazy: i.loading === 'lazy', rendered: i.getClientRects().length > 0 && i.clientWidth > 0}))""")
+        shown_w: i.clientWidth, lazy: i.loading === 'lazy', rendered: i.getClientRects().length > 0 && i.clientWidth > 0,
+        box_w: Math.round(r.width), box_h: Math.round(r.height),
+        attr_w: parseInt(i.getAttribute('width') || '0', 10), attr_h: parseInt(i.getAttribute('height') || '0', 10),
+        visible: getComputedStyle(i).visibility !== 'hidden' && getComputedStyle(i).display !== 'none' && r.width > 0}; })""")
     # A lazy image the page never displayed (closed panel, inactive slide) is not requested by the browser: not broken.
     hidden_lazy = [i for i in imgs if not i["loaded"] and i["src"] and i["lazy"] and not i.get("rendered")]
-    broken = [i for i in imgs if not i["loaded"] and i["src"] and i not in hidden_lazy]
+
+    def origin(i: dict) -> str:
+        return classifier.classify_url(i["src"], "image") if classifier is not None else "first_party"
+
+    def is_pixel(i: dict) -> bool:
+        return (0 < i["attr_w"] <= 2 and 0 < i["attr_h"] <= 2) or (i["visible"] and i["box_w"] <= 2 and i["box_h"] <= 2)
+
+    def counts(i: dict) -> bool:
+        if is_pixel(i):
+            return False
+        if origin(i) in ("first_party", "unknown"):
+            return True
+        return i["visible"] and i["box_w"] >= 24 and i["box_h"] >= 24  # a third-party image the visitor sees broken
+
+    failed = [i for i in imgs if not i["loaded"] and i["src"] and i not in hidden_lazy]
+    broken = [i for i in failed if counts(i)]
+    noise = [i for i in failed if i not in broken]
     oversized = [i for i in imgs if i["loaded"] and i["shown_w"] and i["w"] > 2.5 * i["shown_w"] and i["w"] > 1200]
     no_alt = [i for i in imgs if i["alt"] is None]
-    items = [{"name": (i["src"] or "(inline image)")[:120],
-              "detail": "loaded" if i["loaded"] else ("not displayed (lazy, never requested)" if i in hidden_lazy else "failed to load"),
-              "status": "passed" if i["loaded"] or not i["src"] or i in hidden_lazy else "failed"} for i in imgs]
+
+    def status(i: dict) -> tuple[str, str]:
+        if i["loaded"] or not i["src"]:
+            return "passed", "loaded"
+        if i in hidden_lazy:
+            return "passed", "not displayed (lazy, never requested)"
+        if i in noise:
+            return "passed", f"failed to load, not counted ({'tracking pixel' if is_pixel(i) else origin(i).replace('_', ' ')})"
+        return "failed", "failed to load"
+
+    items = [{"name": (i["src"] or "(inline image)")[:120], "detail": status(i)[1], "status": status(i)[0]} for i in imgs]
     details = {"type": "images", "checks": _checks(items), "total": len(imgs), "broken": broken[:20],
-               "not_displayed_lazy": len(hidden_lazy), "missing_alt": [i["src"] for i in no_alt][:20],
+               "not_displayed_lazy": len(hidden_lazy), "not_counted": [{"src": i["src"], "origin": origin(i),
+                                                                       "pixel": is_pixel(i)} for i in noise][:20],
+               "missing_alt": [i["src"] for i in no_alt][:20],
                "oversized": [{"src": i["src"], "natural_width": i["w"], "displayed_width": i["shown_w"]} for i in oversized][:10]}
     if broken:
         return False, f"{len(broken)} of {len(imgs)} image(s) failed to load, e.g. {broken[0]['src'][:100]}", details
     extra = []
+    if noise:
+        extra.append(f"{len(noise)} tracking pixel or hidden third-party image(s) failed, not counted")
     if no_alt:
         extra.append(f"{len(no_alt)} without alt text")
     if oversized:
         extra.append(f"{len(oversized)} much larger than displayed")
-    return True, f"All {len(imgs)} image(s) loaded" + (f" ({'; '.join(extra)})" if extra else ""), details
+    return True, f"All {len(imgs) - len(noise)} image(s) the page shows loaded" + (f" ({'; '.join(extra)})" if extra else ""), details
 
 
 # ---------------------------------------------------------------------------------------------- layout & keyboard

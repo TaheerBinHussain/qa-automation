@@ -29,7 +29,8 @@ _ORDER = ["Low", "Medium", "High", "Critical"]
 SMOKE_ONLY_CHECKS = {"assert_http_ok", "assert_no_console_errors"}
 
 # Fallback when a failure has no analysis yet: never "application defect" by default.
-_BUCKET_BY_ERROR_TYPE = {"Locator": TEST_ISSUE, "Scope": TEST_ISSUE, "Unverified": NEEDS_REVIEW, "Environment": ENVIRONMENT,
+_BUCKET_BY_ERROR_TYPE = {"Locator": TEST_ISSUE, "Scope": TEST_ISSUE, "Unverified": NEEDS_REVIEW, "Intermittent": NEEDS_REVIEW,
+                         "Environment": ENVIRONMENT,
                          "Quality": DEFECT}
 
 
@@ -104,8 +105,22 @@ def defect_causes(row: dict) -> list[tuple[str, str]]:
                 for x in (a.get("broken") or []) + (a.get("malformed") or []) + (a.get("missing_anchors") or [])]
     if t == "images" and a.get("broken"):
         return [(f"images|{x.get('src')}", f"image fails to load: {x.get('src')}") for x in a["broken"]]
+    # The same first-party script error or failing request seen by several tests (a page-load test and a navigation
+    # test that lands on the same page) is one cause, keyed by the error itself.
+    msg = row.get("error_message") or ""
+    m = _SCRIPT_ERR.search(msg)
+    if m:
+        text = re.sub(r"\d+", "#", m.group(1).strip())[:160]
+        return [(f"script|{text}", f"Uncaught script error: {m.group(1).strip()[:160]}")]
+    m = _HTTP_ERR.search(msg)
+    if m:
+        return [(f"http|{m.group(1)} {m.group(2)} {m.group(3)}", f"Request fails: {m.group(1)} {m.group(2)} -> {m.group(3)}")]
     key = (row.get("ai") or {}).get("cluster_key") or row.get("signature") or row["test_id"]
     return [(f"cluster|{key}", row.get("title", ""))]
+
+
+_SCRIPT_ERR = re.compile(r"uncaught first-party script error\(s\): (.+)$", re.S)
+_HTTP_ERR = re.compile(r"HTTP error observed: (GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)?\s*(?:https?://[^/\s]+)?(\S+?)\s*->\s*(\S+)")
 
 
 def distinct_causes(rows: list[dict]) -> dict[str, dict]:
@@ -114,7 +129,7 @@ def distinct_causes(rows: list[dict]) -> dict[str, dict]:
     out: dict[str, dict] = {}
     for r in rows:
         for key, label in defect_causes(r):
-            c = out.setdefault(key, {"label": label, "tests": [], "weight": 0, "severity": ""})
+            c = out.setdefault(key, {"key": key, "label": label, "tests": [], "weight": 0, "severity": ""})
             c["tests"].append(r["test_id"])
             c["weight"] = max(c["weight"], weights.get(r.get("priority", "P2"), 2))
             # From each affected test's own priority, not from severities other causes lifted it to.

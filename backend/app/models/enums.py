@@ -180,6 +180,7 @@ class ErrorType(StrEnum):
     SCOPE = "Scope"
     QUALITY = "Quality"  # objective audit finding (accessibility, performance, SEO, security headers, links, layout)
     UNVERIFIED = "Unverified"  # only soft expectations (never observed on the site) failed: needs review, not a defect
+    INTERMITTENT = "Intermittent"  # failed, then passed when re-run to confirm: needs review, not a confirmed defect
     UNKNOWN = "Unknown"
 
 

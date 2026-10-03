@@ -181,12 +181,36 @@ class PageTelemetry:
     last_document_headers: dict[str, str] = field(default_factory=dict)
     secrets: list[str] = field(default_factory=list)
     classifier: OriginClassifier | None = None
+    # Errors the page already had before any test acted (see execution/baseline.py). Flaky ones never count;
+    # stable ones count only when `report_baseline` (page-load and regression-guard tests).
+    baseline: Any = None
+    report_baseline: bool = False
+    _page: Any = None
     _t0: float = field(default_factory=time.monotonic)
 
     def _ts(self) -> int:
         return int((time.monotonic() - self._t0) * 1000)
 
+    def _where(self) -> str:
+        try:
+            return self._page.url if self._page is not None else ""
+        except Exception:
+            return ""
+
+    def _baseline_status(self, e: dict, kind: str) -> str:
+        if not self.baseline:
+            return ""
+        from app.services.execution.baseline import console_signature, request_signature
+
+        sig = request_signature(e) if kind == "request" else console_signature(e)
+        return self.baseline.status(sig, e.get("page") or self.last_document_url)
+
+    def _counts(self, e: dict, kind: str) -> bool:
+        st = self._baseline_status(e, kind)
+        return st == "" or (st == "stable" and self.report_baseline)
+
     def attach(self, page: Page) -> None:
+        self._page = page
         page.on("console", self._on_console)
         page.on("pageerror", self._on_pageerror)
         page.on("response", self._on_response)
@@ -230,13 +254,13 @@ class PageTelemetry:
         if msg.type in ("error", "warning") and len(self.console) < _MAX_ENTRIES:
             loc = msg.location or {}
             self.console.append({"type": msg.type, "text": self._clean(msg.text), "url": self._clean(loc.get("url", "")),
-                                 "t_ms": self._ts()})
+                                 "t_ms": self._ts(), "page": self._where()})
 
     def _on_pageerror(self, err) -> None:
         if len(self.console) < _MAX_ENTRIES:
             stack = getattr(err, "stack", "") or ""
             self.console.append({"type": "pageerror", "text": self._clean(str(err)), "stack": self._clean(stack)[:1500],
-                                 "t_ms": self._ts()})
+                                 "t_ms": self._ts(), "page": self._where()})
 
     def _on_response(self, response) -> None:
         req = response.request
@@ -252,7 +276,7 @@ class PageTelemetry:
         except Exception:
             pass
         entry = {"method": req.method, "url": self._clean(_strip_query_secrets(response.url)), "status": status,
-                 "resource_type": req.resource_type, "t_ms": self._ts()}
+                 "resource_type": req.resource_type, "t_ms": self._ts(), "page": self._where()}
         if req.resource_type in ("xhr", "fetch") and len(self.api_calls) < 300:
             self.api_calls.append(entry)
         if status >= 400 and len(self.requests_failed) < _MAX_ENTRIES:
@@ -268,7 +292,7 @@ class PageTelemetry:
         if len(self.requests_failed) < _MAX_ENTRIES:
             self.requests_failed.append({"method": req.method, "url": self._clean(_strip_query_secrets(req.url)),
                                          "status": None, "error": self._clean(str(failure)),
-                                         "resource_type": req.resource_type, "t_ms": self._ts()})
+                                         "resource_type": req.resource_type, "t_ms": self._ts(), "page": self._where()})
 
     def record_api_failure(self, entry: dict) -> None:
         """A failed request the test made itself (api_request step); always first party."""
@@ -293,29 +317,32 @@ class PageTelemetry:
     def network_failures(self) -> list[dict]:
         """First-party failed requests (excluding requests the browser cancelled). Only these can fail a test."""
         return [e for e in self.classified_requests()
-                if e["origin"] == FIRST_PARTY and not ABORTED.search(e.get("error") or "")]
+                if e["origin"] == FIRST_PARTY and not ABORTED.search(e.get("error") or "") and self._counts(e, "request")]
 
     def console_errors(self) -> list[dict]:
         """Uncaught exceptions from first-party scripts. Console messages and other origins are observations."""
         real_fetch_failure = any(n.get("resource_type") in ("fetch", "xhr") for n in self.network_failures)
         return [c for c in self.classified_console() if c["type"] == "pageerror" and c["origin"] == FIRST_PARTY
-                and (real_fetch_failure or not FETCH_FAILED.search(c.get("text", "")))]
+                and (real_fetch_failure or not FETCH_FAILED.search(c.get("text", ""))) and self._counts(c, "console")]
 
     def observations(self, limit: int = 200) -> list[dict]:
         """Everything recorded that does not count against the site, labelled with its origin."""
         counted_con = {(c["t_ms"], c["text"]) for c in self.console_errors()}
         out: list[dict] = []
         for e in self.classified_requests():
-            if e["origin"] != FIRST_PARTY or ABORTED.search(e.get("error") or ""):
+            base = self._baseline_status(e, "request")
+            if e["origin"] != FIRST_PARTY or ABORTED.search(e.get("error") or "") or not self._counts(e, "request"):
                 out.append({"kind": "request", "origin": e["origin"], "method": e.get("method"), "url": e.get("url", ""),
-                            "status": e.get("status"), "error": e.get("error", ""), "resource_type": e.get("resource_type")})
+                            "status": e.get("status"), "error": e.get("error", ""), "resource_type": e.get("resource_type"),
+                            **({"baseline": base} if base else {})})
         for c in self.classified_console():
             if (c["t_ms"], c["text"]) in counted_con:
                 continue
             if c["type"] == "warning" and c["origin"] != FIRST_PARTY:
                 continue  # third-party warnings carry no signal at all
+            base = self._baseline_status(c, "console")
             out.append({"kind": "console", "origin": c["origin"], "type": c["type"], "text": c.get("text", "")[:500],
-                        "url": c.get("url", "")})
+                        "url": c.get("url", ""), **({"baseline": base} if base else {})})
         return out[:limit]
 
     def noise_summary(self) -> dict[str, int]:

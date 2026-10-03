@@ -123,6 +123,12 @@ def _classify(f: FailureFacts) -> Verdict:
                        "The site refused or throttled the automated browser, so the test could not be evaluated.",
                        [clip(msg, 200)], test_actions=["Re-run later or with fewer parallel sessions; this says nothing about the "
                                                   "site's behaviour for visitors."])
+    if f.error_type == "Intermittent":
+        return Verdict(FC.INCONCLUSIVE.value, BUCKET_REVIEW, 0.8,
+                       "The test failed once and passed when it was run again to confirm, so the failure is intermittent: "
+                       "it may be a real but occasional problem, or timing in the test.",
+                       [clip(msg, 200)], test_actions=[f"{f.test_key}: re-run a few times or check the trace of the failed "
+                                                      "attempt to decide whether the site or the test is flaky."])
     if f.status == "BLOCKED":
         if re.search(r"CAPTCHA|bot-protection|human verification", msg, re.I):
             return Verdict(FC.ENVIRONMENT_ISSUE.value, BUCKET_BLOCKED, 0.9,

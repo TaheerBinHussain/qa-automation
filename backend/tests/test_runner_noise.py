@@ -109,6 +109,7 @@ def test_runner_passes_noisy_page_and_fails_real_first_party_error(shop_like_sit
     assert broken["status"] == "FAILED"
     assert "initCart" in broken["error_message"] and broken["error_type"] == "Application"
     assert len(broken["console_errors"]) == 1
+    assert broken.get("confirmed_by_rerun") and broken["attempt"] == 2  # re-run once before it counts as confirmed
 
     limited = by["LIMITED"]
     assert limited["status"] == "ENVIRONMENT" and limited["error_type"] == "Environment"
@@ -116,7 +117,7 @@ def test_runner_passes_noisy_page_and_fails_real_first_party_error(shop_like_sit
 
     # A regular desktop browser profile, and sessions paced even with three parallel workers.
     docs = sorted(_Site.document_requests)
-    assert len(docs) == 3
+    assert len(docs) == 4 and sum(1 for _, path, _ in docs if path == "/broken") == 2  # incl. the confirmation run
     assert all("HeadlessChrome" not in ua and "Chrome/" in ua for _, _, ua in docs)
     gaps = [b[0] - a[0] for a, b in zip(docs, docs[1:])]
     # Sessions start >= 320 ms apart (400 ms +/- 20%); request arrival adds browser start-up jitter, so allow slack.

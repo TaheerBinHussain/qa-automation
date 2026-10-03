@@ -576,7 +576,7 @@ async def _run_audit(ctx: StepContext, action: str, value: str | None) -> dict:
         elif action == "audit_links":
             ok, msg, details = await audits.audit_links(page, ctx.scope, value)
         elif action == "audit_images":
-            ok, msg, details = await audits.audit_images(page)
+            ok, msg, details = await audits.audit_images(page, ctx.telemetry.classifier)
         elif action == "audit_keyboard":
             ok, msg, details = await audits.audit_keyboard(page, value)
         else:
