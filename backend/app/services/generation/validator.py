@@ -281,6 +281,8 @@ def validate_test(spec: dict, app_map: dict, scope: Scope, base_url: str, *, ind
     visited: list[str] = []  # paths the test navigates to or asserts (what its title may refer to)
     navigated: list[str] = []  # paths the test actually opens (what its access checks run against)
     current: dict | None = None  # the observed page the next step runs on (None when unknown)
+    last_page: dict | None = None  # the last page known for sure (a form submit usually stays or re-renders there)
+    typed: list[str] = []  # values the test itself entered
 
     if not steps or steps[0].get("action") not in ("goto", "set_viewport", "api_request"):
         rep.issues.append("Test does not start by navigating to an in-scope URL")
@@ -308,6 +310,7 @@ def validate_test(spec: dict, app_map: dict, scope: Scope, base_url: str, *, ind
                 visited.append(_path(route))
                 navigated.append(_path(route))
                 current = idx.page_at(route)
+                last_page = current or last_page
                 if current is None and not s.get("inferred") and "qa-nonexistent" not in route:
                     s["inferred"] = True
                     inferred.append(f"Step {i}: route {route} was not observed during discovery")
@@ -337,8 +340,10 @@ def validate_test(spec: dict, app_map: dict, scope: Scope, base_url: str, *, ind
 
         loc = s.get("locator")
         el = None
+        if action in ("fill", "type") and value and "{{" not in str(value):
+            typed.append(str(value))
         if loc:
-            el = _check_locator(s, i, loc, current, idx, rep, inferred)
+            el = _check_locator(s, i, loc, current or last_page, idx, rep, inferred)
             loc = s.get("locator")
             if el is not None and action in ("click", "press", "dblclick") and el.get("is_destructive"):
                 rep.is_destructive = True
@@ -360,6 +365,12 @@ def validate_test(spec: dict, app_map: dict, scope: Scope, base_url: str, *, ind
         if action in ("click", "press") and DESTRUCTIVE_TEXT.search(f"{s.get('description', '')} {loc.get('value', '') if loc else ''}"):
             rep.is_destructive = True
         _check_expectation(s, i, current, idx, rep, inferred)
+        if action in ("assert_text", "assert_visible") and not s.get("soft") and typed and \
+                _norm_text(value or (loc or {}).get("value", "")) in {_norm_text(t) for t in typed}:
+            # "The page shows what I typed" (search results mentioning the term, TC-0083) was never observed.
+            s["soft"] = True
+            inferred.append(f"Step {i}: expects the page to show the value the test entered ({str(value)[:40]!r}); "
+                            "discovery never observed that, so it is a soft expectation")
         # Track the page the next step runs on: a link moves the test to its target, submitting a form may navigate
         # anywhere, an unknown control may too. Other clicks (menus, filters, add-to-cart) stay on the page.
         if action in ("click", "press"):
@@ -370,6 +381,7 @@ def validate_test(spec: dict, app_map: dict, scope: Scope, base_url: str, *, ind
                 navigated.append(_path(href))
                 exact = idx.page_at(href)
                 like = exact or idx.page_like(href)
+                last_page = like or last_page
                 # A page of the same template is good enough to find shared controls, not to say one is missing.
                 current = exact if exact is not None else ({**like, "_exact": False} if like is not None else None)
             elif el is None or el.get("form_key"):

@@ -293,3 +293,38 @@ def test_stale_reference_is_not_used_when_it_names_another_control(shop, scope):
         {"action": "assert_http_ok"}]}, shop, scope)
     assert spec["steps"][1]["locator"]["value"] == "Stop carousel" and spec["steps"][1]["locator"]["element_ref"] is None
     assert rep.needs_review and "never observed" in rep.review_reasons[0]
+
+
+def test_page_showing_what_the_test_typed_is_a_soft_expectation(shop, scope):
+    # TC-0083: search for 'Confirm', then expect the results to contain 'Confirm'.
+    spec, rep = run({"title": "Search returns results", "steps": [
+        {"action": "goto", "value": "/"},
+        {"action": "fill", "value": "Free shipping", "locator": {"strategy": "role", "role": "textbox", "value": "Enter your email"}},
+        {"action": "press", "value": "Enter", "locator": {"strategy": "role", "role": "textbox", "value": "Enter your email"}},
+        {"action": "assert_text", "value": "Free shipping"}]}, shop, scope)
+    assert spec["steps"][3]["soft"] is True and any("value the test entered" in i for i in rep.inferred_items)
+
+
+def test_after_a_submit_the_last_known_page_binds_the_check(scope):
+    # TC-0082: after 'Sign in' the 'Email' check belongs to the login form, not the contact form's 'Email'.
+    def field(key, form, name, route):
+        return {"element_key": key, "element_type": "input", "role": "textbox", "accessible_name": name, "field_name": f"{form}[email]",
+                "input_type": "email", "form_key": form, "validation": {"type": "email"}, "visible": True,
+                "locators": [{"strategy": "role", "role": "textbox", "value": name}]}
+    contact = {"page_key": "P-1", "route": "/pages/contact", "url": BASE + "/pages/contact", "title": "Contact", "visible_text": "Email",
+               "headings": [], "states": [], "status_code": 200, "page_kinds": ["contact"],
+               "elements": [field("E-1", "contact", "Email", "/pages/contact")], "forms": [{"form_key": "contact", "validation_observed": []}]}
+    login = {"page_key": "P-2", "route": "/account/login", "url": BASE + "/account/login", "title": "Login", "visible_text": "Email",
+             "headings": [], "states": [], "status_code": 200, "page_kinds": ["login"],
+             "elements": [field("E-2", "customer", "Email", "/account/login"),
+                          {"element_key": "E-3", "element_type": "button", "role": "button", "accessible_name": "Sign in",
+                           "form_key": "customer", "visible": True, "locators": [{"strategy": "role", "role": "button", "value": "Sign in"}]}],
+             "forms": [{"form_key": "customer", "validation_observed": [{"name": "customer[email]",
+                                                                         "probes": [{"input": "(empty)", "valid": True, "message": ""}]}]}]}
+    m = {"pages": [contact, login]}
+    spec, _ = validate_test({"title": "Login form requires both fields", "expected_result": "x", "steps": [
+        {"action": "goto", "value": "/account/login"},
+        {"action": "click", "locator": {"strategy": "role", "role": "button", "value": "Sign in"}},
+        {"action": "assert_validation_message", "locator": {"strategy": "role", "role": "textbox", "value": "EMAIL"}}]},
+        m, scope, BASE, indexes=build_index(m))
+    assert spec["steps"][2]["locator"]["element_ref"] == "E-2" and spec["steps"][2]["soft"] is True
