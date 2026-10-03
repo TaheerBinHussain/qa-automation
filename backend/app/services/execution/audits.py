@@ -85,8 +85,15 @@ _BUDGET_RE = re.compile(r"(load_ms|dcl_ms|lcp_ms|weight_kb|requests|ttfb_ms)\s*<
 DEFAULT_BUDGET = "ttfb_ms<=800;dcl_ms<=2500;load_ms<=4000;lcp_ms<=2500;weight_kb<=3000;requests<=100"
 
 
-async def audit_performance(page: Page, budget: str | None) -> AuditResult:
-    """Measures real navigation timings, Largest Contentful Paint, transfer size and request count against a budget."""
+# Timings vary run to run: a measurement within this share of its budget is noted, not failed (2,507 ms vs 2,500 ms).
+TIMING_TOLERANCE = 0.05
+
+
+async def audit_performance(page: Page, budget: str | None, classifier=None) -> AuditResult:
+    """Measures real navigation timings, Largest Contentful Paint, transfer size and request count against a budget.
+
+    The request budget counts the site's own requests only; platform and third-party requests (pixels, apps,
+    analytics) are reported as information. Timing budgets allow a small tolerance."""
     budgets = {k: int(v) for k, v in _BUDGET_RE.findall(budget or DEFAULT_BUDGET)}
     try:
         await page.wait_for_load_state("load", timeout=15000)
@@ -107,23 +114,45 @@ async def audit_performance(page: Page, budget: str | None) -> AuditResult:
             res.forEach(r => { const t = r.initiatorType || 'other'; byType[t] = (byType[t] || 0) + (r.transferSize || r.encodedBodySize || 0); });
             const largest = res.map(r => ({url: r.name.slice(0, 160), kb: Math.round((r.transferSize || r.encodedBodySize || 0) / 1024)}))
                 .sort((a, b) => b.kb - a.kb).slice(0, 5);
-            resolve({ttfb_ms: Math.round(nav.responseStart || 0), dcl_ms: Math.round(nav.domContentLoadedEventEnd || 0),
+            resolve({resource_urls: res.map(r => r.name),
+                     ttfb_ms: Math.round(nav.responseStart || 0), dcl_ms: Math.round(nav.domContentLoadedEventEnd || 0),
                      load_ms: Math.round(nav.loadEventEnd || 0), lcp_ms: lcp === null ? null : Math.round(lcp),
                      weight_kb: Math.round(bytes / 1024), document_kb: Math.round(docBytes / 1024), requests: res.length + 1,
                      by_type_kb: Object.fromEntries(Object.entries(byType).map(([k, v]) => [k, Math.round(v / 1024)])), largest});
         }, 600);
     })""")
+    from app.services.execution.origin import FIRST_PARTY, PLATFORM, PLATFORM_TELEMETRY, OriginClassifier
+
+    oc = classifier or OriginClassifier(page.url)
+    urls = m.pop("resource_urls", [])
+    for u in urls:
+        oc.observe_url(u)
+    origins = [oc.classify_url(u) for u in urls]
+    m["requests_total"] = m["requests"]
+    m["requests"] = 1 + sum(1 for o in origins if o == FIRST_PARTY)  # the document plus the site's own resources
+    m["requests_platform"] = sum(1 for o in origins if o in (PLATFORM, PLATFORM_TELEMETRY))
+    m["requests_third_party"] = m["requests_total"] - m["requests"] - m["requests_platform"]
     labels = {"ttfb_ms": "time to first byte", "dcl_ms": "DOM ready", "load_ms": "full load", "lcp_ms": "largest contentful paint",
-              "weight_kb": "page weight", "requests": "requests"}
-    over = []
+              "weight_kb": "page weight", "requests": "first-party requests"}
+    over, tolerated = [], []
     for k, limit in budgets.items():
         v = m.get(k)
-        if v is not None and v > limit:
+        if v is None or v <= limit:
+            continue
+        if k.endswith("_ms") and v <= limit * (1 + TIMING_TOLERANCE):
+            tolerated.append({"metric": k, "value": v, "budget": limit})
+        else:
             over.append({"metric": k, "value": v, "budget": limit})
     over_keys = {o["metric"] for o in over}
-    items = [{"name": f"{labels[k]} ≤ {limit}", "detail": f"measured {m.get(k)}",
-              "status": "failed" if k in over_keys else ("warning" if m.get(k) is None else "passed")} for k, limit in budgets.items()]
-    details = {"type": "performance", "metrics": m, "budget": budgets, "over_budget": over, "checks": _checks(items)}
+    tolerated_keys = {o["metric"] for o in tolerated}
+    items = [{"name": f"{labels[k]} ≤ {limit}",
+              "detail": f"measured {m.get(k)}" + (" (within the 5% timing tolerance)" if k in tolerated_keys else "") +
+                        (f"; plus {m['requests_platform']} platform and {m['requests_third_party']} third-party requests "
+                         "(information)" if k == "requests" else ""),
+              "status": "failed" if k in over_keys else ("warning" if m.get(k) is None or k in tolerated_keys else "passed")}
+             for k, limit in budgets.items()]
+    details = {"type": "performance", "metrics": m, "budget": budgets, "over_budget": over, "within_tolerance": tolerated,
+               "checks": _checks(items)}
     if over:
         parts = [f"{labels[o['metric']]} {o['value']}{'KB' if o['metric'].endswith('kb') else ('ms' if o['metric'].endswith('ms') else '')}"
                  f" > budget {o['budget']}" for o in over]

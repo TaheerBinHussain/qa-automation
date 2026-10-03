@@ -219,3 +219,51 @@ def test_hidden_lazy_images_are_not_broken():
     ok, msg, details = asyncio.run(run())
     assert not ok and [i["src"] for i in details["broken"]] == ["https://img.test/missing.png"]
     assert details["not_displayed_lazy"] == 1
+
+
+@pytest.mark.browser
+def test_performance_budget_counts_own_requests_and_tolerates_tiny_timing_overruns(monkeypatch):
+    """Acceptance run 2026-10-03: ~270 requests per page (mostly pixels and apps) and an LCP of 2,507 ms vs 2,500 ms
+    failed eight performance budgets."""
+    import asyncio
+
+    from playwright.async_api import async_playwright
+
+    from app.services.execution import audits
+    from app.services.execution.origin import OriginClassifier
+
+    own = "".join(f'<img src="https://shop.test/cdn/shop/files/{i}.png">' for i in range(5))
+    pixels = "".join(f'<img src="https://pixel{i}.example/p.gif">' for i in range(150))
+    html = f"<html><body><h1>Store</h1>{own}{pixels}</body></html>"
+
+    async def run(budget):
+        async with async_playwright() as pw:
+            b = await pw.chromium.launch()
+            page = await b.new_page()
+            await page.route("**/*", lambda r: r.fulfill(status=200, body=html, content_type="text/html")
+                             if r.request.resource_type == "document" else r.fulfill(status=200, body=b"", content_type="image/gif"))
+            await page.goto("https://shop.test/")
+            out = await audits.audit_performance(page, budget, OriginClassifier("https://shop.test/"))
+            await b.close()
+            return out
+
+    ok, msg, details = asyncio.run(run("requests<=100"))
+    m = details["metrics"]
+    assert ok, msg
+    assert m["requests"] == 6 and m["requests_third_party"] == 150 and m["requests_total"] == 156
+
+    # 2,507 ms against 2,500 ms is within the tolerance; 2,700 ms is not.
+    def fake_metrics(lcp):
+        async def evaluate(self, script, *a):
+            return {"resource_urls": [], "ttfb_ms": 10, "dcl_ms": 10, "load_ms": 10, "lcp_ms": lcp, "weight_kb": 1,
+                    "document_kb": 1, "requests": 1, "by_type_kb": {}, "largest": []}
+        return evaluate
+
+    from playwright.async_api import Page
+
+    monkeypatch.setattr(Page, "evaluate", fake_metrics(2507))
+    ok, msg, details = asyncio.run(run("lcp_ms<=2500"))
+    assert ok and details["within_tolerance"][0]["value"] == 2507
+    monkeypatch.setattr(Page, "evaluate", fake_metrics(2700))
+    ok, msg, details = asyncio.run(run("lcp_ms<=2500"))
+    assert not ok and "largest contentful paint 2700ms > budget 2500" in msg

@@ -299,8 +299,10 @@
   {% else %}<p class="muted">No accessibility scan in this run.</p>{% endfor %}
 
   <h3>Performance</h3>
-  {% if qm.performance %}<table><tr><th>Page</th><th>TTFB</th><th>DOM ready</th><th>Load</th><th>LCP</th><th>Weight</th><th>Requests</th><th>Budget</th></tr>
-  {% for p in qm.performance %}{% set m = p.metrics %}<tr><td class="mono">{{ p.page }}</td><td>{{ m.ttfb_ms }} ms</td><td>{{ m.dcl_ms }} ms</td><td>{{ m.load_ms }} ms</td><td>{{ m.lcp_ms if m.lcp_ms is not none else '—' }} ms</td><td>{{ m.weight_kb }} KB</td><td>{{ m.requests }}</td>
+  {% if qm.performance %}<p class="muted small">The request budget counts the site's own requests; platform and third-party requests
+    (pixels, apps, analytics) are shown for information. Timings within 5% of a budget are noted, not failed.</p>
+  <table><tr><th style="width:22%">Page</th><th>TTFB</th><th>DOM ready</th><th>Load</th><th>LCP</th><th>Weight</th><th>Own requests</th><th>Platform / 3rd-party (info)</th><th>Budget</th></tr>
+  {% for p in qm.performance %}{% set m = p.metrics %}<tr><td class="mono">{{ p.page }}</td><td>{{ m.ttfb_ms }} ms</td><td>{{ m.dcl_ms }} ms</td><td>{{ m.load_ms }} ms</td><td>{{ m.lcp_ms if m.lcp_ms is not none else '—' }} ms</td><td>{{ m.weight_kb }} KB</td><td>{{ m.requests }}</td><td>{{ m.requests_platform if m.requests_platform is defined else '—' }} / {{ m.requests_third_party if m.requests_third_party is defined else '—' }}</td>
     <td>{% if p.over_budget %}<span class="bad">✕ {{ p.over_budget | length }} over</span>{% else %}<span class="ok">✓ within</span>{% endif %}</td></tr>{% endfor %}</table>
   {% else %}<p class="muted">No performance audit in this run.</p>{% endif %}
 

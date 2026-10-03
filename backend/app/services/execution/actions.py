@@ -559,7 +559,7 @@ async def _run_audit(ctx: StepContext, action: str, value: str | None) -> dict:
         if action == "audit_accessibility":
             ok, msg, details = await audits.audit_accessibility(page, value)
         elif action == "audit_performance":
-            ok, msg, details = await audits.audit_performance(page, value)
+            ok, msg, details = await audits.audit_performance(page, value, ctx.telemetry.classifier)
         elif action == "audit_seo":
             ok, msg, details = await audits.audit_seo(page, value)
         elif action == "audit_security":
