@@ -1,0 +1,535 @@
+"""Step executor: the only actions a test (and therefore the AI) can cause the engine to perform.
+
+There is no generic "evaluate JavaScript", no shell, no arbitrary network access:
+every navigation and request is checked against the target scope.
+"""
+from __future__ import annotations
+
+import json
+import re
+import secrets as pysecrets
+import string
+import time
+import uuid
+from dataclasses import dataclass, field
+from typing import Any
+from urllib.parse import urljoin, urlparse
+
+from playwright.async_api import Locator as PWLocator
+from playwright.async_api import Page, expect
+
+from app.schemas.domain import AUDIT_ACTIONS, Locator, TestStep
+from app.services.execution import audits
+from app.services.execution.browser import AuthConfig, PageTelemetry
+from app.services.scope import Scope, ScopeViolation
+
+TESTID_ATTRS = ["data-testid", "data-test-id", "data-test", "data-qa", "data-cy", "data-automation-id"]
+PLACEHOLDER_RE = re.compile(r"\{\{\s*([a-zA-Z_][\w.]*(?::[^}]*)?)\s*\}\}")
+
+
+class StepFailure(Exception):
+    """A step failed. `kind` feeds result normalization (assertion/locator/timeout/navigation/scope/auth/app)."""
+
+    def __init__(self, message: str, kind: str = "assertion", actual: str = "", details: dict | None = None) -> None:
+        super().__init__(message)
+        self.kind = kind
+        self.actual = actual
+        self.details = details or {}
+
+
+@dataclass
+class DataContext:
+    """Per-test-execution data. Unique values keep parallel tests from colliding on shared data."""
+
+    run_key: str
+    test_key: str
+    attempt: int
+    base_url: str
+    auth: AuthConfig | None = None
+    test_data: dict[str, Any] = field(default_factory=dict)
+    env_vars: dict[str, str] = field(default_factory=dict)
+    used_credentials: bool = False
+    _unique: str = field(default_factory=lambda: uuid.uuid4().hex[:10])
+
+    def resolve(self, value: str | None) -> str | None:
+        if value is None:
+            return None
+
+        def repl(m: re.Match[str]) -> str:
+            key = m.group(1)
+            if key.startswith("repeat:"):
+                _, ch, n = (key.split(":", 2) + ["", ""])[:3]
+                try:
+                    count = max(0, min(int(n), 100000))
+                except ValueError:
+                    return m.group(0)
+                return (ch or "a")[0] * count
+            if key.startswith("random.string:"):
+                n = int(key.split(":", 1)[1] or 8)
+                return "".join(pysecrets.choice(string.ascii_letters) for _ in range(max(0, min(n, 100000))))
+            if key == "credential.username":
+                self.used_credentials = True
+                return self.auth.username if self.auth else ""
+            if key == "credential.password":
+                self.used_credentials = True
+                return self.auth.password if self.auth else ""
+            if key == "unique.id":
+                return f"{self.test_key.lower()}-{self._unique}"
+            if key == "unique.email":
+                return f"qa+{self.test_key.lower()}-{self._unique}@example.com"
+            if key == "unique.username":
+                return f"qa_{self.test_key.lower().replace('-', '')}_{self._unique}"
+            if key == "run.id":
+                return self.run_key
+            if key == "base_url":
+                return self.base_url.rstrip("/")
+            if key.startswith("test_data."):
+                v = self.test_data.get(key[len("test_data."):])
+                return "" if v is None else (v if isinstance(v, str) else json.dumps(v))
+            if key.startswith("env."):
+                return str(self.env_vars.get(key[4:], ""))
+            return m.group(0)
+
+        return PLACEHOLDER_RE.sub(repl, value)
+
+
+def _css_str(v: str) -> str:
+    return v.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def build_locator(page: Page, loc: Locator) -> PWLocator:
+    v = loc.value
+    s = loc.strategy
+    if s == "testid":
+        return page.locator(", ".join(f'[{a}="{_css_str(v)}"]' for a in TESTID_ATTRS))
+    if s == "role":
+        return page.get_by_role(loc.role or "button", name=v or None, exact=loc.exact)  # type: ignore[arg-type]
+    if s == "label":
+        return page.get_by_label(v, exact=loc.exact)
+    if s == "placeholder":
+        return page.get_by_placeholder(v, exact=loc.exact)
+    if s == "text":
+        return page.get_by_text(v, exact=loc.exact)
+    if s == "alt":
+        return page.get_by_alt_text(v, exact=loc.exact)
+    if s == "title":
+        return page.get_by_title(v, exact=loc.exact)
+    if s == "xpath":
+        return page.locator("xpath=" + v)
+    return page.locator(v)
+
+
+def describe_locator(loc: Locator) -> str:
+    if loc.strategy == "role":
+        return f"role={loc.role}[name={loc.value!r}]"
+    return f"{loc.strategy}={loc.value!r}"
+
+
+async def resolve_locator(page: Page, step: TestStep, timeout_ms: int, *, state: str = "attached") -> tuple[PWLocator, dict]:
+    """Try the primary locator and fallbacks; return the first that matches plus metadata on what was used."""
+    candidates = [step.locator] + list(step.fallback_locators)
+    candidates = [c for c in candidates if c is not None]
+    built = [build_locator(page, c) for c in candidates]
+    # Fast path: something already present.
+    for c, b in zip(candidates, built):
+        try:
+            n = await b.count()
+        except Exception:
+            n = 0
+        if n:
+            return b.first, {"used": describe_locator(c), "fallback": c is not candidates[0], "matches": n,
+                             "element_ref": c.element_ref}
+    combined = built[0]
+    for b in built[1:]:
+        combined = combined.or_(b)
+    try:
+        await combined.first.wait_for(state=state, timeout=timeout_ms)  # type: ignore[arg-type]
+    except Exception as exc:
+        tried = ", ".join(describe_locator(c) for c in candidates)
+        raise StepFailure(f"Element not found: {tried}", kind="locator") from exc
+    for c, b in zip(candidates, built):
+        n = await b.count()
+        if n:
+            return b.first, {"used": describe_locator(c), "fallback": c is not candidates[0], "matches": n,
+                             "element_ref": c.element_ref}
+    raise StepFailure("Element disappeared while resolving locator", kind="locator")
+
+
+def _match_text(expected: str, actual: str) -> bool:
+    if len(expected) > 2 and expected.startswith("/") and expected.endswith("/"):
+        return re.search(expected[1:-1], actual, re.I | re.S) is not None
+    return expected.strip().lower() in actual.lower()
+
+
+@dataclass
+class StepContext:
+    page: Page
+    scope: Scope
+    telemetry: PageTelemetry
+    data: DataContext
+    step_timeout_ms: int
+    nav_timeout_ms: int
+    last_api_response: dict | None = None
+
+
+async def execute_step(ctx: StepContext, step: TestStep) -> dict:
+    """Execute one step. Returns metadata; raises StepFailure on failure."""
+    page = ctx.page
+    timeout = step.timeout_ms or ctx.step_timeout_ms
+    value = ctx.data.resolve(step.value)
+    a = step.action
+    meta: dict[str, Any] = {}
+
+    def absolute(url: str) -> str:
+        return urljoin(ctx.data.base_url if not page.url or page.url == "about:blank" else page.url, url)
+
+    if a == "goto":
+        url = absolute(value or "/")
+        try:
+            ctx.scope.check_navigation(url)
+        except ScopeViolation as exc:
+            raise StepFailure(str(exc), kind="scope") from exc
+        try:
+            resp = await page.goto(url, wait_until="domcontentloaded", timeout=ctx.nav_timeout_ms)
+        except Exception as exc:
+            msg = str(exc)
+            kind = "timeout" if "Timeout" in msg else "navigation"
+            raise StepFailure(f"Navigation to {url} failed: {msg.splitlines()[0]}", kind=kind) from exc
+        meta["status"] = resp.status if resp else None
+        await ctx.telemetry.wait_for_quiet(page, timeout_ms=5000)
+        return meta
+
+    if a in ("go_back", "go_forward", "reload"):
+        fn = {"go_back": page.go_back, "go_forward": page.go_forward, "reload": page.reload}[a]
+        await fn(wait_until="domcontentloaded", timeout=ctx.nav_timeout_ms)
+        return meta
+    if a == "wait":
+        ms = max(0, min(int(value or 500), 5000))
+        await page.wait_for_timeout(ms)
+        return meta
+    if a == "wait_for_url":
+        pattern = value or ""
+        try:
+            await page.wait_for_url(re.compile(re.escape(pattern) if not pattern.startswith("/") else pattern[1:-1]),
+                                    timeout=timeout)
+        except Exception as exc:
+            raise StepFailure(f"URL did not match {pattern!r}", kind="assertion", actual=page.url) from exc
+        return meta
+    if a == "set_viewport":
+        m = re.match(r"(\d{2,5})\s*[x×,]\s*(\d{2,5})", value or "")
+        if not m:
+            raise StepFailure("set_viewport expects WIDTHxHEIGHT", kind="test")
+        await page.set_viewport_size({"width": int(m.group(1)), "height": int(m.group(2))})
+        return meta
+    if a == "clear_cookies":
+        await page.context.clear_cookies()
+        return meta
+    if a == "screenshot":
+        meta["screenshot"] = True
+        return meta
+    if a == "press" and step.locator is None:
+        await page.keyboard.press(value or "Enter")
+        await ctx.telemetry.wait_for_quiet(page)
+        return meta
+    if a == "assert_url":
+        expected = value or ""
+        try:
+            if expected.startswith("/") and expected.endswith("/") and len(expected) > 2:
+                await expect(page).to_have_url(re.compile(expected[1:-1]), timeout=timeout)
+            else:
+                await expect(page).to_have_url(re.compile(re.escape(expected)), timeout=timeout)
+        except AssertionError as exc:
+            raise StepFailure(f"Expected URL to contain {expected!r}", kind="assertion", actual=page.url) from exc
+        return meta
+    if a == "assert_title":
+        try:
+            await expect(page).to_have_title(re.compile(re.escape(value or ""), re.I), timeout=timeout)
+        except AssertionError as exc:
+            raise StepFailure(f"Expected title to contain {value!r}", kind="assertion", actual=await page.title()) from exc
+        return meta
+    if a in ("assert_text", "assert_not_text") and step.locator is None:
+        # API-only tests assert against the last API response body; browser tests against the page text.
+        use_api = ctx.last_api_response is not None and page.url in ("about:blank", "")
+        deadline = time.monotonic() + timeout / 1000
+        while True:
+            if use_api:
+                body = ctx.last_api_response.get("body_text", "")  # type: ignore[union-attr]
+            else:
+                try:
+                    body = await page.locator("body").inner_text(timeout=min(timeout, 2000))
+                except Exception:
+                    body = ""
+            found = _match_text(value or "", body)
+            if (a == "assert_text" and found) or (a == "assert_not_text" and not found):
+                return meta
+            if use_api or time.monotonic() >= deadline:
+                break
+            await page.wait_for_timeout(250)
+        verb = "to contain" if a == "assert_text" else "NOT to contain"
+        raise StepFailure(f"Expected page {verb} {value!r}", kind="assertion", actual=body[:500])
+    if a == "assert_no_console_errors":
+        await ctx.telemetry.wait_for_quiet(page)
+        # Errors caused by resources the platform itself blocked (outside the allowlist) are not the site's fault.
+        blocked_hosts = {urlparse(b["url"]).hostname for b in ctx.scope.blocked if b.get("url")} - {None}
+        errs = [e for e in ctx.telemetry.console_errors()
+                if not any(h in e.get("text", "") or h in e.get("url", "") for h in blocked_hosts)]
+        if errs:
+            raise StepFailure(f"{len(errs)} console error(s): {errs[0]['text'][:200]}", kind="application",
+                              actual="; ".join(e["text"][:120] for e in errs[:3]))
+        return meta
+    if a == "assert_http_ok":
+        await ctx.telemetry.wait_for_quiet(page)
+        status = ctx.telemetry.last_document_status
+        server_errors = [n for n in ctx.telemetry.network_failures if (n.get("status") or 0) >= 500]
+        if (status and status >= 400) or server_errors:
+            detail = f"document status {status}" if status and status >= 400 else \
+                f"{server_errors[0]['method']} {server_errors[0]['url']} -> {server_errors[0]['status']}"
+            raise StepFailure(f"HTTP error observed: {detail}", kind="application", actual=detail)
+        return meta
+    if a == "api_request":
+        return await _api_request(ctx, step, value or "", timeout)
+    if a in AUDIT_ACTIONS and a != "assert_in_viewport":
+        return await _run_audit(ctx, a, value)
+
+    if a == "assert_validation_message" and step.locator is None:
+        # Page-level: any visible validation / error message (or an invalid form field) counts.
+        deadline = time.monotonic() + timeout / 1000
+        while True:
+            msg = await page.evaluate("""() => {
+                const inv = Array.from(document.querySelectorAll('input,textarea,select')).find(e => e.validationMessage);
+                if (inv) return inv.validationMessage;
+                const sel = '[role=alert], .error, .invalid-feedback, .field-error, [aria-live=assertive], [aria-invalid=true]';
+                return Array.from(document.querySelectorAll(sel)).filter(e => e.offsetParent !== null)
+                    .map(e => (e.innerText || '').trim() || 'invalid field').join(' | ');
+            }""")
+            if msg and (not value or _match_text(value, msg)):
+                return meta
+            if time.monotonic() >= deadline:
+                raise StepFailure(f"Expected a validation message{f' containing {value!r}' if value else ''} on the page",
+                                  kind="assertion", actual=msg or "(no validation message shown)")
+            await page.wait_for_timeout(250)
+
+    # ---- element actions ----
+    state = "attached"
+    if a == "assert_hidden":
+        # Hidden = not rendered, OR moved completely off-screen (off-canvas drawers/menus slide out instead of hiding).
+        target = build_locator(page, step.locator).first  # type: ignore[arg-type]
+        deadline = time.monotonic() + timeout / 1000
+        while True:
+            try:
+                if not await target.is_visible():
+                    return meta
+                box = await target.bounding_box()
+                vw = await page.evaluate("() => innerWidth")
+                if box is None or box["x"] >= vw or box["x"] + box["width"] <= 0:
+                    return meta
+            except Exception:
+                return meta
+            if time.monotonic() >= deadline:
+                raise StepFailure(f"Expected {describe_locator(step.locator)} to be hidden", kind="assertion", actual="visible")
+            await page.wait_for_timeout(200)
+    if a == "assert_count":
+        target = build_locator(page, step.locator)  # type: ignore[arg-type]
+        try:
+            await expect(target).to_have_count(int(value or 0), timeout=timeout)
+        except AssertionError as exc:
+            raise StepFailure(f"Expected {value} matching elements", kind="assertion", actual=str(await target.count())) from exc
+        return meta
+
+    el, used = await resolve_locator(page, step, timeout, state=state)
+    meta["locator"] = used
+    if a == "assert_in_viewport":
+        ok, msg, details = await audits.assert_in_viewport(page, el)
+        meta["audit"] = details | {"message": msg}
+        if not ok:
+            raise StepFailure(msg, kind="assertion", actual=msg, details=details)
+        return meta
+    try:
+        if a == "click":
+            await el.click(timeout=timeout)
+            try:
+                await page.wait_for_load_state("domcontentloaded", timeout=ctx.nav_timeout_ms)
+            except Exception:
+                pass
+            await ctx.telemetry.wait_for_quiet(page)
+        elif a == "dblclick":
+            await el.dblclick(timeout=timeout)
+        elif a == "fill":
+            await el.fill(value or "", timeout=timeout)
+        elif a == "clear":
+            await el.fill("", timeout=timeout)
+        elif a == "type":
+            await el.press_sequentially(value or "", timeout=timeout, delay=10)
+        elif a == "select_option":
+            try:
+                await el.select_option(value=value, timeout=timeout)
+            except Exception:
+                await el.select_option(label=value, timeout=timeout)
+        elif a == "check":
+            await el.check(timeout=timeout)
+        elif a == "uncheck":
+            await el.uncheck(timeout=timeout)
+        elif a == "press":
+            await el.press(value or "Enter", timeout=timeout)
+            try:
+                await page.wait_for_load_state("domcontentloaded", timeout=ctx.nav_timeout_ms)
+            except Exception:
+                pass
+            await ctx.telemetry.wait_for_quiet(page)
+        elif a == "hover":
+            await el.hover(timeout=timeout)
+        elif a == "scroll_into_view":
+            await el.scroll_into_view_if_needed(timeout=timeout)
+        elif a == "wait_for":
+            await el.wait_for(state="visible", timeout=timeout)
+        elif a == "upload_file":
+            # Only synthetic, in-memory files are ever uploaded (no host filesystem access).
+            name = (value or "sample.txt").split("/")[-1][:100]
+            await el.set_input_files({"name": name, "mimeType": "text/plain", "buffer": b"QA platform sample upload\n"},
+                                     timeout=timeout)
+        elif a == "assert_visible":
+            await expect(el).to_be_visible(timeout=timeout)
+        elif a == "assert_text":
+            await expect(el).to_contain_text(re.compile(re.escape(value or ""), re.I), timeout=timeout)
+        elif a == "assert_not_text":
+            await expect(el).not_to_contain_text(re.compile(re.escape(value or ""), re.I), timeout=timeout)
+        elif a == "assert_value":
+            await expect(el).to_have_value(value or "", timeout=timeout)
+        elif a == "assert_enabled":
+            await expect(el).to_be_enabled(timeout=timeout)
+        elif a == "assert_disabled":
+            await expect(el).to_be_disabled(timeout=timeout)
+        elif a == "assert_checked":
+            await expect(el).to_be_checked(timeout=timeout)
+        elif a == "assert_attribute":
+            name, _, expected = (value or "").partition("=")
+            await expect(el).to_have_attribute(name.strip(), re.compile(re.escape(expected.strip())), timeout=timeout)
+        elif a == "assert_validation_message":
+            await _assert_validation(page, el, value, timeout)
+        else:  # pragma: no cover - guarded by schema
+            raise StepFailure(f"Unsupported action {a}", kind="test")
+    except StepFailure:
+        raise
+    except AssertionError as exc:
+        actual = ""
+        try:
+            actual = (await el.inner_text(timeout=1000))[:300] if a != "assert_value" else await el.input_value(timeout=1000)
+        except Exception:
+            pass
+        readable = {"assert_text": f"Expected element to contain text {value!r}",
+                    "assert_not_text": f"Expected element NOT to contain text {value!r}"}.get(a)
+        raise StepFailure(readable or _first_line(exc) or f"Assertion failed: {a}", kind="assertion", actual=actual) from exc
+    except Exception as exc:
+        msg = _first_line(exc)
+        kind = "timeout" if "Timeout" in msg else "action"
+        raise StepFailure(f"{a} failed: {msg}", kind=kind) from exc
+    return meta
+
+
+async def _assert_validation(page: Page, el: PWLocator, expected: str | None, timeout: int) -> None:
+    deadline = time.monotonic() + timeout / 1000
+    while True:
+        msg = await el.evaluate(
+            "e => e.validationMessage || (e.getAttribute('aria-invalid') === 'true' ? 'aria-invalid' : '')")
+        if not msg:
+            alerts = page.locator("[role=alert], .error, .invalid-feedback, .field-error, [aria-live=assertive], [role=status].error")
+            texts = []
+            for i in range(min(await alerts.count(), 10)):
+                if await alerts.nth(i).is_visible():
+                    texts.append(await alerts.nth(i).inner_text())
+            msg = " | ".join(t for t in texts if t.strip())
+        if msg and (not expected or _match_text(expected, msg)):
+            return
+        if time.monotonic() >= deadline:
+            raise StepFailure(f"Expected a validation message{f' containing {expected!r}' if expected else ''}",
+                              kind="assertion", actual=msg or "(no validation message shown)")
+        await page.wait_for_timeout(250)
+
+
+async def _api_request(ctx: StepContext, step: TestStep, url: str, timeout: int) -> dict:
+    """API Test Runner action. Shares the browser context's cookies; scope-checked, no automatic redirects."""
+    page = ctx.page
+    target = urljoin(ctx.data.base_url, url)
+    method = step.method or "GET"
+    body = step.body
+    if isinstance(body, str):
+        body = ctx.data.resolve(body)
+    elif body is not None:
+        body = json.loads(ctx.data.resolve(json.dumps(body)) or "null")
+    headers = {k: ctx.data.resolve(v) or "" for k, v in (step.headers or {}).items()}
+    for _ in range(5):
+        try:
+            ctx.scope.check_navigation(target)
+        except ScopeViolation as exc:
+            raise StepFailure(str(exc), kind="scope") from exc
+        kwargs: dict[str, Any] = {"method": method, "headers": headers, "timeout": timeout, "max_redirects": 0}
+        if body is not None:
+            kwargs["data"] = body if isinstance(body, str) else json.dumps(body)
+            headers.setdefault("Content-Type", "application/json")
+        try:
+            resp = await page.context.request.fetch(target, **kwargs)
+        except Exception as exc:
+            raise StepFailure(f"API request failed: {_first_line(exc)}", kind="navigation") from exc
+        if resp.status in (301, 302, 303, 307, 308) and resp.headers.get("location"):
+            target = urljoin(target, resp.headers["location"])
+            if resp.status == 303:
+                method, body = "GET", None
+            continue
+        break
+    text = (await resp.text())[:20000]
+    ctx.last_api_response = {"status": resp.status, "body_text": text, "url": target, "method": method}
+    entry = {"method": method, "url": target, "status": resp.status, "resource_type": "api_test"}
+    ctx.telemetry.api_calls.append(entry)
+    if resp.status >= 400:
+        ctx.telemetry.network_failures.append(entry)
+    meta = {"api": {"method": method, "url": target, "status": resp.status}}
+    if step.expect_status is not None and resp.status != step.expect_status:
+        kind = "application" if resp.status >= 500 else ("auth" if resp.status in (401, 403) else "assertion")
+        raise StepFailure(f"Expected HTTP {step.expect_status} from {method} {target}, got {resp.status}",
+                          kind=kind, actual=f"HTTP {resp.status}: {text[:300]}")
+    return meta
+
+
+async def _run_audit(ctx: StepContext, action: str, value: str | None) -> dict:
+    page = ctx.page
+    await ctx.telemetry.wait_for_quiet(page, timeout_ms=4000)
+    try:
+        if action == "audit_accessibility":
+            ok, msg, details = await audits.audit_accessibility(page, value)
+        elif action == "audit_performance":
+            ok, msg, details = await audits.audit_performance(page, value)
+        elif action == "audit_seo":
+            ok, msg, details = await audits.audit_seo(page, value)
+        elif action == "audit_security":
+            ok, msg, details = await audits.audit_security(page, ctx.scope, value)
+        elif action == "audit_links":
+            ok, msg, details = await audits.audit_links(page, ctx.scope, value)
+        elif action == "audit_images":
+            ok, msg, details = await audits.audit_images(page)
+        elif action == "audit_keyboard":
+            ok, msg, details = await audits.audit_keyboard(page, value)
+        else:
+            ok, msg, details = await audits.assert_no_horizontal_scroll(page)
+    except StepFailure:
+        raise
+    except Exception as exc:
+        raise StepFailure(f"{action} could not run: {_first_line(exc)}", kind="action") from exc
+    if ok and details.get("checks", {}).get("failed"):
+        # The audit passed its threshold: remaining items are advisory, reported as warnings not failures.
+        c = details["checks"]
+        for item in c.get("items", []):
+            if item["status"] == "failed":
+                item["status"] = "warning"
+        c["warnings"] = c.get("warnings", 0) + c["failed"]
+        c["passed"] = c["total"]
+        c["failed"] = 0
+    details = details | {"message": msg}
+    if not ok:
+        raise StepFailure(msg, kind="quality", actual=msg, details=details)
+    return {"audit": details}
+
+
+def _first_line(exc: BaseException) -> str:
+    msg = str(exc).strip()
+    lines = [l for l in msg.splitlines() if l.strip() and not l.strip().startswith("=")]
+    return (lines[0] if lines else msg)[:500]

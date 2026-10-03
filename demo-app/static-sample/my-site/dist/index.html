@@ -1,0 +1,13 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bakery Demo | Fresh bread daily</title><meta name="description" content="A small demo bakery site used to show how uploaded website code is tested before deployment.">
+<link rel="stylesheet" href="/assets/style.css"></head><body>
+<nav><a href="/">Home</a> <a href="/menu.html">Menu</a> <a href="#order">Order</a></nav>
+<h1>Fresh bread, every morning</h1>
+<img src="/assets/hero.svg" alt="Loaf of bread"> <img src="/assets/missing-photo.jpg" alt="Our shop">
+<section id="order"><h2>Place an order</h2>
+<form id="order-form" novalidate>
+<label for="name">Name</label><input id="name" required maxlength="40">
+<label for="email">Email</label><input id="email" type="email" required>
+<label for="qty">Loaves (1-12)</label><input id="qty" type="number" min="1" max="12" value="1">
+<button type="submit">Send order</button></form><p id="msg" role="status"></p></section>
+<script src="/assets/app.js"></script></body></html>

@@ -1,0 +1,164 @@
+"use client";
+import { useEffect, useState } from "react";
+import { api, blobUrl } from "@/lib/api";
+import { ACTIVE_JOB, fmtDate, fmtMs, useApi } from "@/lib/hooks";
+import { useMe } from "@/components/AuthProvider";
+import { useProject } from "@/components/ProjectContext";
+import { Badge, Button, Callout, Card, Check, Empty, Help, Json, Modal, Progress, Select, Spinner, Stat, StatusBadge, Table, useAction } from "@/components/ui";
+
+export default function Discovery() {
+  const { project } = useProject();
+  const { can } = useMe();
+  const list = useApi<any[]>(`/projects/${project.id}/discovery`, { interval: 3000, pollWhile: (d) => d.some((x) => ["queued", "running"].includes(x.status)) });
+  const [sel, setSel] = useState<string | null>(null);
+  const [autoGen, setAutoGen] = useState(true);
+  const { busy, run } = useAction();
+  const current = list.data?.find((d) => d.id === sel) || list.data?.[0];
+  return (
+    <div className="space-y-4">
+      <Card title="Application discovery" actions={can("editor") && (
+        <div className="flex items-center gap-3">
+          <Check label="Generate tests when done" checked={autoGen} onChange={setAutoGen} />
+          <Button variant="primary" busy={busy === "start"} onClick={() => run("start", async () => { await api(`/projects/${project.id}/discovery`, { body: { auto_generate: autoGen } }); setSel(null); list.reload(); }, "Discovery started")} hint="Open the site in an isolated browser, map pages, elements and forms, and safely click buttons to learn its behaviour">Start discovery</Button>
+        </div>
+      )}>
+        <p className="text-sm text-ink-muted">An isolated browser crawls the target within the configured scope, maps pages, interactive elements, forms, observable validation, navigation, network/API calls and console errors, and produces the normalized Application Map. Destructive controls and logout links are never followed; out-of-scope requests are blocked.</p>
+        {list.data && list.data.length > 1 && (
+          <div className="mt-3 max-w-md"><Select value={current?.id} onChange={(e) => setSel(e.target.value)}>
+            {list.data.map((d) => <option key={d.id} value={d.id}>{fmtDate(d.created_at)} — {d.status} ({d.pages_found} pages)</option>)}
+          </Select></div>
+        )}
+      </Card>
+      {!list.data ? <Spinner /> : !current ? <Empty title="No discovery yet">Confirm authorization on the Setup tab, then start discovery.</Empty> : <DiscoveryDetail dr={current} />}
+    </div>
+  );
+}
+
+function DiscoveryDetail({ dr }: { dr: any }) {
+  const active = ["queued", "running"].includes(dr.status);
+  const job = useApi<any>(dr.job_id ? `/jobs/${dr.job_id}` : null, { interval: 2000, pollWhile: (j) => ACTIVE_JOB.includes(j.status) });
+  const pages = useApi<any[]>(active ? null : `/discovery/${dr.id}/pages`);
+  const map = useApi<any>(active ? null : `/discovery/${dr.id}/app-map`);
+  const [page, setPage] = useState<any>(null);
+  const [raw, setRaw] = useState(false);
+  const { run } = useAction();
+  return (
+    <div className="space-y-4">
+      <Card title={<span className="flex items-center gap-2">Discovery run <StatusBadge status={dr.status} /></span>} actions={active && <Button size="sm" variant="danger" onClick={() => run("c", () => api(`/discovery/${dr.id}/cancel`, { method: "POST" }))} hint="Stop mapping; pages found so far are kept">Cancel</Button>}>
+        {active && job.data && <Progress value={job.data.progress} label={job.data.progress_message || job.data.status} />}
+        <div className="mt-3 grid grid-cols-2 gap-3 md:grid-cols-5">
+          <Stat label="Pages" value={dr.pages_found} /><Stat label="Elements" value={dr.elements_found} /><Stat label="Forms" value={dr.forms_found} />
+          <Stat label="Journeys" value={dr.journeys_found} /><Stat label="Blocked requests" value={dr.blocked_requests} sub="outside allowlist" />
+        </div>
+        {map.data?.authentication && <p className="mt-3 text-sm">Authentication: <Badge tone={map.data.authentication.status === "failed" ? "bad" : "neutral"}>{map.data.authentication.type} · {map.data.authentication.status}</Badge>{map.data.stats && <span className="ml-2 text-ink-muted">Duration {fmtMs(map.data.stats.duration_ms)}</span>}</p>}
+        {dr.errors?.length > 0 && <details className="mt-2 text-sm"><summary className="cursor-pointer text-amber-800">{dr.errors.length} discovery warning(s)</summary><Json value={dr.errors} /></details>}
+      </Card>
+      {map.data?.blocked_hosts?.length > 0 && <BlockedHosts dr={dr} hosts={map.data.blocked_hosts} />}
+      {map.data && (
+        <div className="grid gap-4 lg:grid-cols-3">
+          <Card title="Candidate user journeys" className="lg:col-span-1">
+            <ul className="space-y-2 text-sm">
+              {map.data.journeys.map((j: any) => (
+                <li key={j.journey_key}><span className="font-medium">{j.name}</span> <Badge tone={j.source === "ai" ? "ai" : "neutral"}>{j.source === "ai" ? "AI-inferred" : "observed"}</Badge>{j.inferred && <Badge tone="warn">inferred</Badge>}
+                  <div className="text-xs text-ink-muted">{j.page_refs.join(" → ")} · confidence {Math.round(j.confidence * 100)}%</div></li>
+              ))}
+            </ul>
+            {map.data.ai_insights?.application_summary && <div className="mt-3 rounded border border-violet-200 bg-violet-50 p-2 text-sm"><Badge tone="ai">AI summary</Badge> {map.data.ai_insights.application_summary}</div>}
+            {map.data.api_endpoints?.length > 0 && <><h3 className="mt-4 text-sm font-semibold">API calls observed</h3><ul className="mono mt-1 space-y-0.5 text-xs">{map.data.api_endpoints.map((e: any) => <li key={e.method + e.path}>{e.method} {e.path} → {e.statuses.join(",")}</li>)}</ul></>}
+          </Card>
+          <Card title="Application Map — pages" className="lg:col-span-2" actions={<Button size="sm" variant="ghost" onClick={() => setRaw(true)}>Raw JSON</Button>}>
+            <Table head={["Page", "Route", "Title", "Kinds", "Auth", "Forms", "Errors", ""]}>
+              {pages.data?.map((p) => (
+                <tr key={p.id} className="border-b border-line last:border-0">
+                  <td className="px-2 py-1.5 mono text-xs">{p.page_key}</td>
+                  <td className="mono px-2 py-1.5 text-xs">{p.route}</td>
+                  <td className="px-2 py-1.5">{p.title}</td>
+                  <td className="px-2 py-1.5">{p.page_kinds.map((k: string) => <Badge key={k}>{k}</Badge>)}</td>
+                  <td className="px-2 py-1.5">{p.requires_auth ? <Badge tone="info">login</Badge> : ""}</td>
+                  <td className="px-2 py-1.5">{p.forms}</td>
+                  <td className="px-2 py-1.5">{p.console_errors + p.network_errors > 0 ? <Badge tone="bad">✕ {p.console_errors + p.network_errors}</Badge> : ""}</td>
+                  <td className="px-2 py-1.5 text-right"><Button size="sm" variant="ghost" onClick={() => setPage({ ...p, detail: map.data.pages.find((x: any) => x.page_key === p.page_key) })}>Inspect</Button></td>
+                </tr>
+              ))}
+            </Table>
+          </Card>
+        </div>
+      )}
+      <Modal open={raw} onClose={() => setRaw(false)} title="Application Map JSON" wide><Json value={map.data} maxHeight={600} /></Modal>
+      {page && <PageModal page={page} onClose={() => setPage(null)} />}
+    </div>
+  );
+}
+
+function BlockedHosts({ dr, hosts }: { dr: any; hosts: any[] }) {
+  const { project } = useProject();
+  const { can } = useMe();
+  const targets = useApi<any[]>(`/projects/${project.id}/targets`);
+  const { busy, run } = useAction();
+  const target = targets.data?.find((t) => t.id === dr.target_id);
+  const allowed: string[] = target?.allowed_domains || [];
+  const needed = hosts.filter((h) => h.recommendation === "allow" && !allowed.includes(h.host));
+  return (
+    <Card title={<span>Third-party domains blocked by your scope <Help text="For safety, the test browser only contacts your allowed domains. If the site loads its own scripts or styles from a CDN (e.g. cdn.shopify.com), blocking it breaks the site during tests. Analytics and tracking are safe to keep blocked." /></span>}>
+      {needed.length > 0 && <div className="mb-3"><Callout tone="warn" title={`The site needs ${needed.length} blocked domain(s) to work properly`}>
+        Without them the site&apos;s own scripts or styles do not load, which causes false failures. Allow them, confirm authorization again on Setup, then re-run discovery and tests.</Callout></div>}
+      <Table head={["Domain", "Requests", "Types", "Recommendation", ""]}>
+        {hosts.slice(0, 15).map((h) => (
+          <tr key={h.host} className="border-b border-line last:border-0">
+            <td className="mono px-2 py-1.5 text-xs">{h.host}</td><td className="px-2 py-1.5">{h.count}</td>
+            <td className="px-2 py-1.5 text-xs">{h.resource_types.join(", ")}</td>
+            <td className="px-2 py-1.5 text-xs">{h.recommendation === "allow" ? <Badge tone="warn">! allow — site needs it</Badge> : <Badge tone="good">✓ keep blocked</Badge>}<div className="text-ink-muted">{h.reason}</div></td>
+            <td className="px-2 py-1.5 text-right">{allowed.includes(h.host) ? <Badge tone="good">allowed</Badge> : can("editor") && target && (
+              <Button size="sm" variant={h.recommendation === "allow" ? "primary" : "ghost"} busy={busy === h.host}
+                hint="Add this domain to the target's allowlist (authorization must then be confirmed again)"
+                onClick={() => run(h.host, async () => { await api(`/targets/${target.id}`, { method: "PATCH", body: { allowed_domains: [...allowed, h.host] } }); targets.reload(); },
+                  `${h.host} allowed — confirm authorization again on Setup & scope`)}>Allow</Button>)}</td>
+          </tr>
+        ))}
+      </Table>
+    </Card>
+  );
+}
+
+function PageModal({ page, onClose }: { page: any; onClose: () => void }) {
+  const [img, setImg] = useState<string | null>(null);
+  useEffect(() => {
+    if (page.screenshot_evidence_id) blobUrl(`/evidence/${page.screenshot_evidence_id}/download`).then(setImg).catch(() => {});
+  }, [page.screenshot_evidence_id]);
+  const d = page.detail || {};
+  return (
+    <Modal open onClose={onClose} title={`${page.page_key} · ${page.route}`} wide>
+      <div className="grid gap-4 md:grid-cols-2">
+        <div>{img ? <img src={img} alt={`Screenshot of ${page.route}`} className="rounded border border-line" /> : <div className="text-sm text-ink-muted">No screenshot</div>}</div>
+        <div className="space-y-2 text-sm">
+          <div><b>Title:</b> {page.title}</div>
+          <div><b>Status:</b> {page.status_code}</div>
+          {d.forms?.map((f: any) => (
+            <div key={f.form_key} className="rounded border border-line p-2">
+              <div className="font-medium">{f.form_key} {f.is_destructive && <Badge tone="bad">destructive</Badge>} <span className="text-xs text-ink-muted">submit: “{f.submit_text}”</span></div>
+              {f.validation_observed?.map((v: any) => <div key={v.name} className="text-xs">{v.name}: {v.probes.map((p: any) => `${p.input} → ${p.message || (p.valid ? "valid" : "invalid")}`).join("; ")}</div>)}
+            </div>
+          ))}
+          {d.states?.length > 0 && <div><b>Interactive behaviour discovered</b> <span className="text-xs text-ink-muted">(found by safely clicking controls)</span><ul className="text-xs">{d.states.map((st: any) => (
+            <li key={st.state_key}>{st.effect === "reveal" ? "Opens" : st.effect === "update" ? "Updates" : st.effect === "filter" ? "Filters" : st.effect === "scroll" ? "Scrolls to" : "Navigates"}: <b>{st.trigger_name}</b>
+              {st.revealed_names?.length ? ` → ${st.revealed_names.slice(0, 4).join(", ")}` : ""}{st.changes?.[0] ? ` → '${st.changes[0].before}' becomes '${st.changes[0].after}'` : ""}
+              {st.scrolled_to ? ` #${st.scrolled_to}` : ""}{st.count_changes && Object.keys(st.count_changes).length ? ` → ${Object.values(st.count_changes as any).map((c: any) => `${c.before}→${c.after} items`)[0]}` : ""}</li>))}</ul></div>}
+          {d.console_errors?.length > 0 && <div><b>Console errors</b><ul className="mono text-xs text-critical">{d.console_errors.map((c: any, i: number) => <li key={i}>{c.text}</li>)}</ul></div>}
+          {d.network_errors?.length > 0 && <div><b>Failed requests</b><ul className="mono text-xs text-critical">{d.network_errors.map((c: any, i: number) => <li key={i}>{c.method} {c.url} → {c.status ?? c.error}</li>)}</ul></div>}
+        </div>
+      </div>
+      <h3 className="mb-1 mt-4 text-sm font-semibold">Elements & locators</h3>
+      <Table head={["Key", "Type", "Name", "Best locator", "Validation", ""]}>
+        {d.elements?.map((e: any) => (
+          <tr key={e.element_key} className="border-b border-line last:border-0 text-xs">
+            <td className="mono px-2 py-1">{e.element_key}</td><td className="px-2 py-1">{e.element_type}</td>
+            <td className="px-2 py-1">{e.label || e.accessible_name}</td>
+            <td className="mono px-2 py-1">{e.locators[0] ? `${e.locators[0].strategy}=${e.locators[0].role ? e.locators[0].role + ":" : ""}${e.locators[0].value}` : ""}</td>
+            <td className="mono px-2 py-1">{Object.entries(e.validation || {}).map(([k, v]) => `${k}=${v}`).join(" ")}</td>
+            <td className="px-2 py-1">{e.is_destructive && <Badge tone="bad">destructive</Badge>}</td>
+          </tr>
+        ))}
+      </Table>
+    </Modal>
+  );
+}

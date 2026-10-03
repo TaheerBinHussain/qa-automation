@@ -1,0 +1,81 @@
+"use client";
+import { useRouter } from "next/navigation";
+import { useState } from "react";
+import { api } from "@/lib/api";
+import { useApi } from "@/lib/hooks";
+import { useMe } from "@/components/AuthProvider";
+import { useProject } from "@/components/ProjectContext";
+import { Button, Card, Check, Field, Input, Select, Table, Textarea, useAction } from "@/components/ui";
+
+export default function ProjectSettings() {
+  const { project, reload } = useProject();
+  const { can } = useMe();
+  const router = useRouter();
+  const [f, setF] = useState<Record<string, any>>({ name: project.name, description: project.description, retention_days: project.retention_days ?? "", ...project.settings });
+  const members = useApi<any[]>(`/projects/${project.id}/members`);
+  const orgMembers = useApi<any[]>(`/org/members`);
+  const [pm, setPm] = useState({ user_id: "", role: "editor" });
+  const { busy, run } = useAction();
+  const editable = can("editor");
+  const num = (k: string) => (e: any) => setF({ ...f, [k]: e.target.value === "" ? "" : +e.target.value });
+  return (
+    <div className="space-y-4">
+      <Card title="General & execution settings" actions={editable && <Button variant="primary" busy={busy === "s"} onClick={() => run("s", async () => {
+        const settings: any = {};
+        for (const k of ["screenshot_every_step", "trace_on_failure", "video_enabled", "retries", "workers", "step_timeout_ms", "test_timeout_ms", "navigation_timeout_ms", "max_tests_per_generation", "auto_analyze", "auto_report", "allow_destructive", "retry_on"]) settings[k] = (f as any)[k];
+        if (!can("admin")) delete settings.allow_destructive;
+        await api(`/projects/${project.id}`, { method: "PATCH", body: { name: f.name, description: f.description, retention_days: f.retention_days === "" ? null : f.retention_days, settings } });
+        reload();
+      }, "Settings saved")}>Save</Button>}>
+        <div className="grid gap-3 md:grid-cols-3">
+          <Field label="Name"><Input disabled={!editable} value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} /></Field>
+          <div className="md:col-span-2"><Field label="Description"><Textarea disabled={!editable} rows={2} value={f.description} onChange={(e) => setF({ ...f, description: e.target.value })} /></Field></div>
+          <Field label="Parallel workers"><Input type="number" min={1} max={16} value={f.workers} onChange={num("workers")} /></Field>
+          <Field label="Retries for transient failures"><Input type="number" min={0} max={5} value={f.retries} onChange={num("retries")} /></Field>
+          <Field label="Retry on error types" hint="Original results are always preserved">
+            <Select multiple value={f.retry_on} onChange={(e) => setF({ ...f, retry_on: Array.from(e.target.selectedOptions).map((o) => o.value) })} className="h-24">
+              {["Timeout", "Environment", "Locator", "Application", "Assertion", "Unknown"].map((x) => <option key={x}>{x}</option>)}
+            </Select>
+          </Field>
+          <Field label="Per-step timeout (ms)"><Input type="number" value={f.step_timeout_ms} onChange={num("step_timeout_ms")} /></Field>
+          <Field label="Per-test (global) timeout (ms)"><Input type="number" value={f.test_timeout_ms} onChange={num("test_timeout_ms")} /></Field>
+          <Field label="Navigation timeout (ms)"><Input type="number" value={f.navigation_timeout_ms} onChange={num("navigation_timeout_ms")} /></Field>
+          <Field label="AI tests per generation"><Input type="number" value={f.max_tests_per_generation} onChange={num("max_tests_per_generation")} /></Field>
+          <Field label="Data retention (days)" hint="Empty = organization default. Older runs, evidence and discovery data are deleted automatically."><Input type="number" value={f.retention_days} onChange={num("retention_days")} /></Field>
+          <div className="space-y-2">
+            <Check label="Screenshot every step" checked={f.screenshot_every_step} onChange={(v) => setF({ ...f, screenshot_every_step: v })} />
+            <Check label="Keep trace for failed tests" checked={f.trace_on_failure} onChange={(v) => setF({ ...f, trace_on_failure: v })} />
+            <Check label="Record video (storage cost)" checked={f.video_enabled} onChange={(v) => setF({ ...f, video_enabled: v })} />
+            <Check label="Analyze failures automatically" checked={f.auto_analyze} onChange={(v) => setF({ ...f, auto_analyze: v })} />
+            <Check label="Generate report automatically" checked={f.auto_report} onChange={(v) => setF({ ...f, auto_report: v })} />
+            {can("admin") && <Check label="Allow destructive tests in runs" hint="Admins only. Destructive tests remain disabled individually until enabled." checked={f.allow_destructive} onChange={(v) => setF({ ...f, allow_destructive: v })} />}
+          </div>
+        </div>
+      </Card>
+      <Card title="Project access (overrides organization role for this project)">
+        <Table head={["User", "Role", ""]} empty="Everyone uses their organization role.">
+          {members.data?.map((m) => (
+            <tr key={m.user_id} className="border-b border-line last:border-0"><td className="px-2 py-1.5">{m.email}</td><td className="px-2 py-1.5">{m.role}</td>
+              <td className="px-2 py-1.5 text-right">{can("admin") && <Button size="sm" variant="ghost" onClick={() => run("rm" + m.user_id, () => api(`/projects/${project.id}/members/${m.user_id}`, { method: "DELETE" }).then(members.reload))}>Remove</Button>}</td></tr>
+          ))}
+        </Table>
+        {can("admin") && (
+          <div className="mt-3 flex flex-wrap items-end gap-2">
+            <Field label="Member"><Select value={pm.user_id} onChange={(e) => setPm({ ...pm, user_id: e.target.value })}><option value="">Choose…</option>{orgMembers.data?.map((m) => <option key={m.user_id} value={m.user_id}>{m.email} ({m.role})</option>)}</Select></Field>
+            <Field label="Project role"><Select value={pm.role} onChange={(e) => setPm({ ...pm, role: e.target.value })}>{["viewer", "editor", "admin"].map((r) => <option key={r}>{r}</option>)}</Select></Field>
+            <Button disabled={!pm.user_id} busy={busy === "pm"} onClick={() => run("pm", () => api(`/projects/${project.id}/members`, { body: pm }).then(members.reload), "Access updated")}>Set access</Button>
+          </div>
+        )}
+      </Card>
+      {can("admin") && (
+        <Card title="Danger zone">
+          <p className="mb-3 text-sm text-ink-muted">Permanently deletes the project with all test cases, runs, results, evidence, reports and stored credentials. This cannot be undone.</p>
+          <Button variant="danger" busy={busy === "del"} onClick={() => {
+            if (prompt(`Type the project name "${project.name}" to delete it permanently`) !== project.name) return;
+            run("del", async () => { await api(`/projects/${project.id}`, { method: "DELETE" }); router.replace("/projects"); }, "Project deleted");
+          }}>Delete project</Button>
+        </Card>
+      )}
+    </div>
+  );
+}

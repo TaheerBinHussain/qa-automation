@@ -1,0 +1,436 @@
+"""Final report generation (spec §11): machine-readable JSON + rendered PDF.
+
+Structure deliberately separates OBSERVED FACTS (execution results, evidence) from
+AI HYPOTHESES (classifications, root causes, recommendations) and includes an AI audit.
+Report generation tolerates partial data: missing analyses or evidence never prevent a report.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import logging
+from collections import Counter
+from datetime import datetime, timezone
+from pathlib import Path
+
+from jinja2 import Environment, FileSystemLoader, select_autoescape
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.core.redaction import redact_obj
+from app.models import (
+    AIAnalysis,
+    AIGeneration,
+    Environment as EnvModel,
+    EvidenceArtifact,
+    Project,
+    Recommendation,
+    TestCase,
+    TestResult,
+    TestRun,
+    StepResult,
+    TestCaseVersion,
+)
+from app.services.reports.comparison import compare_runs, previous_run, run_trend
+from app.services.reports.insights import AREAS, PLAIN_ERROR, area_of, build_insights, fix_guidance, reproduce_steps
+from app.services.storage import get_storage
+
+logger = logging.getLogger(__name__)
+REPORT_SCHEMA_VERSION = "2.0"
+TEMPLATES = Path(__file__).resolve().parents[2] / "templates"
+
+
+def _pct(n: int, total: int) -> float:
+    return round(100.0 * n / total, 1) if total else 0.0
+
+
+def overall_status(run: TestRun) -> str:
+    if run.status in ("cancelled",):
+        return "CANCELLED"
+    if run.total == 0:
+        return "NO TESTS EXECUTED"
+    if run.failed == 0 and run.blocked == 0:
+        return "PASSED"
+    if run.passed == 0:
+        return "FAILED"
+    return "PASSED WITH FAILURES"
+
+
+_PRIO_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+
+
+def _group_recs(recs: list[Recommendation], audience: str) -> list[dict]:
+    """Merge identical recommendations across tests so the report lists each action once."""
+    grouped: dict[tuple[str, str], dict] = {}
+    for r in recs:
+        if r.audience != audience:
+            continue
+        key = (r.title.strip().lower(), (r.detail or "").strip().lower())
+        g = grouped.setdefault(key, {"title": r.title, "detail": r.detail, "priority": r.priority, "tests": [],
+                                     "ai_inferred": r.ai_inferred})
+        if _PRIO_RANK.get(r.priority, 2) < _PRIO_RANK.get(g["priority"], 2):
+            g["priority"] = r.priority
+        g["tests"] = sorted(set(g["tests"]) | set(r.related_test_keys or []))
+    return sorted(grouped.values(), key=lambda g: (_PRIO_RANK.get(g["priority"], 2), -len(g["tests"])))
+
+
+def build_report_data(db: Session, run: TestRun) -> dict:
+    project = db.get(Project, run.project_id)
+    env = db.get(EnvModel, run.environment_id) if run.environment_id else None
+    finals = list(db.scalars(select(TestResult).where(TestResult.run_id == run.id, TestResult.is_final.is_(True))
+                             .order_by(TestResult.test_key)))
+    all_attempts = list(db.scalars(select(TestResult).where(TestResult.run_id == run.id)))
+    tests = {t.id: t for t in db.scalars(select(TestCase).where(TestCase.project_id == run.project_id))}
+    evidence = list(db.scalars(select(EvidenceArtifact).where(EvidenceArtifact.run_id == run.id)))
+    ev_by_result: dict[str, list[EvidenceArtifact]] = {}
+    for e in evidence:
+        ev_by_result.setdefault(e.test_result_id or "", []).append(e)
+    analyses = list(db.scalars(select(AIAnalysis).where(AIAnalysis.run_id == run.id)))
+    per_failure = {a.test_result_id: a for a in analyses if a.scope == "failure"}
+    run_analysis = next((a for a in sorted(analyses, key=lambda x: x.created_at, reverse=True) if a.scope == "run"), None)
+    recs = list(db.scalars(select(Recommendation).where(Recommendation.run_id == run.id)))
+
+    executed_tests = [tests[r.test_case_id] for r in finals if r.test_case_id in tests]
+    active_tests = [t for t in tests.values() if t.deleted_at is None]
+    by_cat_gen = Counter(t.category for t in active_tests)
+    by_cat_exec = Counter(t.category for t in executed_tests)
+    by_pri_gen = Counter(t.priority for t in active_tests)
+    by_pri_exec = Counter(t.priority for t in executed_tests)
+    status_count = Counter(r.status for r in finals)
+    total = len(finals)
+    errors_by_type = Counter(r.error_type for r in finals if r.error_type)
+
+    # Step-level details (audit findings/metrics) and the exact executed test versions (for reproduction steps).
+    step_rows = list(db.scalars(select(StepResult).where(StepResult.test_result_id.in_([r.id for r in finals] or [""]))
+                                .order_by(StepResult.step_index)))
+    steps_by_result: dict[str, list[StepResult]] = {}
+    for st in step_rows:
+        steps_by_result.setdefault(st.test_result_id, []).append(st)
+    versions = {v.id: v for v in db.scalars(select(TestCaseVersion).where(
+        TestCaseVersion.id.in_([r.test_case_version_id for r in finals] or [""])))}
+
+    def audit_of(r: TestResult) -> dict:
+        found = [st.details for st in steps_by_result.get(r.id, []) if st.details and st.details.get("type")]
+        failed = [st.details for st in steps_by_result.get(r.id, []) if st.status == "failed" and st.details]
+        return (failed or found or [{}])[0]
+
+    human_rows = []
+    for r in finals:
+        t = tests.get(r.test_case_id)
+        a = per_failure.get(r.id)
+        snap = versions[r.test_case_version_id].snapshot if r.test_case_version_id in versions else {}
+        step_log = []
+        for st in steps_by_result.get(r.id, []):
+            inner = (st.details or {}).get("checks") or {}
+            step_log.append({"n": st.step_index, "action": st.action, "description": st.description, "status": st.status,
+                             "is_check": st.action.startswith(("assert_", "audit_")), "error": st.error[:300],
+                             "inner": {"total": inner.get("total", 0), "passed": inner.get("passed", 0), "failed": inner.get("failed", 0),
+                                       "warnings": inner.get("warnings", 0),
+                                       "issues": [i for i in inner.get("items", []) if i["status"] != "passed"][:15]} if inner else None})
+        human_rows.append({
+            "test_condition": (t.test_condition if t else "") or "Verify application behaviour",
+            "checks_total": r.checks_total, "checks_passed": r.checks_passed, "checks_failed": r.checks_failed,
+            "checks_not_run": r.checks_not_run, "check_failures": r.check_failures, "step_log": step_log,
+            "test_data": (snap.get("test_data") or {}), "preconditions": snap.get("preconditions") or [],
+            "test_id": r.test_key, "title": t.title if t else r.test_key, "category": t.category if t else "functional",
+            "priority": t.priority if t else "P2", "origin": t.origin if t else "", "status": r.status, "severity": r.severity,
+            "error_type": r.error_type, "error_message": r.error_message, "url": r.url, "target_url": t.target_url if t else "",
+            "risk": t.risk if t else "", "signature": r.failure_signature, "duration_ms": r.duration_ms, "audit": audit_of(r),
+            "reproduce": reproduce_steps(snap, r.failed_step_index), "expected": r.expected,
+            "ai": {"classification": a.classification, "hypothesis": a.root_cause_hypothesis, "confidence": a.confidence,
+                   "uncertain": a.is_uncertain, "provider": a.provider, "model": a.model} if a else None,
+        })
+    insights = build_insights(human_rows)
+    rows_by_key = {h["test_id"]: h for h in human_rows}
+    quality_metrics = _quality_metrics(human_rows)
+
+    failures = []
+    for r in finals:
+        if r.status not in ("FAILED", "BLOCKED"):
+            continue
+        t = tests.get(r.test_case_id)
+        evs = ev_by_result.get(r.id, [])
+        h = rows_by_key[r.test_key]
+        failures.append({
+            "test_condition": h["test_condition"], "checks_total": h["checks_total"], "checks_passed": h["checks_passed"],
+            "checks_failed": h["checks_failed"], "checks_not_run": h["checks_not_run"], "check_failures": h["check_failures"],
+            "area": insights_area_name(h["category"]), "category": h["category"], "priority": h["priority"],
+            "what_we_tested": h["expected"] or (t.expected_result if t else ""), "why_it_matters": h["risk"],
+            "plain_error": PLAIN_ERROR.get(r.error_type, ""), "reproduce": h["reproduce"], "audit": h["audit"],
+            "how_to_fix": fix_guidance(h["audit"], h["category"], r.error_type), "ai": h["ai"], "origin": h["origin"],
+            "test_id": r.test_key, "test_version": r.test_version, "title": t.title if t else r.test_key,
+            "status": r.status, "url": r.url, "target_url": t.target_url if t else "", "failed_step": r.failed_step,
+            "expected": r.expected, "actual": r.actual, "error_type": r.error_type, "error_message": r.error_message,
+            "severity": r.severity, "attempts": len([x for x in all_attempts if x.test_case_id == r.test_case_id]),
+            "console_errors": [c.get("text", "") for c in r.console_errors][:5],
+            "network_failures": [f"{n.get('method')} {n.get('url')} -> {n.get('status') or n.get('error', '')}"
+                                 for n in r.network_failures][:8],
+            "evidence": [{"id": e.id, "kind": e.kind, "step": e.step_index, "size_bytes": e.size_bytes,
+                          "download": f"/api/v1/evidence/{e.id}/download"} for e in evs],
+            "evidence_unavailable_reason": r.evidence_unavailable_reason,
+            "result_confidence": r.confidence,
+        })
+
+    root_causes = []
+    for r in finals:
+        a = per_failure.get(r.id)
+        if a:
+            root_causes.append({
+                "test_id": r.test_key, "classification": a.classification, "summary": a.summary,
+                "expected_vs_actual": a.expected_vs_actual, "hypothesis": a.root_cause_hypothesis,
+                "evidence_refs": a.evidence_refs, "confidence": a.confidence, "uncertain": a.is_uncertain,
+                "uncertainty_reason": (a.details or {}).get("uncertainty_reason", ""),
+                "source": {"provider": a.provider, "model": a.model, "prompt_version": a.prompt_version},
+            })
+
+    prev = previous_run(db, run)
+    regression = {"previous_run": prev.run_key if prev else None,
+                  "comparison": compare_runs(db, prev, run) if prev else None,
+                  "trend": run_trend(db, run.project_id)}
+
+    gens = {g.id: g for g in db.scalars(select(AIGeneration).where(AIGeneration.project_id == run.project_id))}
+    ai_audit_tests = []
+    for t in executed_tests:
+        g = gens.get(t.generation_id or "")
+        ai_audit_tests.append({"test_id": t.test_key, "version": t.current_version, "origin": t.origin,
+                               "ai_generated": t.origin == "ai_generated", "confidence": t.confidence,
+                               "inferred_items": t.inferred_items, "approved_by": t.approved_by,
+                               "approved_at": t.approved_at.isoformat() if t.approved_at else None,
+                               "generator": {"provider": g.provider, "model": g.model, "prompt_version": g.prompt_version}
+                               if g else None})
+    artifacts = [{"id": e.id, "kind": e.kind, "test_result_id": e.test_result_id, "size_bytes": e.size_bytes,
+                  "sha256": e.sha256, "download": f"/api/v1/evidence/{e.id}/download"} for e in evidence]
+
+    duration_ms = run.duration_ms or (int((run.finished_at - run.started_at).total_seconds() * 1000)
+                                      if run.finished_at and run.started_at else 0)
+    conditions: dict[str, dict] = {}
+    for h in human_rows:
+        c = conditions.setdefault(h["test_condition"], {"condition": h["test_condition"], "test_cases": 0, "passed_cases": 0,
+                                                        "failed_cases": 0, "other_cases": 0, "checks_total": 0, "checks_passed": 0,
+                                                        "checks_failed": 0, "cases": []})
+        c["test_cases"] += 1
+        key = {"PASSED": "passed_cases", "FAILED": "failed_cases"}.get(h["status"], "other_cases")
+        if h["status"] == "BLOCKED":
+            key = "failed_cases"
+        c[key] += 1
+        for k in ("checks_total", "checks_passed", "checks_failed"):
+            c[k] += h[k]
+        c["cases"].append({"test_id": h["test_id"], "title": h["title"], "status": h["status"], "checks_total": h["checks_total"],
+                           "checks_passed": h["checks_passed"], "checks_failed": h["checks_failed"],
+                           "failed_checks": [f["check"] for f in h["check_failures"]][:6]})
+    condition_list = sorted(conditions.values(), key=lambda c: (-c["failed_cases"], c["condition"]))
+    for c in condition_list:
+        c["status"] = "fail" if c["failed_cases"] else ("pass" if c["passed_cases"] else "not_run")
+    totals = {"test_conditions": len(condition_list), "test_cases": len(human_rows),
+              "checks_total": sum(h["checks_total"] for h in human_rows), "checks_passed": sum(h["checks_passed"] for h in human_rows),
+              "checks_failed": sum(h["checks_failed"] for h in human_rows), "checks_not_run": sum(h["checks_not_run"] for h in human_rows)}
+    execution_log = [{k: h[k] for k in ("test_id", "title", "test_condition", "priority", "status", "severity", "expected",
+                                        "test_data", "preconditions", "checks_total", "checks_passed", "checks_failed",
+                                        "checks_not_run", "step_log", "duration_ms", "origin")} for h in human_rows]
+    inventory = [{"test_id": h["test_id"], "title": h["title"], "area": insights_area_name(h["category"]),
+                  "test_condition": h["test_condition"], "checks": f"{h['checks_passed']}/{h['checks_total']}",
+                  "priority": h["priority"], "status": h["status"], "severity": h["severity"], "origin": h["origin"],
+                  "duration_ms": h["duration_ms"]} for h in human_rows]
+    data = {
+        "report_schema_version": REPORT_SCHEMA_VERSION,
+        "overview": {"quality_score": insights["score"], "verdict": insights["verdict"], "areas": insights["areas"],
+                     "test_maintenance": insights["test_maintenance"],
+                     "key_findings": insights["key_findings"], "pages_tested": sorted({h["url"] or h["target_url"] for h in human_rows
+                                                                                       if h["url"] or h["target_url"]})[:30]},
+        "quality_metrics": quality_metrics,
+        "test_inventory": inventory,
+        "test_conditions": condition_list,
+        "totals": totals,
+        "execution_log": execution_log,
+        "glossary": GLOSSARY,
+        "methodology": METHODOLOGY,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "notice": ("Sections under 'observed_facts' are recorded execution results and evidence. Sections under "
+                   "'ai_hypotheses' are AI- or rule-inferred interpretations with confidence scores; verify before acting."),
+        "executive_summary": {
+            "project": project.name, "application_tested": env.base_url if env else run.config.get("base_url", ""),
+            "environment": {"name": env.name if env else "", "base_url": env.base_url if env else "",
+                            "browser": run.config.get("browser", "chromium"),
+                            "viewport": run.config.get("viewport", "")},
+            "run_id": run.run_key, "trigger": run.trigger, "parent_run": run.config.get("parent_run_key"),
+            "started_at": run.started_at.isoformat() if run.started_at else None,
+            "finished_at": run.finished_at.isoformat() if run.finished_at else None,
+            "run_time_ms": duration_ms, "run_status": run.config.get("final_status", run.status), "overall_status": overall_status(run),
+        },
+        "coverage": {
+            "generated_tests": len(active_tests), "executed_tests": total,
+            "by_category": {c: {"generated": by_cat_gen.get(c, 0), "executed": by_cat_exec.get(c, 0)}
+                            for c in sorted(set(by_cat_gen) | set(by_cat_exec))},
+            "by_priority": {p: {"generated": by_pri_gen.get(p, 0), "executed": by_pri_exec.get(p, 0)}
+                            for p in ("P0", "P1", "P2", "P3")},
+        },
+        "result_summary": {
+            "total": total, "passed": status_count.get("PASSED", 0), "failed": status_count.get("FAILED", 0),
+            "blocked": status_count.get("BLOCKED", 0), "skipped": status_count.get("SKIPPED", 0),
+            "passed_pct": _pct(status_count.get("PASSED", 0), total), "failed_pct": _pct(status_count.get("FAILED", 0), total),
+            "blocked_pct": _pct(status_count.get("BLOCKED", 0), total), "skipped_pct": _pct(status_count.get("SKIPPED", 0), total),
+            "error_pct": _pct(status_count.get("FAILED", 0) + status_count.get("BLOCKED", 0), total),
+            "errors_by_type": dict(errors_by_type), "retried_attempts": len(all_attempts) - total,
+        },
+        "observed_facts": {
+            "failures": failures,
+            "severity_distribution": {s: sum(1 for f in failures if f["severity"] == s)
+                                      for s in ("Critical", "High", "Medium", "Low")},
+            "affected_urls": sorted({f["url"] or f["target_url"] for f in failures if f["url"] or f["target_url"]}),
+        },
+        "ai_hypotheses": {
+            "label": "AI-inferred — not verified facts",
+            "root_cause_analysis": root_causes,
+            "run_assessment": run_analysis.summary if run_analysis else "",
+            "run_assessment_source": {"provider": run_analysis.provider, "model": run_analysis.model,
+                                      "prompt_version": run_analysis.prompt_version} if run_analysis else None,
+            "failure_clusters": (run_analysis.details or {}).get("clusters", []) if run_analysis else [],
+            "missing_coverage": (run_analysis.details or {}).get("missing_coverage", []) if run_analysis else [],
+            "uncertain_conclusions": (run_analysis.details or {}).get("uncertain_conclusions", []) if run_analysis else [],
+        },
+        "recommendations": {"developer": _group_recs(recs, "developer"), "qa": _group_recs(recs, "qa")},
+        "regression_history": regression,
+        "artifacts": artifacts,
+        "ai_audit": {
+            "tests": ai_audit_tests,
+            "ai_generated_test_count": sum(1 for t in ai_audit_tests if t["ai_generated"]),
+            "rule_generated_test_count": sum(1 for t in ai_audit_tests if t["origin"] == "heuristic"),
+            "human_or_imported_test_count": sum(1 for t in ai_audit_tests if t["origin"] in ("manual", "imported", "api_spec")),
+            "ai_inferred_conclusions": [{"test_id": rc["test_id"], "classification": rc["classification"],
+                                         "provider": rc["source"]["provider"], "model": rc["source"]["model"]}
+                                        for rc in root_causes],
+            "note": "Classifications, hypotheses and recommendations are inferred; execution results are observed.",
+        },
+    }
+    # Report keys are platform-defined (e.g. the 'session' test category), so only values are scrubbed.
+    return redact_obj(data, mask_keys=False)
+
+
+GLOSSARY = [
+    ("Test condition", "What is being verified, e.g. “Verify email format validation”. Several test cases usually cover one condition."),
+    ("Test case", "A specific scenario with input data, steps and an expected result, e.g. “Invalid email: ali@ → shows ‘Invalid email format’”."),
+    ("Check", "A single verification performed inside a test case (a message is shown, a URL is correct, no errors occurred, "
+              "an accessibility rule passes…). A test case fails if any of its checks fail; all checks are still evaluated."),
+    ("Passed", "The test ran and the application behaved as expected."),
+    ("Failed", "The test ran and the application did not behave as expected — a defect or a quality issue."),
+    ("Blocked", "The test could not run to completion (e.g. login failed, environment unreachable, outside the approved scope)."),
+    ("Skipped", "The test was intentionally not run (cancelled run, or a destructive test that is disabled by default)."),
+    ("Severity", "Impact of a failure: Critical (release blocker), High (fix before release), Medium (fix soon), Low (minor)."),
+    ("Priority (P0–P3)", "Importance of the tested behaviour: P0 business-critical … P3 nice-to-have."),
+    ("Quality audit", "An automated industry-standard check (WCAG accessibility via axe-core, performance budget, SEO, "
+                      "security headers, links, images, layout)."),
+    ("Confidence", "How sure the platform is about a label or AI conclusion (0–100%). Low confidence = verify manually."),
+    ("Inferred", "An expectation the AI assumed but could not observe directly; verify against requirements."),
+    ("AI-inferred", "Content written by the AI analysis. Observed facts (results, evidence) are always shown separately."),
+]
+METHODOLOGY = [
+    "Discovery: an isolated browser crawled the application within the approved domain allowlist, recorded pages, "
+    "interactive elements, forms and validation, and safely clicked non-destructive controls to learn dynamic behaviour "
+    "(menus, dialogs, filters, carts).",
+    "Test design: tests were generated by rules (standard audits and observed behaviour) and by AI, validated against the "
+    "discovered application map, de-duplicated and approved by a person before execution.",
+    "Execution: every test ran in a fresh, isolated browser session. Failures captured screenshots, DOM snapshots, "
+    "console and network logs and (where safe) Playwright traces. Transient failures were retried; all attempts are kept.",
+    "Analysis: failures were classified by rules and explained by an AI model. AI conclusions are labelled and never "
+    "modify the recorded results.",
+]
+
+
+def insights_area_name(category: str) -> str:
+    key = area_of(category)
+    return next(name for k, name, _, _ in AREAS if k == key)
+
+
+def _quality_metrics(rows: list[dict]) -> dict:
+    """Collect audit measurements (passed or failed) into per-area tables."""
+    out: dict[str, list] = {"accessibility": [], "performance": [], "security": [], "seo": [], "links": [], "layout": []}
+    for h in rows:
+        d = h.get("audit") or {}
+        t = d.get("type")
+        page = h.get("url") or h.get("target_url")
+        if t == "accessibility":
+            out["accessibility"].append({"page": page, "counts": d.get("counts", {}), "violations": [
+                {"id": v["id"], "impact": v["impact"], "help": v["help"], "count": v["count"], "wcag": ", ".join(v.get("tags", [])[:3]),
+                 "example": (v.get("samples") or [{}])[0].get("target", ""), "url": v.get("helpUrl", "")} for v in d.get("violations", [])]})
+        elif t == "performance":
+            out["performance"].append({"page": page, "metrics": d.get("metrics", {}), "budget": d.get("budget", {}),
+                                       "over_budget": d.get("over_budget", [])})
+        elif t == "security":
+            out["security"].append({"page": page, "headers": d.get("headers", {}), "required": d.get("required_issues", []),
+                                    "recommendations": d.get("recommendations", [])})
+        elif t == "seo":
+            out["seo"].append({"page": page, "info": d.get("page", {}), "required": d.get("required_issues", []),
+                               "recommendations": d.get("recommendations", [])})
+        elif t == "links":
+            out["links"].append({"page": page, "total": d.get("total_links"), "checked": d.get("checked"),
+                                 "broken": d.get("broken", []), "malformed": d.get("malformed", []),
+                                 "missing_anchors": d.get("missing_anchors", [])})
+        elif t == "layout":
+            out["layout"].append({"test": h["title"], "viewport": d.get("viewport_width"), "content_width": d.get("content_width"),
+                                  "ok": h["status"] == "PASSED"})
+    return out
+
+
+def _thumbs(data: dict) -> dict[str, str]:
+    """Inline failure screenshots (base64) for the PDF."""
+    storage = get_storage()
+    out: dict[str, str] = {}
+    for f in data["observed_facts"]["failures"][:40]:
+        shot = next((e for e in f["evidence"] if e["kind"] == "screenshot"), None)
+        if not shot:
+            continue
+        try:
+            from app.db.session import SessionLocal
+
+            with SessionLocal() as db:
+                art = db.get(EvidenceArtifact, shot["id"])
+                if art and art.size_bytes < 4_000_000:
+                    out[f["test_id"]] = "data:image/png;base64," + base64.b64encode(storage.get(art.object_key)).decode()
+        except Exception as exc:
+            logger.warning("thumbnail load failed: %s", exc)
+    return out
+
+
+def _fmt_dt(value: str | None) -> str:
+    if not value:
+        return "—"
+    try:
+        return datetime.fromisoformat(value).strftime("%Y-%m-%d %H:%M:%S UTC")
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def render_html(data: dict, *, include_images: bool = True) -> str:
+    env = Environment(loader=FileSystemLoader(str(TEMPLATES)), autoescape=select_autoescape(["html"]))
+    env.filters["dt"] = _fmt_dt
+    tpl = env.get_template("report.html")
+    return tpl.render(r=data, thumbs=_thumbs(data) if include_images else {}, json=json)
+
+
+async def _html_to_pdf(html: str, footer_label: str = "") -> bytes:
+    from playwright.async_api import async_playwright
+
+    async with async_playwright() as pw:
+        browser = await pw.chromium.launch(headless=True, args=["--disable-dev-shm-usage"])
+        try:
+            ctx = await browser.new_context(java_script_enabled=False, offline=True)
+            page = await ctx.new_page()
+            await page.set_content(html, wait_until="load")
+            return await page.pdf(format="A4", print_background=True,
+                                  margin={"top": "14mm", "bottom": "14mm", "left": "12mm", "right": "12mm"},
+                                  display_header_footer=True, header_template="<div></div>",
+                                  footer_template='<div style="font-size:7.5px;width:100%;padding:0 12mm;color:#777;display:flex;'
+                                                  'justify-content:space-between;font-family:Helvetica,Arial,sans-serif">'
+                                                  f'<span>Confidential · {footer_label}</span>'
+                                                  '<span>Page <span class="pageNumber"></span> / <span class="totalPages"></span></span></div>')
+        finally:
+            await browser.close()
+
+
+def render_pdf(data: dict) -> bytes:
+    import html as _html
+
+    es = data.get("executive_summary", {})
+    label = _html.escape(f"{es.get('project', '')} · QA report {es.get('run_id', '')}")
+    return asyncio.run(_html_to_pdf(render_html(data), label))

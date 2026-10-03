@@ -1,0 +1,772 @@
+"""Rule-based test generator.
+
+Produces structured tests directly from the Application Map following the coverage
+strategy of spec §7. Used as a deterministic coverage baseline alongside the LLM and
+as the fallback when no LLM is configured or the provider is unavailable.
+Every test it produces references only observed elements (no inference) unless marked.
+"""
+from __future__ import annotations
+
+import re
+from typing import Any
+
+HEURISTIC_VERSION = "hg-1.1"
+
+
+def _primary_and_fallbacks(el: dict) -> tuple[dict, list[dict]]:
+    locs = [dict(l) for l in el.get("locators", [])]
+    for l in locs:
+        l["element_ref"] = el["element_key"]
+        l.pop("attr", None)
+    semantic = [l for l in locs if l["strategy"] not in ("css", "xpath")]
+    structural = [l for l in locs if l["strategy"] in ("css", "xpath")]
+    # Shared visible names (e.g. the same phone number on a tel: and a WhatsApp link) need a unique locator first.
+    ordered = (structural + semantic) if el.get("ambiguous_name") else (semantic + structural)
+    if not ordered:
+        ordered = [{"strategy": "css", "value": el.get("css") or "body", "element_ref": el["element_key"]}]
+    return ordered[0], ordered[1:4]
+
+
+def _step(action: str, description: str, el: dict | None = None, value: str | None = None, locator: dict | None = None,
+          **extra) -> dict:
+    s: dict[str, Any] = {"action": action, "description": description}
+    if el is not None:
+        s["locator"], s["fallback_locators"] = _primary_and_fallbacks(el)
+    elif locator is not None:
+        s["locator"] = dict(locator)
+    if value is not None:
+        s["value"] = value
+    s.update(extra)
+    return s
+
+
+def route_template(route: str) -> str:
+    path = route.split("?")[0]
+    return re.sub(r"/(\d+|[0-9a-f]{8}-[0-9a-f-]{27,}|[0-9a-f]{24})(?=/|$)", "/{id}", path)
+
+
+def _exact_route_regex(route: str) -> str:
+    """assert_url value (regex form) matching exactly this path, e.g. '/' must not match '/products'."""
+    path = re.escape(route.split("?")[0].rstrip("/"))
+    return f"/^https?://[^/]+{path}/?([?#].*)?$/"
+
+
+def _name(el: dict) -> str:
+    return el.get("label") or el.get("accessible_name") or el.get("placeholder") or el.get("field_name") or el["element_key"]
+
+
+def _valid_value(el: dict, *, login: bool = False, search_term: str = "test") -> str:
+    t = (el.get("input_type") or "").lower()
+    name = (el.get("field_name", "") + " " + _name(el)).lower()
+    v = el.get("validation", {})
+    minl = int(v.get("minlength") or 0)
+    maxl = int(v.get("maxlength") or 0) or 1000
+    if login:
+        if t == "password":
+            return "{{credential.password}}"
+        return "{{credential.username}}"
+    if t == "email" or "email" in name:
+        return "{{unique.email}}"
+    if t == "password":
+        return "QaTest!2345Aa"[: max(maxl, 8)] if minl <= 13 else "Qa!" + "a" * minl
+    if t == "search" or re.search(r"\b(q|query|search)\b", name):
+        return search_term
+    if t in ("tel",) or "phone" in name:
+        return "5551234567"
+    if t == "number":
+        mn = v.get("min")
+        return str(mn) if mn not in (None, "") else "1"
+    if t == "url":
+        return "https://example.com"
+    if t == "date":
+        return "2030-01-15"
+    if "card" in name:
+        return "4111111111111111"
+    if "zip" in name or "postal" in name:
+        return "10001"
+    if "name" in name:
+        val = "QA Tester"
+    elif el.get("tag") == "textarea":
+        val = "Automated QA test message."
+    else:
+        val = "QA test value"
+    if len(val) < minl:
+        val = val + "x" * (minl - len(val))
+    return val[:maxl]
+
+
+class _Builder:
+    def __init__(self, app_map: dict, has_credentials: bool) -> None:
+        self.map = app_map
+        self.pages = app_map.get("pages", [])
+        self.has_credentials = has_credentials
+        self.tests: list[dict] = []
+        self.login_page = next((p for p in self.pages if "login" in p["page_kinds"]), None)
+        self.protected = [p for p in self.pages if p.get("requires_auth")]
+        # One representative page per route template (/products/1, /products/2 -> /products/{id}).
+        seen_tpl: set[str] = set()
+        self.representative: list[dict] = []
+        for p in self.pages:
+            tpl = route_template(p["route"])
+            if tpl not in seen_tpl:
+                seen_tpl.add(tpl)
+                self.representative.append(p)
+
+    def add(self, **t: Any) -> None:
+        t.setdefault("preconditions", [])
+        t.setdefault("test_data", {})
+        t.setdefault("tags", [])
+        t.setdefault("inferred_items", [])
+        t.setdefault("requires_auth", False)
+        t.setdefault("is_destructive", False)
+        src = t.setdefault("source", {"type": "discovered"})
+        src.setdefault("type", "discovered")
+        self.tests.append(t)
+
+    def elements(self, page: dict, **filters) -> list[dict]:
+        out = []
+        for e in page.get("elements", []):
+            if all(e.get(k) == v for k, v in filters.items()):
+                out.append(e)
+        return out
+
+    def form_fields(self, page: dict, form: dict) -> list[dict]:
+        keys = set(form.get("fields", []))
+        return [e for e in page["elements"] if e["element_key"] in keys and e.get("visible", True) and not e.get("disabled")]
+
+    def submit_el(self, page: dict, form: dict) -> dict | None:
+        k = form.get("submit_element_key")
+        return next((e for e in page["elements"] if e["element_key"] == k), None)
+
+    # ---------------------------------------------------------------------------------
+    def smoke(self) -> None:
+        for p in self.representative:
+            if (p.get("status_code") or 200) >= 400:
+                continue  # an error page reached through a broken link; reported by the links audit
+            title = re.split(r"\s[|\-–—]\s", p.get("title") or "")[0].strip()
+            steps = [_step("goto", f"Open {p['route']}", value=p["route"]), _step("assert_http_ok", "Page loads without HTTP errors")]
+            if title:
+                steps.append(_step("assert_title", f"Title contains '{title}'", value=title))
+            steps.append(_step("assert_no_console_errors", "No JavaScript errors in the console"))
+            important = {"home", "login", "checkout", "dashboard"} & set(p["page_kinds"])
+            self.add(title=f"Page '{title or p['route']}' loads without errors", category="navigation",
+                     priority="P1" if important else "P2", steps=steps,
+                     expected_result="Page responds without HTTP errors, shows the expected title and logs no console errors.",
+                     target_url=p["route"], risk="Users cannot reach or use this page.", requires_auth=p.get("requires_auth", False),
+                     source={"type": "discovered", "page_refs": [p["page_key"]]}, confidence=0.9, tags=["smoke"])
+
+    def navigation(self) -> None:
+        home = next((p for p in self.pages if "home" in p["page_kinds"]), self.pages[0] if self.pages else None)
+        if not home:
+            return
+        by_route = {p["route"]: p for p in self.pages}
+        seen = set()
+        links = [e for e in home["elements"] if e["element_type"] == "link" and e.get("href") and not e.get("is_logout")]
+        for el in links:
+            route = re.sub(r"^https?://[^/]+", "", el["href"]) or "/"
+            dest = by_route.get(route)
+            if not dest or route == home["route"] or route in seen or dest.get("requires_auth"):
+                continue
+            seen.add(route)
+            self.add(title=f"Navigate from '{home['route']}' to '{route}' via '{_name(el)}'", category="navigation", priority="P2",
+                     steps=[_step("goto", "Open start page", value=home["route"]),
+                            _step("click", f"Click '{_name(el)}'", el),
+                            _step("assert_url", f"URL contains {route}", value=route),
+                            _step("assert_http_ok", "Destination loads without HTTP errors")],
+                     expected_result=f"The user lands on {route} without errors.", target_url=home["route"],
+                     risk="Broken navigation prevents users from reaching key content.",
+                     source={"type": "discovered", "page_refs": [home["page_key"], dest["page_key"]], "element_refs": [el["element_key"]]},
+                     confidence=0.85)
+            if len(seen) == 1:
+                self.add(title=f"Browser back/forward between '{home['route']}' and '{route}'", category="navigation", priority="P3",
+                         steps=[_step("goto", "Open start page", value=home["route"]),
+                                _step("click", f"Click '{_name(el)}'", el),
+                                _step("assert_url", "Arrived at destination", value=route),
+                                _step("go_back", "Press browser Back"),
+                                _step("assert_url", "Returned to start page", value=_exact_route_regex(home["route"])),
+                                _step("go_forward", "Press browser Forward"),
+                                _step("assert_url", "Destination shown again", value=route)],
+                         expected_result="Back and forward browser navigation restore the correct pages.", target_url=home["route"],
+                         risk="History handling issues confuse users and may lose state.",
+                         source={"type": "discovered", "page_refs": [home["page_key"], dest["page_key"]], "element_refs": [el["element_key"]]},
+                         confidence=0.8)
+            if len(seen) >= 6:
+                break
+
+    def forms(self) -> None:
+        for p in self.representative:
+            for form in p.get("forms", []):
+                fields = self.form_fields(p, form)
+                submit = self.submit_el(p, form)
+                if not fields:
+                    continue
+                is_login = form.get("has_password") and form.get("password_fields", 0) == 1 and "login" in p["page_kinds"]
+                destructive = bool(form.get("is_destructive"))
+                named = next((k for k in ("registration", "search", "contact", "profile", "checkout", "cart", "crud")
+                              if k in p["page_kinds"]), "")
+                label = "login" if is_login else (named if named in ("registration", "search") else
+                                                  (f"{named} form" if named else f"form {form['form_key']}"))
+                src = {"type": "discovered", "page_refs": [p["page_key"]],
+                       "element_refs": [f["element_key"] for f in fields] + ([submit["element_key"]] if submit else [])}
+                auth = p.get("requires_auth", False)
+                required = [f for f in fields if f.get("validation", {}).get("required")]
+                search_term = self._search_term()
+                if is_login:
+                    self._login_tests(p, fields, submit, src)
+                    continue
+                if "search" in p["page_kinds"] and len(fields) <= 2 and not form.get("has_password"):
+                    self._search_tests(p, fields, submit, src, search_term)
+                    continue
+                # Happy path
+                if submit:
+                    steps = [_step("goto", f"Open {p['route']}", value=p["route"])]
+                    for f in fields:
+                        steps += self._fill_valid(f)
+                    steps += [_step("click", f"Submit the {label}", submit), _step("assert_http_ok", "No HTTP/server errors after submit"),
+                              _step("assert_no_console_errors", "No JavaScript errors after submit")]
+                    self.add(title=f"Submit {label} on {p['route']} with valid data", category="functional",
+                             priority="P0" if label == "registration" else ("P1" if not destructive else "P1"),
+                             steps=steps, requires_auth=auth, is_destructive=destructive, source=src,
+                             expected_result="Submission is accepted without server or script errors (exact success message not observed during discovery).",
+                             target_url=p["route"], risk=f"Users cannot complete the {label}.", confidence=0.6,
+                             inferred_items=["Exact success confirmation text was not observable without submitting the form"],
+                             test_data={"note": "unique values per execution prevent collisions between parallel runs"})
+                    # Duplicate / repeated submission
+                    if not destructive:
+                        self.add(title=f"Repeated submission of {label} on {p['route']} is handled", category="negative", priority="P2",
+                                 steps=steps[:-2] + [_step("goto", "Re-open the form", value=p["route"])] + [
+                                     s for f in fields for s in self._fill_valid(f)] + [
+                                     _step("click", "Submit again with the same data", submit),
+                                     _step("assert_http_ok", "Server does not error on duplicate submission")],
+                                 requires_auth=auth, source=src, target_url=p["route"], tags=["duplicate"],
+                                 expected_result="A duplicate submission is either accepted idempotently or rejected with a clear message; no server error.",
+                                 risk="Duplicate records or server errors on double-submit.", confidence=0.5,
+                                 inferred_items=["Expected handling of duplicates is not specified; asserting absence of server errors only"])
+                # Required fields empty
+                if required and submit:
+                    first = required[0]
+                    self.add(title=f"Required field validation on {p['route']} ({label})", category="validation", priority="P1",
+                             steps=[_step("goto", f"Open {p['route']}", value=p["route"])] +
+                                   [_step("clear", f"Clear '{_name(f)}'", f) for f in required
+                                    if f["element_type"] in ("input", "textarea") and f.get("input_type") not in ("checkbox", "radio", "file")] +
+                                   [_step("click", "Submit with required fields empty", submit),
+                                    _step("assert_validation_message", f"'{_name(first)}' reports it is required", first)],
+                             requires_auth=auth, source=src, target_url=p["route"],
+                             expected_result=f"The form is not submitted and '{_name(first)}' shows a required-field message.",
+                             risk="Incomplete data can be submitted.", confidence=0.85)
+                elif submit and form.get("novalidate"):
+                    self.add(title=f"Empty submission of {label} on {p['route']} shows an error", category="validation", priority="P1",
+                             steps=[_step("goto", f"Open {p['route']}", value=p["route"])] +
+                                   [_step("clear", f"Clear '{_name(f)}'", f) for f in fields
+                                    if f["element_type"] in ("input", "textarea") and f.get("input_type") not in ("checkbox", "radio", "file")] +
+                                   [_step("click", "Submit with all fields empty", submit),
+                                    _step("assert_validation_message", "An error message is displayed", fields[0])],
+                             requires_auth=auth, source=src, target_url=p["route"],
+                             expected_result="An error message is shown and nothing is submitted.", risk="Incomplete data accepted.",
+                             confidence=0.7)
+                for f in fields:
+                    self._field_tests(p, form, f, fields, submit, src, auth, label)
+
+    def standalone_controls(self) -> None:
+        """Inputs outside any <form> (e.g. quantity pickers, filters) still get field-level tests."""
+        for p in self.representative:
+            loose = [e for e in p.get("elements", []) if not e.get("form_key") and e.get("visible", True)
+                     and e["element_type"] in ("input", "textarea", "dropdown", "checkbox")
+                     and e.get("input_type") not in ("search", "hidden")]
+            if not loose:
+                continue
+            pseudo = {"form_key": "", "fields": [e["element_key"] for e in loose]}
+            src = {"type": "discovered", "page_refs": [p["page_key"]], "element_refs": pseudo["fields"]}
+            for f in loose:
+                self._field_tests(p, pseudo, f, loose, None, src, p.get("requires_auth", False), "page controls")
+
+    def _fill_valid(self, f: dict, *, login: bool = False) -> list[dict]:
+        t = f.get("input_type")
+        if f["element_type"] == "checkbox":
+            return [_step("check", f"Check '{_name(f)}'", f)] if f.get("validation", {}).get("required") else []
+        if f["element_type"] == "radio":
+            return [_step("check", f"Select '{_name(f)}'", f)]
+        if f["element_type"] == "dropdown":
+            opts = [o for o in f.get("options", []) if o.get("value")]
+            return [_step("select_option", f"Choose '{opts[-1]['label']}' in '{_name(f)}'", f, opts[-1]["value"])] if opts else []
+        if t == "file" or f["element_type"] == "file_upload":
+            return [_step("upload_file", f"Attach a sample file to '{_name(f)}'", f, "sample.txt")]
+        return [_step("fill", f"Enter a valid value in '{_name(f)}'", f, _valid_value(f, login=login, search_term=self._search_term()))]
+
+    def _field_tests(self, p, form, f, fields, submit, src, auth, label) -> None:
+        v = f.get("validation", {})
+        t = f.get("input_type")
+        name = _name(f)
+        fsrc = {**src, "element_refs": [f["element_key"]]}
+        if t == "email" and submit:
+            self.add(title=f"Invalid email format rejected in '{name}' ({p['route']})", category="validation", priority="P1",
+                     steps=[_step("goto", f"Open {p['route']}", value=p["route"]),
+                            _step("fill", f"Enter an invalid email in '{name}'", f, "not-an-email"),
+                            _step("click", "Submit", submit),
+                            _step("assert_validation_message", f"'{name}' reports an invalid email", f)],
+                     requires_auth=auth, source=fsrc, target_url=p["route"],
+                     expected_result="The email is rejected with a validation message.", risk="Invalid contact data stored.",
+                     confidence=0.85, test_data={"invalid_email": "not-an-email"})
+        if v.get("maxlength") and f["element_type"] in ("input", "textarea") and t not in ("number", "date"):
+            n = int(v["maxlength"])
+            if 0 < n <= 5000:
+                self.add(title=f"'{name}' enforces max length {n} ({p['route']})", category="boundary", priority="P2",
+                         steps=[_step("goto", f"Open {p['route']}", value=p["route"]),
+                                _step("fill", f"Enter {n + 1} characters in '{name}'", f, "{{repeat:a:%d}}" % (n + 1)),
+                                _step("assert_value", f"Only {n} characters are kept", f, "{{repeat:a:%d}}" % n)],
+                         requires_auth=auth, source=fsrc, target_url=p["route"],
+                         expected_result=f"The field keeps at most {n} characters.", risk="Oversized input may break storage or layout.",
+                         confidence=0.85, test_data={"length": n + 1})
+                self.add(title=f"'{name}' accepts exactly {n} characters ({p['route']})", category="boundary", priority="P3",
+                         steps=[_step("goto", f"Open {p['route']}", value=p["route"]),
+                                _step("fill", f"Enter {n} characters in '{name}'", f, "{{repeat:a:%d}}" % n),
+                                _step("assert_value", f"All {n} characters are kept", f, "{{repeat:a:%d}}" % n)],
+                         requires_auth=auth, source=fsrc, target_url=p["route"],
+                         expected_result=f"A value of exactly {n} characters is accepted.", risk="Valid boundary input rejected.",
+                         confidence=0.85, test_data={"length": n})
+        if v.get("minlength") and submit and t != "number":
+            n = int(v["minlength"])
+            if n > 1:
+                self.add(title=f"'{name}' rejects values shorter than {n} characters ({p['route']})", category="boundary", priority="P2",
+                         steps=[_step("goto", f"Open {p['route']}", value=p["route"])] +
+                               [s for o in fields if o is not f for s in self._fill_valid(o)] +
+                               [_step("fill", f"Enter {n - 1} characters in '{name}'", f, "{{repeat:a:%d}}" % (n - 1)),
+                                _step("click", "Submit", submit),
+                                _step("assert_validation_message", f"'{name}' reports it is too short", f)],
+                         requires_auth=auth, source=fsrc, target_url=p["route"],
+                         expected_result=f"Values shorter than {n} characters are rejected.", risk="Weak or invalid values accepted.",
+                         confidence=0.75, test_data={"length": n - 1})
+        if t == "number" and (v.get("max") or v.get("min")) and submit:
+            for bound, delta, word in ((v.get("max"), 1, "above maximum"), (v.get("min"), -1, "below minimum")):
+                if bound in (None, ""):
+                    continue
+                try:
+                    val = str(int(float(bound)) + delta)
+                except ValueError:
+                    continue
+                self.add(title=f"'{name}' rejects value {word} ({val}) on {p['route']}", category="boundary", priority="P2",
+                         steps=[_step("goto", f"Open {p['route']}", value=p["route"]),
+                                _step("fill", f"Enter {val} in '{name}'", f, val),
+                                _step("click", "Submit", submit),
+                                _step("assert_validation_message", "Out-of-range value is rejected", f)],
+                         requires_auth=auth, source=fsrc, target_url=p["route"],
+                         expected_result=f"The value {val} is rejected.", risk="Out-of-range numbers accepted.", confidence=0.75)
+        if t == "number" and not v.get("min") and v.get("max"):
+            # Observed: max present but no min -> lower bound unvalidated (common defect, e.g. quantity 0).
+            self.add(title=f"'{name}' lower bound is enforced ({p['route']})", category="boundary", priority="P2",
+                     steps=[_step("goto", f"Open {p['route']}", value=p["route"]),
+                            _step("fill", f"Enter 0 in '{name}'", f, "0"),
+                            _step("assert_validation_message", "Zero is rejected", f)],
+                     requires_auth=auth, source={**fsrc, "type": "inferred"}, target_url=p["route"],
+                     expected_result="A value of 0 is rejected because the field declares a maximum but no minimum.",
+                     risk="Invalid quantities (0 or negative) may be accepted.", confidence=0.5,
+                     inferred_items=["Assumes the valid range starts at 1 (only max is declared in markup)"])
+        if f["element_type"] == "checkbox" and not v.get("required"):
+            self.add(title=f"Optional checkbox '{name}' can be toggled ({p['route']})", category="functional", priority="P3",
+                     steps=[_step("goto", f"Open {p['route']}", value=p["route"]), _step("check", f"Check '{name}'", f),
+                            _step("assert_checked", f"'{name}' is checked", f)],
+                     requires_auth=auth, source=fsrc, target_url=p["route"], expected_result="The checkbox can be selected.",
+                     risk="Preference cannot be set.", confidence=0.85)
+        if f["element_type"] == "dropdown" and len([o for o in f.get("options", []) if o.get("value")]) > 1:
+            opt = [o for o in f["options"] if o.get("value")][-1]
+            self.add(title=f"Dropdown '{name}' option '{opt['label']}' can be selected ({p['route']})", category="functional",
+                     priority="P3", steps=[_step("goto", f"Open {p['route']}", value=p["route"]),
+                                           _step("select_option", f"Select '{opt['label']}'", f, opt["value"]),
+                                           _step("assert_value", "Selection is applied", f, opt["value"])],
+                     requires_auth=auth, source=fsrc, target_url=p["route"], expected_result="The option is selected.",
+                     risk="Users cannot choose this option.", confidence=0.85)
+
+    def _login_tests(self, p, fields, submit, src) -> None:
+        user = next((f for f in fields if f.get("input_type") != "password"), None)
+        pwd = next((f for f in fields if f.get("input_type") == "password"), None)
+        if not (user and pwd and submit):
+            return
+        route = p["route"]
+        if self.has_credentials:
+            self.add(title="Login with valid credentials", category="authentication", priority="P0",
+                     steps=[_step("goto", "Open login page", value=route),
+                            _step("fill", "Enter the configured username", user, "{{credential.username}}"),
+                            _step("fill", "Enter the configured password", pwd, "{{credential.password}}"),
+                            _step("click", "Submit login", submit),
+                            _step("assert_not_text", "No login error shown", value="/invalid|incorrect|wrong password/"),
+                            _step("assert_hidden", "Login form is no longer displayed", pwd)],
+                     source=src, target_url=route, expected_result="The user is signed in and leaves the login form.",
+                     risk="Users cannot sign in.", confidence=0.85, preconditions=["A valid test account is configured"])
+        self.add(title="Login rejected with wrong password", category="negative", priority="P1",
+                 steps=[_step("goto", "Open login page", value=route),
+                        _step("fill", "Enter a username", user, "{{credential.username}}" if self.has_credentials else "qa-nonexistent@example.com"),
+                        _step("fill", "Enter a wrong password", pwd, "Wrong-Password-123!"),
+                        _step("click", "Submit login", submit),
+                        _step("assert_visible", "Password field still displayed (not signed in)", pwd)],
+                 source=src, target_url=route, expected_result="Sign-in is refused and the login form remains, ideally with an error message.",
+                 risk="Unauthorized access with invalid credentials.", confidence=0.8)
+        self.add(title="Login form requires both fields", category="validation", priority="P1",
+                 steps=[_step("goto", "Open login page", value=route), _step("click", "Submit empty login form", submit),
+                        _step("assert_validation_message", "Username field reports it is required", user)],
+                 source=src, target_url=route, expected_result="Empty credentials are rejected with a validation message.",
+                 risk="Confusing or broken login validation.", confidence=0.8)
+
+    def _search_term(self) -> str:
+        for p in self.pages:
+            for h in p.get("headings", []):
+                words = [w for w in re.findall(r"[A-Za-z]{4,}", h["text"]) if w.lower() not in
+                         {"welcome", "about", "products", "search", "contact", "login", "home", "dashboard", "your", "with"}]
+                if words and "catalog" in p["page_kinds"] and p["route"] != "/":
+                    return words[0]
+        return "test"
+
+    def _search_tests(self, p, fields, submit, src, term) -> None:
+        box = fields[0]
+        route = p["route"]
+
+        def run(value: str) -> list[dict]:
+            steps = [_step("goto", "Open search", value=route), _step("fill", f"Search for '{value[:40]}'", box, value)]
+            steps.append(_step("click", "Submit search", submit) if submit else _step("press", "Press Enter", box, "Enter"))
+            return steps
+
+        self.add(title=f"Search returns results for an existing term ('{term}')", category="functional", priority="P1",
+                 steps=run(term) + [_step("assert_http_ok", "No server error"), _step("assert_text", f"Results mention '{term}'", value=term)],
+                 source=src, target_url=route, expected_result=f"Results containing '{term}' are displayed.",
+                 risk="Users cannot find products/content.", confidence=0.7 if term != "test" else 0.5,
+                 inferred_items=[] if term != "test" else ["Search term not derived from observed content"])
+        self.add(title="Search with no matches shows an empty state", category="negative", priority="P2",
+                 steps=run("zzqxnomatch") + [_step("assert_http_ok", "No server error"),
+                                             _step("assert_not_text", "No stack trace or exception shown", value="/traceback|exception|stack trace/")],
+                 source=src, target_url=route, expected_result="An empty-results message is shown without errors.",
+                 risk="Confusing empty state or crash.", confidence=0.75)
+        self.add(title="Search handles special characters (quote)", category="negative", priority="P1",
+                 steps=run("it's \"quoted\"") + [_step("assert_http_ok", "No server error for special characters")],
+                 source=src, target_url=route, expected_result="Special characters are handled safely without server errors.",
+                 risk="Injection-style input causes crashes or data exposure.", confidence=0.8)
+        self.add(title="Search input with script tag is rendered inert", category="security", priority="P1",
+                 steps=run("<script>window.__qa_xss=1</script>") + [_step("assert_http_ok", "No server error"),
+                                                                    _step("assert_no_console_errors", "No script errors")],
+                 source=src, target_url=route, expected_result="Input is escaped and not executed.",
+                 risk="Reflected XSS vulnerability.", confidence=0.6,
+                 inferred_items=["Script execution is inferred from console errors only"])
+        self.add(title="Empty search is handled", category="validation", priority="P3",
+                 steps=run("") + [_step("assert_http_ok", "No server error on empty search")],
+                 source=src, target_url=route, expected_result="Empty search is ignored or prompts for input without errors.",
+                 risk="Crash on empty input.", confidence=0.8)
+
+    def auth_scope(self) -> None:
+        if not self.login_page:
+            return
+        login_route = self.login_page["route"]
+        for p in self.protected[:4]:
+            if "login" in p["page_kinds"]:
+                continue
+            self.add(title=f"Protected page {p['route']} redirects anonymous users to login", category="security", priority="P1",
+                     steps=[_step("goto", f"Open {p['route']} without signing in", value=p["route"]),
+                            _step("assert_url", "Redirected to the login page", value=login_route.split("?")[0])],
+                     source={"type": "discovered", "page_refs": [p["page_key"], self.login_page["page_key"]]}, target_url=p["route"],
+                     expected_result="Anonymous users cannot view the page and are sent to login.",
+                     risk="Unauthorized access to authenticated content.", confidence=0.8)
+        logout_page = next((p for p in self.protected if p.get("has_logout")), None)
+        if logout_page and self.has_credentials:
+            lo = next(e for e in logout_page["elements"] if e.get("is_logout"))
+            protected_route = logout_page["route"]
+            self.add(title="Logout ends the session", category="session", priority="P1", requires_auth=True,
+                     steps=[_step("goto", f"Open {protected_route} while signed in", value=protected_route),
+                            _step("click", "Click logout", lo),
+                            _step("goto", f"Re-open {protected_route}", value=protected_route),
+                            _step("assert_url", "Redirected to login after logout", value=login_route.split("?")[0])],
+                     source={"type": "discovered", "page_refs": [logout_page["page_key"]], "element_refs": [lo["element_key"]]},
+                     target_url=protected_route, expected_result="After logout, protected pages require signing in again.",
+                     risk="Sessions persist after logout on shared devices.", confidence=0.8)
+            self.add(title="Expired session (cookies cleared) requires re-authentication", category="session", priority="P2",
+                     requires_auth=True,
+                     steps=[_step("goto", f"Open {protected_route} while signed in", value=protected_route),
+                            _step("clear_cookies", "Simulate session expiry by clearing cookies"),
+                            _step("reload", "Reload the page"),
+                            _step("assert_url", "Redirected to login", value=login_route.split("?")[0])],
+                     source={"type": "discovered", "page_refs": [logout_page["page_key"]]}, target_url=protected_route,
+                     expected_result="Once the session is gone the user is asked to sign in.",
+                     risk="Stale sessions grant access.", confidence=0.75)
+
+    def error_handling(self) -> None:
+        if not self.pages:
+            return
+        self.add(title="Unknown URL shows a friendly not-found page without leaking internals", category="error_handling", priority="P3",
+                 steps=[_step("goto", "Open a non-existent route", value="/qa-nonexistent-page-404"),
+                        _step("assert_not_text", "No stack trace / exception details", value="/traceback|exception|stack trace|at [a-z]+\\.java/")],
+                 source={"type": "inferred", "page_refs": []}, target_url="/qa-nonexistent-page-404",
+                 expected_result="A not-found page is shown without technical error details.",
+                 risk="Information disclosure through error pages.", confidence=0.6,
+                 inferred_items=["Route /qa-nonexistent-page-404 is synthetic (not observed)"])
+        for p in self.pages:
+            if p.get("network_errors") or p.get("console_errors"):
+                detail = (p.get("network_errors") or p.get("console_errors"))[0]
+                self.add(title=f"Regression guard: {p['route']} has no failing resources", category="regression", priority="P2",
+                         requires_auth=p.get("requires_auth", False),
+                         steps=[_step("goto", f"Open {p['route']}", value=p["route"]),
+                                _step("assert_http_ok", "No server errors"),
+                                _step("audit_images", "Every image loads"),
+                                _step("audit_links", "Every link works"),
+                                _step("assert_no_console_errors", "No JavaScript errors")],
+                         source={"type": "discovered", "page_refs": [p["page_key"]],
+                                 "notes": f"Discovery observed: {str(detail.get('text') or detail.get('url'))[:150]}"},
+                         target_url=p["route"], expected_result="Page loads all resources and scripts without errors.",
+                         risk="Broken assets or scripts degrade the page.", confidence=0.9)
+
+    def responsive(self) -> None:
+        home = next((p for p in self.pages if "home" in p["page_kinds"]), self.pages[0] if self.pages else None)
+        if not home:
+            return
+        link = next((e for e in home["elements"] if e["element_type"] == "link" and e.get("visible")), None)
+        steps = [_step("set_viewport", "Use a mobile viewport (375x812)", value="375x812"),
+                 _step("goto", "Open the start page", value=home["route"]), _step("assert_http_ok", "Page loads")]
+        if link:
+            steps.append(_step("assert_visible", f"Navigation link '{_name(link)}' is visible on mobile", link))
+        self.add(title="Start page renders on a mobile viewport", category="responsive", priority="P3", steps=steps,
+                 source={"type": "discovered", "page_refs": [home["page_key"]]}, target_url=home["route"],
+                 expected_result="Key navigation remains visible and usable at 375px width.", risk="Mobile users cannot navigate.",
+                 confidence=0.7)
+
+    # ------------------------------------------------------------------------------ quality audits
+    def quality_audits(self) -> None:
+        """Industry-standard checks every web release should pass: accessibility, performance, SEO, security,
+        links, images, keyboard access and layout on common device widths."""
+        home = next((p for p in self.pages if "home" in p["page_kinds"]), self.pages[0] if self.pages else None)
+        for idx, p in enumerate(self.representative[:8]):
+            name = re.split(r"\s[|\-–—]\s", p.get("title") or "")[0].strip() or p["route"]
+            auth = p.get("requires_auth", False)
+            src = {"type": "discovered", "page_refs": [p["page_key"]], "notes": "Standard quality audit"}
+            go = _step("goto", f"Open {p['route']}", value=p["route"])
+            self.add(title=f"Accessibility (WCAG 2.1 AA) scan: {name}", category="accessibility", priority="P1" if idx == 0 else "P2",
+                     steps=[go, _step("audit_accessibility", "No serious or critical WCAG 2.1 A/AA violations (axe-core)", value="serious")],
+                     requires_auth=auth, source=src, target_url=p["route"], confidence=0.95, tags=["audit", "a11y"],
+                     expected_result="No accessibility violations of serious or critical impact (contrast, labels, names, ARIA, landmarks).",
+                     risk="Users with disabilities cannot use the page; legal exposure (ADA / EN 301 549).")
+            self.add(title=f"Performance budget: {name}", category="performance", priority="P2",
+                     steps=[go, _step("audit_performance", "Load time, LCP, page weight and request count within budget")],
+                     requires_auth=auth, source=src, target_url=p["route"], confidence=0.9, tags=["audit", "performance"],
+                     expected_result="DOM ready ≤ 2.5 s, full load ≤ 4 s, Largest Contentful Paint ≤ 2.5 s, weight ≤ 3 MB, ≤ 100 requests.",
+                     risk="Slow pages lose visitors and search ranking, especially on mobile networks.")
+            self.add(title=f"SEO & metadata: {name}", category="seo", priority="P3",
+                     steps=[go, _step("audit_seo", "Title, meta description, viewport, language and H1 are present")],
+                     requires_auth=auth, source=src, target_url=p["route"], confidence=0.95, tags=["audit", "seo"],
+                     expected_result="Essential metadata is present and well-formed.", risk="Poor search visibility and link previews.")
+            self.add(title=f"No broken links: {name}", category="links", priority="P2",
+                     steps=[go, _step("audit_links", "Every in-scope link responds, tel:/mailto: links are valid, #anchors exist")],
+                     requires_auth=auth, source=src, target_url=p["route"], confidence=0.95, tags=["audit", "links"],
+                     expected_result="All links work; no 4xx/5xx responses, malformed contact links or missing anchor targets.",
+                     risk="Dead ends frustrate users and hurt credibility and SEO.")
+            self.add(title=f"All images load: {name}", category="content", priority="P2",
+                     steps=[go, _step("audit_images", "Every image loads (lazy images included)")],
+                     requires_auth=auth, source=src, target_url=p["route"], confidence=0.95, tags=["audit", "images"],
+                     expected_result="All images load successfully.", risk="Broken images look unprofessional and hide product information.")
+        if home and not self.map.get("target", {}).get("hosted_preview"):  # the sandbox, not the site, sets headers
+            self.add(title="Security headers & HTTPS", category="security", priority="P2",
+                     steps=[_step("goto", "Open the start page", value=home["route"]),
+                            _step("audit_security", "HTTPS, nosniff, clickjacking protection, no mixed content")],
+                     source={"type": "discovered", "page_refs": [home["page_key"]]}, target_url=home["route"], confidence=0.95,
+                     tags=["audit", "security"], expected_result="Served over HTTPS with essential security headers and no mixed content.",
+                     risk="Clickjacking, MIME-sniffing attacks and data interception.")
+        if home:
+            self.add(title="Keyboard-only navigation works", category="accessibility", priority="P2",
+                     steps=[_step("goto", "Open the start page", value=home["route"]),
+                            _step("audit_keyboard", "Tab reaches interactive elements with a visible focus indicator", value="15")],
+                     source={"type": "discovered", "page_refs": [home["page_key"]]}, target_url=home["route"], confidence=0.85,
+                     tags=["audit", "a11y", "keyboard"], expected_result="Keyboard users can reach controls and see where focus is (WCAG 2.1.1, 2.4.7).",
+                     risk="Keyboard and screen-reader users cannot operate the site.")
+
+    def viewports(self) -> None:
+        devices = [("mobile", "375x812", "P2"), ("tablet", "768x1024", "P3"), ("laptop", "1280x800", "P3"), ("wide desktop", "1920x1080", "P3")]
+        for p in self.representative[:3]:
+            name = re.split(r"\s[|\-–—]\s", p.get("title") or "")[0].strip() or p["route"]
+            for label, size, prio in devices:
+                self.add(title=f"Layout fits {label} screens ({size}): {name}", category="responsive", priority=prio,
+                         steps=[_step("set_viewport", f"Use a {label} viewport ({size})", value=size),
+                                _step("goto", f"Open {p['route']}", value=p["route"]),
+                                _step("assert_no_horizontal_scroll", "No content overflows the screen width"),
+                                _step("assert_http_ok", "Page loads without errors")],
+                         requires_auth=p.get("requires_auth", False), source={"type": "discovered", "page_refs": [p["page_key"]]},
+                         target_url=p["route"], confidence=0.9, tags=["audit", "responsive", label],
+                         expected_result=f"The page renders without horizontal scrolling at {size}.",
+                         risk=f"{label.capitalize()} visitors see cut-off content or must scroll sideways.")
+
+    # ------------------------------------------------------------------------------ in-page behaviour
+    def anchors_and_contacts(self) -> None:
+        for p in self.representative[:6]:
+            els = p.get("elements", [])
+            for frag in (p.get("fragment_targets") or [])[:8]:
+                link = next((e for e in els if e["element_type"] == "link" and e.get("href", "").endswith("#" + frag)
+                             and e.get("visible", True) and not e.get("revealed_by")), None)
+                if not link:
+                    continue
+                self.add(title=f"'{_name(link)}' link scrolls to the #{frag} section", category="navigation", priority="P2",
+                         steps=[_step("goto", f"Open {p['route']}", value=p["route"]),
+                                _step("click", f"Click '{_name(link)}'", link),
+                                _step("assert_in_viewport", f"Section #{frag} is on screen", value=None,
+                                      locator={"strategy": "css", "value": f"#{frag}"})],
+                         requires_auth=p.get("requires_auth", False), source={"type": "discovered", "page_refs": [p["page_key"]],
+                                                                               "element_refs": [link["element_key"]]},
+                         target_url=p["route"], confidence=0.9, tags=["anchor"],
+                         expected_result=f"Clicking '{_name(link)}' brings the #{frag} section into view.",
+                         risk="Visitors cannot reach this content from the menu.")
+            kinds = [("tel:", "Phone", r"tel:\+?\d"), ("mailto:", "Email", "mailto:"), ("https://wa.me/", "WhatsApp", "wa.me/"),
+                     ("maps", "Map / address", "maps")]
+            for prefix, label, expect in kinds:
+                link = next((e for e in els if e["element_type"] == "link" and prefix in (e.get("href") or "")
+                             and not e.get("revealed_by")), None)
+                if not link:
+                    continue
+                href = link["href"]
+                self.add(title=f"{label} contact link is correctly configured ('{_name(link)[:40]}')", category="content", priority="P2",
+                         steps=[_step("goto", f"Open {p['route']}", value=p["route"]),
+                                _step("assert_visible", f"{label} link is visible", link),
+                                _step("assert_attribute", f"Link points to {href[:60]}", link, f"href={href}")],
+                         requires_auth=p.get("requires_auth", False), source={"type": "discovered", "page_refs": [p["page_key"]],
+                                                                               "element_refs": [link["element_key"]]},
+                         target_url=p["route"], confidence=0.9, tags=["contact"],
+                         expected_result=f"The {label.lower()} link is visible and targets {href[:80]}.",
+                         risk="Customers cannot contact the business.")
+            break  # contact links are site-wide; checked on the first page that has them
+
+    def interactive_states(self) -> None:
+        """Tests for dynamic behaviour found by clicking safe controls during discovery."""
+        for p in self.representative[:6]:
+            by_key = {e["element_key"]: e for e in p.get("elements", [])}
+            seen_titles: set[str] = set()
+            for st in (p.get("states") or [])[:20]:
+                path = [by_key.get(k) for k in st.get("trigger_path", [])]
+                if not path or any(e is None for e in path):
+                    continue
+                trig = path[-1]
+                steps = [_step("goto", f"Open {p['route']}", value=p["route"])]
+                steps += [_step("click", f"Click '{_name(e)}'", e) for e in path]
+                where = " → ".join(_name(e)[:30] for e in path)
+                src = {"type": "discovered", "page_refs": [p["page_key"]], "element_refs": [e["element_key"] for e in path],
+                       "notes": f"Behaviour observed during discovery ({st['state_key']})"}
+                auth = p.get("requires_auth", False)
+                effect = st.get("effect")
+                if effect == "update" and st.get("changes"):
+                    ch = st["changes"][0]
+                    target = by_key.get(ch.get("element_key") or "")
+                    if not target:
+                        continue
+                    title = f"'{where}' updates '{ch['before'][:30]}' to '{ch['after'][:30]}'"
+                    steps.append(_step("assert_text", f"'{_name(target)[:30]}' now shows '{ch['after'][:40]}'", target, ch["after"]))
+                    self.add(title=title, category="functional", priority="P1", steps=steps, requires_auth=auth, source=src,
+                             target_url=p["route"], confidence=0.85, tags=["interaction", "state"],
+                             expected_result=f"After the action, '{ch['before']}' changes to '{ch['after']}'.",
+                             risk="Core interaction (e.g. adding to cart) does not update the interface.")
+                elif effect == "filter" and st.get("count_changes"):
+                    item, cnt = max(st["count_changes"].items(), key=lambda kv: kv[1]["before"])
+                    title = f"'{where}' filters the list to {cnt['after']} item(s)"
+                    steps.append(_step("assert_count", f"{cnt['after']} '{item[:30]}' items are listed",
+                                       value=str(cnt["after"]), locator={"strategy": "text", "value": item, "exact": True}))
+                    steps[-1]["locator"]["exact"] = True
+                    self.add(title=title, category="functional", priority="P2", steps=steps, requires_auth=auth, source=src,
+                             target_url=p["route"], confidence=0.7, tags=["interaction", "filter"],
+                             expected_result=f"Selecting '{_name(trig)}' shows {cnt['after']} of {cnt['before']} items.",
+                             risk="Visitors cannot narrow down the catalogue.",
+                             inferred_items=["Item counts reflect catalogue data at discovery time and change if the catalogue changes"])
+                elif effect == "scroll" and st.get("scrolled_to"):
+                    title = f"'{where}' scrolls to the #{st['scrolled_to']} section"
+                    steps.append(_step("assert_in_viewport", f"Section #{st['scrolled_to']} is on screen",
+                                       locator={"strategy": "css", "value": f"#{st['scrolled_to']}"}))
+                    self.add(title=title, category="navigation", priority="P2", steps=steps, requires_auth=auth, source=src,
+                             target_url=p["route"], confidence=0.85, tags=["interaction", "cta"],
+                             expected_result=f"The #{st['scrolled_to']} section is brought into view.", risk="Call-to-action does nothing.")
+                elif effect == "navigation" and st.get("navigates_to"):
+                    title = f"'{where}' opens {st['navigates_to']}"
+                    steps.append(_step("assert_url", f"URL contains {st['navigates_to']}", value=st["navigates_to"].split("?")[0]))
+                    self.add(title=title, category="navigation", priority="P2", steps=steps, requires_auth=auth, source=src,
+                             target_url=p["route"], confidence=0.85, tags=["interaction"],
+                             expected_result=f"The user is taken to {st['navigates_to']}.", risk="Broken call-to-action.")
+                elif effect == "reveal" and st.get("revealed"):
+                    shown = [by_key[k] for k in st["revealed"] if k in by_key and _name(by_key[k]) != by_key[k]["element_key"]]
+                    closers = [e for e in shown if re.fullmatch(r"\s*(✕|×|x|close|back|← back to home|cancel)\s*", _name(e).lower())
+                               or "close" in _name(e).lower()]
+                    # Prefer meaningful, named content over icon-only controls (‹ › − +).
+                    content = sorted([e for e in shown if e not in closers],
+                                     key=lambda e: -len(re.sub(r"[^A-Za-z0-9]", "", _name(e))))[:3]
+                    content = [e for e in content if re.search(r"[A-Za-z0-9]{2,}", _name(e))] or content[:1]
+                    if not content:
+                        continue
+                    title = f"'{where}' shows {', '.join(repr(_name(e)[:25]) for e in content[:3])}"
+                    if title in seen_titles:
+                        continue
+                    seen_titles.add(title)
+                    self.add(title=title, category="functional", priority="P2",
+                             steps=steps + [_step("assert_visible", f"'{_name(e)[:40]}' is shown", e) for e in content],
+                             requires_auth=auth, source=src, target_url=p["route"], confidence=0.85, tags=["interaction", "reveal"],
+                             expected_result=f"Clicking '{_name(trig)}' reveals {', '.join(_name(e)[:30] for e in content)}.",
+                             risk="Hidden content (menus, product lists, dialogs) cannot be opened.")
+                    if closers:
+                        c = closers[0]
+                        self.add(title=f"'{where}' panel can be closed with '{_name(c)[:20]}'", category="functional", priority="P3",
+                                 steps=steps + [_step("click", f"Click '{_name(c)[:30]}'", c),
+                                                _step("assert_hidden", f"'{_name(content[0])[:30]}' is no longer shown", content[0])],
+                                 requires_auth=auth, source=src, target_url=p["route"], confidence=0.75, tags=["interaction", "close"],
+                                 expected_result="The opened panel closes again.", risk="Users get stuck in a dialog or panel.")
+
+    def build(self) -> list[dict]:
+        self.smoke()
+        self.navigation()
+        self.forms()
+        self.standalone_controls()
+        self.interactive_states()
+        self.anchors_and_contacts()
+        self.auth_scope()
+        self.error_handling()
+        self.responsive()
+        self.viewports()
+        self.quality_audits()
+        return self.tests
+
+
+# Test conditions ("what we verify") in the order they are matched against test titles.
+CONDITION_RULES: list[tuple[str, str]] = [
+    (r"^Login with valid", "Verify login with valid credentials"),
+    (r"^Login rejected", "Verify login with invalid credentials"),
+    (r"^Login form requires", "Verify required-field validation on login"),
+    (r"Invalid email", "Verify email format validation"),
+    (r"Required field validation|Empty submission", "Verify required-field validation"),
+    (r"max length|accepts exactly|shorter than|lower bound|above maximum|below minimum", "Verify input length and range limits"),
+    (r"Repeated submission", "Verify duplicate submissions are handled"),
+    (r"^Submit .* with valid data", "Verify form submission with valid data"),
+    (r"^Search|Empty search", "Verify search functionality"),
+    (r"Protected page", "Verify access control for protected pages"),
+    (r"Logout|Expired session", "Verify session and logout behaviour"),
+    (r"Unknown URL", "Verify error handling"),
+    (r"loads without errors|Regression guard", "Verify pages load without errors"),
+    (r"^Navigate from|back/forward", "Verify navigation between pages"),
+    (r"contact link", "Verify contact details and links"),
+    (r"scrolls to", "Verify in-page navigation"),
+    (r"(?i)cart|add to order|add to basket", "Verify cart and ordering behaviour"),
+    (r"filters the list", "Verify catalogue filtering"),
+    (r"panel can be closed|' shows ", "Verify interactive panels and dialogs"),
+    (r"Layout fits|mobile viewport", "Verify responsive layout across devices"),
+    (r"^Keyboard", "Verify keyboard accessibility"),
+    (r"^Accessibility", "Verify accessibility (WCAG 2.1 AA)"),
+    (r"^Performance", "Verify page performance"),
+    (r"^SEO", "Verify SEO metadata"),
+    (r"^Security headers", "Verify security headers and HTTPS"),
+    (r"^No broken links", "Verify links"),
+    (r"^All images", "Verify images load"),
+    (r"Dropdown|checkbox", "Verify form controls"),
+]
+# Scenario tests also verify that nothing broke along the way (a senior QA habit).
+_EXTRA_CHECK_CATEGORIES = {"functional", "navigation", "content", "regression"}
+
+
+def _finalize(t: dict) -> dict:
+    if not t.get("test_condition"):
+        t["test_condition"] = next((c for pat, c in CONDITION_RULES if re.search(pat, t["title"])), "")
+    actions = {s["action"] for s in t["steps"]}
+    if t["category"] in _EXTRA_CHECK_CATEGORIES and not any(a.startswith("audit_") for a in actions):
+        if "assert_http_ok" not in actions:
+            t["steps"].append(_step("assert_http_ok", "No server errors (HTTP 4xx/5xx) occurred during the test"))
+        if "assert_no_console_errors" not in actions:
+            t["steps"].append(_step("assert_no_console_errors", "No JavaScript errors occurred during the test"))
+    return t
+
+
+def generate_heuristic(app_map: dict, *, has_credentials: bool, max_tests: int = 200) -> list[dict]:
+    tests = [_finalize(t) for t in _Builder(app_map, has_credentials).build()]
+    order = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
+    tests.sort(key=lambda t: order.get(t["priority"], 2))
+    return tests[:max_tests]

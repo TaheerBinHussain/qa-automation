@@ -1,0 +1,174 @@
+"""Domain allowlist / testing-scope enforcement and SSRF protection.
+
+Every navigation and every browser sub-request during discovery and execution
+is checked here. Requests to hosts outside the target's allowlist are aborted
+and recorded, so no run can escape the configured target domains.
+"""
+from __future__ import annotations
+
+import ipaddress
+import re
+import socket
+from dataclasses import dataclass, field
+from fnmatch import fnmatch
+from urllib.parse import urlparse
+
+from app.core.config import settings
+
+# Cloud metadata and other never-allowed destinations.
+_ALWAYS_BLOCKED_NETS = [
+    ipaddress.ip_network("169.254.0.0/16"),  # link-local incl. cloud metadata 169.254.169.254
+    ipaddress.ip_network("fd00:ec2::254/128"),
+    ipaddress.ip_network("0.0.0.0/8"),
+]
+_ALLOWED_SCHEMES = {"http", "https"}
+
+
+class ScopeViolation(Exception):
+    pass
+
+
+def normalize_host(host: str) -> str:
+    return (host or "").strip().lower().rstrip(".")
+
+
+def host_of(url: str) -> str:
+    return normalize_host(urlparse(url).hostname or "")
+
+
+def default_allowlist_for(url: str) -> list[str]:
+    host = host_of(url)
+    return [host] if host else []
+
+
+def _wildcard_in_domain(pattern: str) -> bool:
+    """True when a wildcard touches the last two labels, e.g. 'example.*' or '*example.com'."""
+    return any(ch in "".join(pattern.split(".")[-2:]) for ch in "*?[")
+
+
+def _host_matches(host: str, pattern: str) -> bool:
+    pattern = normalize_host(pattern)
+    if not pattern:
+        return False
+    if pattern.startswith("*.") and not any(ch in pattern[2:] for ch in "*?["):
+        # *.example.com matches sub.example.com and example.com
+        return host == pattern[2:] or host.endswith(pattern[1:])
+    if host == pattern:
+        return True
+    # Other wildcards only ever match subdomains of the pattern's own registrable domain,
+    # so 'example.*' can never match 'example.evil.com'.
+    if _wildcard_in_domain(pattern):
+        return False
+    return fnmatch(host, pattern) and host.split(".")[-2:] == pattern.split(".")[-2:]
+
+
+def _ip_is_blocked(ip: ipaddress._BaseAddress, allow_private: bool) -> bool:
+    if any(ip in net for net in _ALWAYS_BLOCKED_NETS if ip.version == net.version):
+        return True
+    if ip.is_multicast or ip.is_unspecified or ip.is_reserved:
+        return True
+    if not allow_private and (ip.is_private or ip.is_loopback):
+        return True
+    return False
+
+
+def resolve_and_check(host: str, allow_private: bool) -> None:
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except socket.gaierror as exc:
+        raise ScopeViolation(f"Host '{host}' could not be resolved") from exc
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if _ip_is_blocked(ip, allow_private):
+            raise ScopeViolation(f"Host '{host}' resolves to a blocked address range")
+
+
+TRACKING_HOST = re.compile(r"(googletagmanager|google-analytics|googleadservices|doubleclick|facebook|fbcdn\.net/signals|"
+                           r"tiktok|hotjar|contentsquare|clarity\.ms|segment\.(io|com)|mixpanel|hubspot|intercom|"
+                           r"monorail|otlp|sentry|newrelic|nr-data|datadog|bing\.com|linkedin|twitter|snapchat|pinterest)", re.I)
+ASSET_TYPES = {"script", "stylesheet", "font", "image", "media"}
+
+
+def summarize_blocked(blocked: list[dict]) -> list[dict]:
+    """Group blocked requests by host and recommend: allow CDNs the site needs, keep tracking/analytics blocked."""
+    hosts: dict[str, dict] = {}
+    for b in blocked:
+        host = urlparse(b.get("url", "")).hostname or ""
+        if not host:
+            continue
+        h = hosts.setdefault(host, {"host": host, "count": 0, "resource_types": set()})
+        h["count"] += 1
+        h["resource_types"].add(b.get("resource_type") or "other")
+    out = []
+    for h in hosts.values():
+        types = sorted(h["resource_types"])
+        tracking = bool(TRACKING_HOST.search(h["host"]))
+        needed = not tracking and bool(set(types) & ASSET_TYPES)
+        out.append({"host": h["host"], "count": h["count"], "resource_types": types,
+                    "recommendation": "allow" if needed else "keep_blocked",
+                    "reason": "Tracking / analytics — safe to keep blocked" if tracking else
+                              ("The site loads its own scripts, styles or media from here; blocking it can break the site during tests"
+                               if needed else "Not needed to render the site")})
+    return sorted(out, key=lambda x: (x["recommendation"] != "allow", -x["count"]))
+
+
+@dataclass
+class Scope:
+    allowed_domains: list[str]
+    excluded_paths: list[str] = field(default_factory=list)
+    allow_private: bool = settings.allow_private_network_targets
+    blocked: list[dict] = field(default_factory=list)
+    _resolved_ok: set[str] = field(default_factory=set)
+
+    def is_url_allowed(self, url: str) -> bool:
+        parsed = urlparse(url)
+        if parsed.scheme in ("data", "blob", "about"):
+            return True  # in-page resources, no network egress
+        if parsed.scheme not in _ALLOWED_SCHEMES:
+            return False
+        host = normalize_host(parsed.hostname or "")
+        if not host or not any(_host_matches(host, p) for p in self.allowed_domains):
+            return False
+        if host not in self._resolved_ok and host != settings.preview_internal_host:
+            try:
+                resolve_and_check(host, self.allow_private)
+            except ScopeViolation:
+                return False
+            self._resolved_ok.add(host)
+        return True
+
+    def is_path_excluded(self, url: str) -> bool:
+        path = urlparse(url).path or "/"
+        return any(fnmatch(path, pat) for pat in self.excluded_paths if pat)
+
+    def check_navigation(self, url: str) -> None:
+        if not self.is_url_allowed(url):
+            raise ScopeViolation(f"URL outside configured testing scope: {url}")
+        if self.is_path_excluded(url):
+            raise ScopeViolation(f"URL path excluded by testing scope: {url}")
+
+    def record_block(self, url: str, resource_type: str = "", reason: str = "outside_allowlist") -> None:
+        if len(self.blocked) < 500:
+            self.blocked.append({"url": url[:500], "resource_type": resource_type, "reason": reason})
+
+
+def validate_target_url(url: str, allowed_domains: list[str]) -> None:
+    """Validate a target URL when it is configured (scheme, host in allowlist, SSRF-safe resolution)."""
+    parsed = urlparse(url)
+    if parsed.scheme not in _ALLOWED_SCHEMES:
+        raise ScopeViolation("Only http and https URLs are supported")
+    if not parsed.hostname:
+        raise ScopeViolation("URL must include a host")
+    if parsed.username or parsed.password:
+        raise ScopeViolation("Do not embed credentials in the URL; configure a credential instead")
+    host = normalize_host(parsed.hostname)
+    if not any(_host_matches(host, p) for p in allowed_domains):
+        raise ScopeViolation("Target host must be included in the allowed domains")
+    for pattern in allowed_domains:
+        p = normalize_host(pattern)
+        if p in ("*", "*.*") or p.startswith("*.") and "." not in p[2:]:
+            raise ScopeViolation(f"Allowlist entry '{pattern}' is too broad")
+        if _wildcard_in_domain(p):
+            raise ScopeViolation(f"Allowlist entry '{pattern}': wildcards are only allowed in subdomains (e.g. *.example.com)")
+    if host != settings.preview_internal_host:  # the platform's own sandbox is always a permitted target
+        resolve_and_check(host, settings.allow_private_network_targets)

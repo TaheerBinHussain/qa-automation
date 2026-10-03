@@ -1,0 +1,112 @@
+"""Test case persistence with stable IDs and immutable versions (acceptance criteria §24)."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any
+
+from sqlalchemy import select, update
+from sqlalchemy.orm import Session
+
+from app.models import Project, TestCase, TestCaseVersion
+from app.services.generation.validator import ValidationReport, title_key
+
+VERSIONED_FIELDS = ("title", "test_condition", "category", "priority", "preconditions", "steps", "test_data", "expected_result",
+                    "target_url", "risk", "source", "confidence", "is_destructive", "requires_auth", "tags",
+                    "inferred_items", "conflicts", "validation_issues")
+
+RUNNABLE_STATUSES = ("approved", "executing", "passed", "failed", "blocked", "skipped")
+
+
+CONDITION_BY_CATEGORY = {
+    "functional": "Verify core functionality", "validation": "Verify input validation", "negative": "Verify handling of invalid input",
+    "boundary": "Verify input limits and boundary values", "navigation": "Verify navigation", "security": "Verify security controls",
+    "regression": "Verify previously failing behaviour", "authentication": "Verify login and authentication",
+    "session": "Verify session and logout behaviour", "error_handling": "Verify error handling", "responsive": "Verify responsive layout",
+    "api": "Verify API behaviour", "accessibility": "Verify accessibility (WCAG 2.1 AA)", "performance": "Verify page performance",
+    "seo": "Verify SEO metadata", "content": "Verify content and media", "links": "Verify links",
+}
+
+
+def condition_for(spec: dict) -> str:
+    return CONDITION_BY_CATEGORY.get(spec.get("category", ""), "Verify application behaviour")
+
+
+def allocate_test_key(db: Session, project_id: str) -> str:
+    # Atomic counter increment; keys are never reused, even after deletion.
+    counter = db.execute(
+        update(Project).where(Project.id == project_id).values(test_counter=Project.test_counter + 1)
+        .returning(Project.test_counter)
+    ).scalar_one()
+    return f"TC-{counter:04d}"
+
+
+def snapshot(tc: TestCase) -> dict[str, Any]:
+    return {f: getattr(tc, f) for f in VERSIONED_FIELDS} | {"test_id": tc.test_key}
+
+
+def _add_version(db: Session, tc: TestCase, *, reason: str, user_id: str | None, by_ai: bool,
+                 generation_id: str | None, prompt_version: str = "") -> TestCaseVersion:
+    v = TestCaseVersion(test_case_id=tc.id, version=tc.current_version, snapshot=snapshot(tc), change_reason=reason[:300],
+                        created_by=user_id, created_by_ai=by_ai, generation_id=generation_id,
+                        prompt_version=prompt_version, created_at=datetime.now(timezone.utc))
+    db.add(v)
+    db.flush()
+    tc.current_version_id = v.id
+    return v
+
+
+def create_test_case(db: Session, project_id: str, spec: dict, *, origin: str, report: ValidationReport | None,
+                     generation_id: str | None = None, discovery_run_id: str | None = None, user_id: str | None = None,
+                     prompt_version: str = "", reason: str = "created") -> TestCase:
+    key = allocate_test_key(db, project_id)
+    tc = TestCase(
+        project_id=project_id, test_key=key, current_version=1, title=spec["title"][:500], category=spec["category"],
+        test_condition=(spec.get("test_condition") or condition_for(spec))[:300],
+        priority=report.priority if report else spec.get("priority", "P2"), status="draft",
+        preconditions=spec.get("preconditions", []), steps=spec["steps"], test_data=spec.get("test_data", {}),
+        expected_result=spec.get("expected_result", ""), target_url=spec.get("target_url", ""), risk=spec.get("risk", ""),
+        source=spec.get("source", {}), confidence=report.confidence if report else float(spec.get("confidence", 0.5)),
+        origin=origin, tags=spec.get("tags", []), is_destructive=bool(report.is_destructive if report else spec.get("is_destructive")),
+        requires_auth=bool(spec.get("requires_auth")), inferred_items=report.inferred_items if report else spec.get("inferred_items", []),
+        validation_issues=report.issues if report else [], conflicts=spec.get("conflicts", []),
+        dedupe_hash=report.dedupe_hash if report else "", validated_at=datetime.now(timezone.utc) if report else None,
+        discovery_run_id=discovery_run_id, generation_id=generation_id,
+    )
+    # Destructive tests are disabled by default; blocking validation issues also disable.
+    tc.is_enabled = not tc.is_destructive and not (report and report.blocking)
+    db.add(tc)
+    db.flush()
+    _add_version(db, tc, reason=reason, user_id=user_id, by_ai=origin == "ai_generated", generation_id=generation_id,
+                 prompt_version=prompt_version)
+    return tc
+
+
+def update_test_case(db: Session, tc: TestCase, changes: dict, *, user_id: str | None, reason: str,
+                     report: ValidationReport | None = None) -> TestCase:
+    """Apply edits and create a new immutable version. Editing an approved test returns it to draft."""
+    for k, v in changes.items():
+        if k in VERSIONED_FIELDS and v is not None:
+            setattr(tc, k, v)
+    if report is not None:
+        tc.inferred_items = report.inferred_items
+        tc.validation_issues = report.issues
+        tc.dedupe_hash = report.dedupe_hash
+        tc.confidence = report.confidence
+        tc.priority = report.priority
+        tc.validated_at = datetime.now(timezone.utc)
+        if report.is_destructive:
+            tc.is_destructive = True
+    tc.current_version += 1
+    if tc.status in RUNNABLE_STATUSES:
+        tc.status = "draft"
+        tc.approved_at = None
+        tc.approved_by = None
+    _add_version(db, tc, reason=reason, user_id=user_id, by_ai=False, generation_id=None)
+    return tc
+
+
+def existing_hashes(db: Session, project_id: str) -> tuple[dict[str, str], dict[str, str]]:
+    rows = db.execute(select(TestCase.dedupe_hash, TestCase.title, TestCase.test_key)
+                      .where(TestCase.project_id == project_id, TestCase.deleted_at.is_(None))).all()
+    return ({r.dedupe_hash: r.test_key for r in rows if r.dedupe_hash},
+            {title_key(r.title): r.test_key for r in rows})

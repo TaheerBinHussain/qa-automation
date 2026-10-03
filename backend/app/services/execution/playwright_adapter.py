@@ -1,0 +1,434 @@
+"""Playwright implementation of the Execution Adapter.
+
+* Every test attempt runs in a brand-new isolated browser context.
+* Independent tests run concurrently, bounded by the configured worker limit.
+* Evidence: screenshot on failure (optionally every step), trace for failed tests,
+  optional video, console log, network log and DOM snapshot.
+* Transient failures are retried per policy; every attempt is persisted (original result preserved).
+* Each attempt is handed to the result sink as soon as it finishes, so a crash mid-run never
+  loses completed results.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import re
+import tempfile
+import time
+from datetime import datetime, timezone
+from typing import Any
+
+from playwright.async_api import Browser, async_playwright
+from pydantic import ValidationError
+
+from app.core.redaction import redact_text
+from app.models.enums import ResultStatus, StepStatus
+from app.schemas.domain import TestStep
+from app.services.execution.actions import DataContext, StepContext, StepFailure, execute_step
+from app.services.execution.adapter import ExecutableTest, ExecutionAdapter, ExecutionContext
+from app.services.execution.browser import (
+    AuthConfig,
+    PageTelemetry,
+    launch_browser,
+    new_isolated_context,
+    perform_form_login,
+)
+from app.services.execution.normalizer import normalize
+from app.services.scope import Scope
+
+logger = logging.getLogger(__name__)
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+class PlaywrightAdapter(ExecutionAdapter):
+    name = "playwright"
+
+    def __init__(self) -> None:
+        self._browser: Browser | None = None
+        self._browser_lock = asyncio.Lock()
+        self._pw = None
+
+    async def _get_browser(self, browser_name: str) -> Browser:
+        async with self._browser_lock:
+            if self._browser is None or not self._browser.is_connected():
+                if self._browser is not None:
+                    logger.warning("browser disconnected; relaunching")
+                self._browser = await launch_browser(self._pw, browser_name)
+            return self._browser
+
+    async def execute(self, tests: list[ExecutableTest], ctx: ExecutionContext) -> None:
+        async with async_playwright() as pw:
+            self._pw = pw
+            sem = asyncio.Semaphore(max(1, ctx.settings.workers))
+            done = 0
+            total = len(tests)
+
+            async def run_one(test: ExecutableTest) -> None:
+                nonlocal done
+                async with sem:
+                    try:
+                        await self._run_with_retries(test, ctx)
+                    except Exception as exc:  # engine crash for this test: record BLOCKED, keep going
+                        logger.exception("engine error for %s", test.test_key)
+                        raw = _base_raw(test, test.start_attempt, ctx)
+                        raw.update(status=ResultStatus.BLOCKED.value, failure_kind="environment",
+                                   error_message=f"Execution engine error: {redact_text(str(exc))[:400]}",
+                                   evidence_unavailable_reason="Engine error before evidence could be captured",
+                                   is_final=True)
+                        normalize(raw, priority=test.priority, category=test.category, requires_auth=test.requires_auth)
+                        await ctx.result_sink(test, raw)
+                    done += 1
+                    if ctx.progress:
+                        await ctx.progress(f"Executed {done}/{total}: {test.test_key}")
+
+            try:
+                await asyncio.gather(*(run_one(t) for t in tests))
+            finally:
+                if self._browser is not None:
+                    try:
+                        await self._browser.close()
+                    except Exception:
+                        pass
+                    self._browser = None
+
+    async def _run_with_retries(self, test: ExecutableTest, ctx: ExecutionContext) -> None:
+        attempt = test.start_attempt
+        max_attempts = test.start_attempt + max(0, ctx.settings.retries)
+        while True:
+            if ctx.is_cancelled():
+                raw = _base_raw(test, attempt, ctx)
+                raw.update(status=ResultStatus.SKIPPED.value, error_message="Run cancelled before this test started",
+                           is_final=True)
+                normalize(raw, priority=test.priority, category=test.category, requires_auth=test.requires_auth)
+                await ctx.result_sink(test, raw)
+                return
+            raw = await self._run_attempt(test, ctx, attempt)
+            normalize(raw, priority=test.priority, category=test.category, requires_auth=test.requires_auth)
+            retry = (
+                raw["status"] in (ResultStatus.FAILED.value, ResultStatus.BLOCKED.value)
+                and raw.get("error_type") in ctx.settings.retry_on
+                and attempt < max_attempts
+                and not ctx.is_cancelled()
+            )
+            raw["is_final"] = not retry
+            await ctx.result_sink(test, raw)
+            if not retry:
+                return
+            attempt += 1
+            await asyncio.sleep(min(2 * attempt, 6))
+
+    async def _run_attempt(self, test: ExecutableTest, ctx: ExecutionContext, attempt: int) -> dict[str, Any]:
+        s = ctx.settings
+        raw = _base_raw(test, attempt, ctx)
+        t0 = time.monotonic()
+
+        if test.is_destructive and not s.allow_destructive:
+            raw.update(status=ResultStatus.SKIPPED.value,
+                       error_message="Destructive test skipped: destructive tests are disabled unless explicitly allowed")
+            return raw
+        try:
+            steps = [TestStep.model_validate(st) for st in test.steps]
+        except ValidationError as exc:
+            raw.update(status=ResultStatus.BLOCKED.value, failure_kind="test",
+                       error_message=f"Invalid test definition: {str(exc)[:400]}",
+                       evidence_unavailable_reason="Test was not executed because its definition is invalid")
+            return raw
+        uses_session = test.requires_auth and ctx.auth is not None and ctx.auth.auth_type in ("form_login", "storage_state")
+        if uses_session and not ctx.auth_storage_state:
+            raw.update(status=ResultStatus.BLOCKED.value, failure_kind="auth",
+                       error_message=f"Authentication precondition failed: {ctx.auth_error or 'no authenticated session'}",
+                       evidence_unavailable_reason="Test not started because authentication could not be established")
+            return raw
+
+        # Environment-level auth (basic/bearer/cookies) applies to every test; session auth only when required.
+        # Tests that end or mutate the session (logout, cookie clearing) get their OWN login so that parallel
+        # tests sharing the cached session are not invalidated (test data isolation).
+        own_login = uses_session and ctx.auth.auth_type == "form_login" and ends_session(test, steps)
+        auth_for_ctx: AuthConfig | None = None
+        if ctx.auth is not None:
+            if ctx.auth.auth_type in ("http_basic", "bearer_token", "cookies"):
+                auth_for_ctx = ctx.auth
+            elif uses_session and not own_login:
+                auth_for_ctx = AuthConfig(auth_type="storage_state", storage_state=ctx.auth_storage_state)
+        scope = Scope(allowed_domains=ctx.scope.allowed_domains, excluded_paths=ctx.scope.excluded_paths,
+                      allow_private=ctx.scope.allow_private)
+        scope._resolved_ok = set(ctx.scope._resolved_ok)
+        secrets = ctx.auth.secret_values() if ctx.auth else []
+
+        video_dir = tempfile.mkdtemp(prefix="qa-video-") if s.video_enabled else None
+        browser = await self._get_browser(s.browser)
+        context = await new_isolated_context(browser, scope, auth=auth_for_ctx, viewport=s.viewport,
+                                             record_video_dir=video_dir)
+        context.set_default_timeout(s.step_timeout_ms)
+        context.set_default_navigation_timeout(s.navigation_timeout_ms)
+        page = await context.new_page()
+        if own_login:
+            # Logged in before tracing starts, so typed credentials never appear in the trace.
+            ok, msg = await perform_form_login(page, ctx.auth, s.navigation_timeout_ms)
+            if not ok:
+                await _safe(context.close())
+                raw.update(status=ResultStatus.BLOCKED.value, failure_kind="auth",
+                           error_message=f"Authentication precondition failed (isolated session): {msg}",
+                           evidence_unavailable_reason="Test not started because its isolated login failed",
+                           duration_ms=int((time.monotonic() - t0) * 1000), finished_at=_now())
+                return raw
+        tracing = False
+        if s.trace_on_failure:
+            try:
+                await context.tracing.start(screenshots=True, snapshots=True, sources=False,
+                                            title=f"{ctx.run_key} {test.test_key}")
+                tracing = True
+            except Exception as exc:
+                logger.warning("tracing unavailable: %s", exc)
+        telemetry = PageTelemetry(secrets=secrets)
+        telemetry.attach(page)
+        data = DataContext(run_key=ctx.run_key, test_key=test.test_key, attempt=attempt, base_url=ctx.base_url,
+                           auth=ctx.auth, test_data=test.test_data or {}, env_vars=ctx.env_vars)
+        sctx = StepContext(page=page, scope=scope, telemetry=telemetry, data=data,
+                           step_timeout_ms=s.step_timeout_ms, nav_timeout_ms=s.navigation_timeout_ms)
+        failure: StepFailure | None = None
+        failed_index: int | None = None
+        step_results: list[dict] = []
+
+        check_failures: list[dict] = []
+        hard_stop = [False]
+
+        async def run_steps() -> None:
+            nonlocal failure, failed_index
+            for i, step in enumerate(steps):
+                st0 = time.monotonic()
+                entry = {"step_index": i + 1, "action": step.action,
+                         "description": step.description or f"{step.action} {step.value or ''}".strip(),
+                         "status": StepStatus.PASSED.value, "error": "", "locator_used": {}, "url": ""}
+                step_results.append(entry)
+                try:
+                    meta = await execute_step(sctx, step)
+                    entry["locator_used"] = meta.get("locator", {}) | ({"api": meta["api"]} if "api" in meta else {})
+                    if meta.get("audit"):
+                        entry["details"] = meta["audit"]
+                    if s.screenshot_every_step or meta.get("screenshot"):
+                        entry["screenshot"] = await _capture(page, ctx, test, attempt, i + 1)
+                except StepFailure as f:
+                    entry["status"] = StepStatus.FAILED.value
+                    entry["error"] = redact_text(str(f), extra_secrets=secrets)[:2000]
+                    if f.details:
+                        entry["details"] = f.details
+                    if failure is None:
+                        failure, failed_index = f, i
+                    if is_check(step) and f.kind in SOFT_KINDS:
+                        # Soft check: record it and keep verifying, so every check in the test case is evaluated.
+                        check_failures.append({"step_index": i + 1, "check": entry["description"][:300],
+                                               "error": entry["error"][:500], "kind": f.kind})
+                        continue
+                    hard_stop[0] = True
+                    hard_stop.append(i)
+                finally:
+                    entry["duration_ms"] = int((time.monotonic() - st0) * 1000)
+                    entry["url"] = redact_text(page.url, extra_secrets=secrets)[:2000]
+                if hard_stop[0]:
+                    return
+
+        try:
+            await asyncio.wait_for(run_steps(), timeout=s.test_timeout_ms / 1000)
+        except asyncio.TimeoutError:
+            failure = StepFailure(f"Test exceeded the global timeout of {s.test_timeout_ms} ms", kind="timeout")
+            failed_index = len(step_results) - 1 if step_results else 0
+            if step_results:
+                step_results[-1]["status"] = StepStatus.FAILED.value
+                step_results[-1]["error"] = str(failure)
+        except Exception as exc:
+            failure = StepFailure(f"Unexpected engine error: {str(exc)[:300]}", kind="environment")
+            failed_index = len(step_results) - 1 if step_results else 0
+
+        # Mark remaining steps as skipped.
+        for j in range(len(step_results), len(steps)):
+            st = steps[j]
+            step_results.append({"step_index": j + 1, "action": st.action,
+                                 "description": st.description or st.action, "status": StepStatus.SKIPPED.value,
+                                 "error": "", "locator_used": {}, "url": "", "duration_ms": 0})
+
+        raw["steps"] = step_results
+        # Count checks. An audit step contributes each rule/item it evaluated (e.g. every WCAG rule, every link).
+        total = passed = failed = not_run = 0
+        for i, st in enumerate(steps):
+            if not is_check(st):
+                continue
+            entry = step_results[i] if i < len(step_results) else None
+            inner = ((entry or {}).get("details") or {}).get("checks")
+            if entry is None or entry["status"] == StepStatus.SKIPPED.value:
+                total += 1
+                not_run += 1
+            elif inner and inner.get("total"):
+                total += inner["total"]
+                passed += inner["passed"]
+                failed += inner["failed"]
+            else:
+                total += 1
+                if entry["status"] == StepStatus.PASSED.value:
+                    passed += 1
+                else:
+                    failed += 1
+        raw["checks_total"], raw["checks_passed"], raw["checks_failed"], raw["checks_not_run"] = total, passed, failed, not_run
+        # The step that stopped the test counts as a failed check only if it was itself a check (not an action).
+        stop_i = hard_stop[1] if len(hard_stop) > 1 else None
+        raw["check_failures"] = check_failures + (
+            [{"step_index": stop_i + 1, "check": step_results[stop_i]["description"][:300], "error": step_results[stop_i]["error"][:500],
+              "kind": failure.kind}] if stop_i is not None and is_check(steps[stop_i])
+            and all(c["step_index"] != stop_i + 1 for c in check_failures) else [])
+        raw["url"] = redact_text(page.url, extra_secrets=secrets)[:2000]
+        raw["console_errors"] = telemetry.console[:100]
+        raw["network_failures"] = telemetry.network_failures[:100]
+        raw["blocked_requests"] = scope.blocked[:100]
+        unavailable: list[str] = []
+
+        if failure is None:
+            raw["status"] = ResultStatus.PASSED.value
+            raw["actual"] = "All steps passed; expected behaviour observed."
+            if tracing:
+                await _safe(context.tracing.stop())
+        else:
+            first_nav_failed = failed_index == 0 and steps and steps[0].action == "goto"
+            blocked = failure.kind in ("scope",) or (failure.kind in ("navigation",) and first_nav_failed)
+            raw["status"] = ResultStatus.BLOCKED.value if blocked else ResultStatus.FAILED.value
+            raw["failure_kind"] = failure.kind
+            raw["failed_step_index"] = (failed_index or 0) + 1
+            raw["failed_action"] = steps[failed_index or 0].action if steps else ""
+            fdesc = step_results[failed_index or 0]["description"] if step_results else ""
+            raw["failed_step"] = f"Step {(failed_index or 0) + 1}: {fdesc}"[:1000]
+            extra = len(check_failures) - 1 if not hard_stop[0] else len(check_failures)
+            raw["error_message"] = redact_text(str(failure), extra_secrets=secrets)[:3800] + (
+                f" (+{extra} more failed check{'s' if extra > 1 else ''} in this test case)" if extra > 0 else "")
+            raw["actual"] = redact_text(failure.actual or str(failure), extra_secrets=secrets)[:4000]
+            # ---- evidence ----
+            shot = await _capture(page, ctx, test, attempt, (failed_index or 0) + 1, failure=True)
+            if shot:
+                raw["evidence"].append(shot)
+                if step_results:
+                    step_results[failed_index or 0]["screenshot"] = shot
+            else:
+                unavailable.append("screenshot: page not capturable (closed, crashed or never loaded)")
+            try:
+                html = await page.content()
+                body_text = await page.locator("body").inner_text(timeout=2000)
+                snap = json.dumps({"url": raw["url"], "title": await page.title(),
+                                   "visible_text": redact_text(body_text, extra_secrets=secrets)[:20000],
+                                   "html": redact_text(html, extra_secrets=secrets)[:300000]})
+                raw["page_text"] = redact_text(body_text, extra_secrets=secrets, pii=True)[:3000]
+                raw["evidence"].append(await ctx.evidence_sink(test.test_key, attempt, "dom_snapshot", snap.encode(),
+                                                               "application/json", None, {}))
+            except Exception:
+                unavailable.append("dom_snapshot: page content not readable")
+            raw["evidence"].append(await ctx.evidence_sink(
+                test.test_key, attempt, "console_log", json.dumps(raw["console_errors"], indent=1).encode(),
+                "application/json", None, {"count": len(raw["console_errors"])}))
+            raw["evidence"].append(await ctx.evidence_sink(
+                test.test_key, attempt, "network_log",
+                json.dumps({"failures": raw["network_failures"], "api_calls": telemetry.api_calls[:200],
+                            "blocked_by_scope": raw["blocked_requests"]}, indent=1).encode(),
+                "application/json", None, {"failures": len(raw["network_failures"])}))
+            if tracing:
+                if data.used_credentials:
+                    await _safe(context.tracing.stop())
+                    unavailable.append("trace: suppressed because the test typed stored credentials "
+                                       "(traces record typed values)")
+                else:
+                    trace_path = os.path.join(tempfile.mkdtemp(prefix="qa-trace-"), "trace.zip")
+                    try:
+                        await context.tracing.stop(path=trace_path)
+                        with open(trace_path, "rb") as fh:
+                            raw["evidence"].append(await ctx.evidence_sink(test.test_key, attempt, "trace", fh.read(),
+                                                                           "application/zip", None, {}))
+                    except Exception as exc:
+                        unavailable.append(f"trace: could not be saved ({str(exc)[:120]})")
+                    finally:
+                        _rm(trace_path)
+            elif not s.trace_on_failure:
+                unavailable.append("trace: disabled in project settings")
+
+        video_path = None
+        try:
+            if video_dir and page.video:
+                video_path = await page.video.path()
+        except Exception:
+            video_path = None
+        await _safe(context.close())
+        if video_path and os.path.exists(video_path):
+            with open(video_path, "rb") as fh:
+                raw["evidence"].append(await ctx.evidence_sink(test.test_key, attempt, "video", fh.read(), "video/webm",
+                                                               None, {}))
+            _rm(video_path)
+
+        raw["evidence_unavailable_reason"] = "; ".join(unavailable)
+        raw["duration_ms"] = int((time.monotonic() - t0) * 1000)
+        raw["finished_at"] = _now()
+        return raw
+
+
+_LOGOUT_RE = re.compile(r"log[\s_-]?out|sign[\s_-]?out|log[\s_-]?off", re.I)
+
+
+SOFT_KINDS = {"assertion", "quality", "application", "locator", "auth"}
+
+
+def is_check(step: TestStep) -> bool:
+    """A check is a verification step; failing checks do not stop the remaining checks of the test case."""
+    return step.action.startswith(("assert_", "audit_"))
+
+
+def ends_session(test: ExecutableTest, steps: list[TestStep]) -> bool:
+    """True when a test logs out, clears cookies or otherwise invalidates its session."""
+    if test.category == "session":
+        return True
+    for st in steps:
+        if st.action == "clear_cookies":
+            return True
+        text = " ".join(filter(None, [st.description, st.value or "", st.locator.value if st.locator else ""]))
+        if st.action in ("click", "press", "goto", "api_request") and _LOGOUT_RE.search(text):
+            return True
+    return False
+
+
+def _base_raw(test: ExecutableTest, attempt: int, ctx: ExecutionContext) -> dict[str, Any]:
+    return {
+        "run_id": ctx.run_id, "test_id": test.test_key, "test_version": test.version, "attempt": attempt,
+        "status": ResultStatus.SKIPPED.value, "duration_ms": 0, "failed_step": "", "failed_step_index": None,
+        "expected": test.expected_result, "actual": "", "error_type": "", "error_message": "", "failure_kind": "",
+        "severity": "", "confidence": 1.0, "url": "", "steps": [], "evidence": [], "console_errors": [],
+        "network_failures": [], "blocked_requests": [], "evidence_unavailable_reason": "", "started_at": _now(),
+        "checks_total": sum(1 for st in test.steps if str(st.get("action", "")).startswith(("assert_", "audit_"))),
+        "checks_passed": 0, "checks_failed": 0, "check_failures": [],
+        "finished_at": _now(),
+        "environment": {"base_url": ctx.base_url, "browser": ctx.settings.browser,
+                        "viewport": f"{ctx.settings.viewport[0]}x{ctx.settings.viewport[1]}"},
+    }
+
+
+async def _capture(page, ctx: ExecutionContext, test: ExecutableTest, attempt: int, step_index: int,
+                   failure: bool = False) -> dict | None:
+    try:
+        png = await page.screenshot(full_page=False, type="png", timeout=10000,
+                                    mask=[page.locator("input[type=password]")])
+    except Exception:
+        return None
+    return await ctx.evidence_sink(test.test_key, attempt, "screenshot", png, "image/png", step_index,
+                                   {"on_failure": failure})
+
+
+async def _safe(coro) -> None:
+    try:
+        await coro
+    except Exception:
+        pass
+
+
+def _rm(path: str | None) -> None:
+    try:
+        if path and os.path.exists(path):
+            os.remove(path)
+    except OSError:
+        pass

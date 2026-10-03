@@ -1,0 +1,135 @@
+# Full stack: infra + API + workers + scheduler + dashboard + a demo target app.
+# Host ports are offset (5433/6380/9000) to avoid clashing with other local services.
+name: qa-platform
+
+x-backend-env: &backend-env
+  ENVIRONMENT: ${ENVIRONMENT:-development}
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  SECRET_KEY: ${SECRET_KEY:?SECRET_KEY must be set (see .env.example)}
+  ENCRYPTION_KEY: ${ENCRYPTION_KEY:?ENCRYPTION_KEY must be set (see .env.example)}
+  DATABASE_URL: postgresql+psycopg://qa:${POSTGRES_PASSWORD:-qa}@postgres:5432/qa
+  REDIS_URL: redis://redis:6379/0
+  STORAGE_BACKEND: s3
+  S3_ENDPOINT_URL: http://objectstore:9000
+  S3_ACCESS_KEY: ${S3_ACCESS_KEY:-qa-access}
+  S3_SECRET_KEY: ${S3_SECRET_KEY:-qa-secret-change-me}
+  S3_BUCKET: qa-evidence
+  CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
+  LLM_PROVIDER: ${LLM_PROVIDER:-openai}
+  LLM_BASE_URL: ${LLM_BASE_URL:-https://api.openai.com/v1}
+  LLM_API_KEY: ${LLM_API_KEY:-}
+  OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+  GROQ_API_KEY: ${GROQ_API_KEY:-}
+  LLM_MODEL: ${LLM_MODEL:-gpt-4o-mini}
+  LLM_VISION_MODEL: ${LLM_VISION_MODEL:-gpt-4o-mini}
+  LLM_ANALYSIS_MODEL: ${LLM_ANALYSIS_MODEL:-}
+  LLM_COMPACT_CONTEXT: ${LLM_COMPACT_CONTEXT:-false}
+  LLM_CONTEXT_WINDOW_TOKENS: ${LLM_CONTEXT_WINDOW_TOKENS:-128000}
+  LLM_MAX_OUTPUT_TOKENS: ${LLM_MAX_OUTPUT_TOKENS:-16384}
+  LLM_TOKENS_PER_MINUTE: ${LLM_TOKENS_PER_MINUTE:-0}
+  MAX_AI_FAILURE_ANALYSES: ${MAX_AI_FAILURE_ANALYSES:-0}
+  LLM_FALLBACK_BASE_URL: ${LLM_FALLBACK_BASE_URL:-}
+  LLM_FALLBACK_API_KEY: ${LLM_FALLBACK_API_KEY:-}
+  LLM_FALLBACK_MODEL: ${LLM_FALLBACK_MODEL:-}
+  LLM_FALLBACK_TOKENS_PER_MINUTE: ${LLM_FALLBACK_TOKENS_PER_MINUTE:-0}
+  SECRET_BACKEND: ${SECRET_BACKEND:-local}
+  VAULT_ADDR: ${VAULT_ADDR:-}
+  VAULT_TOKEN: ${VAULT_TOKEN:-}
+  ALLOW_PRIVATE_NETWORK_TARGETS: ${ALLOW_PRIVATE_NETWORK_TARGETS:-true}
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: qa
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-qa}
+      POSTGRES_DB: qa
+    ports: ["5433:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U qa -d qa"]
+      interval: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    ports: ["6380:6379"]
+    volumes: [redisdata:/data]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      retries: 10
+
+  # S3-compatible object storage for evidence, traces, reports (SeaweedFS S3 gateway).
+  objectstore:
+    image: chrislusf/seaweedfs:4.47
+    entrypoint: ["/bin/sh", "/etc/seaweedfs/entrypoint.sh"]
+    environment:
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-qa-access}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:-qa-secret-change-me}
+    ports: ["9000:9000"]
+    volumes:
+      - objdata:/data
+      - ./infra/seaweedfs-s3.json.template:/etc/seaweedfs/s3.json.template:ro
+      - ./infra/seaweedfs-entrypoint.sh:/etc/seaweedfs/entrypoint.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:9333/cluster/status || exit 1"]
+      interval: 10s
+      retries: 12
+
+  api:
+    build: ./backend
+    command: ["sh", "-c", "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000 --proxy-headers"]
+    environment: *backend-env
+    ports: ["8000:8000"]
+    volumes: [sites:/srv/sites]
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      objectstore: {condition: service_healthy}
+
+  worker:
+    build: ./backend
+    command: ["celery", "-A", "app.workers.celery_app", "worker", "--loglevel=INFO", "--concurrency=2", "-Q", "default,execution"]
+    environment: *backend-env
+    ipc: host
+    depends_on:
+      api: {condition: service_started}
+
+  scheduler:
+    build: ./backend
+    command: ["celery", "-A", "app.workers.celery_app", "beat", "--loglevel=INFO", "--schedule=/tmp/celerybeat-schedule"]
+    environment: *backend-env
+    depends_on:
+      api: {condition: service_started}
+
+  # Isolated static server for uploaded website code (tests sites before they are deployed). Serves files only.
+  preview:
+    build: ./backend
+    command: ["python", "-m", "app.preview_server"]
+    environment:
+      PREVIEW_SITES_DIR: /srv/sites
+    volumes: [sites:/srv/sites]
+    ports: ["9100-9139:9100-9139"]
+    read_only: true
+    tmpfs: [/tmp]
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000/api/v1}
+    ports: ["3000:3000"]
+    depends_on: [api]
+
+  # Intentionally-buggy sample shop used to demonstrate the full pipeline end-to-end.
+  demo-app:
+    build: ./demo-app
+    ports: ["8088:8088"]
+
+volumes:
+  sites:
+  pgdata:
+  redisdata:
+  objdata:

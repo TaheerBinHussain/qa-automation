@@ -1,0 +1,422 @@
+"""Standard website quality audits, exposed as read-only test actions.
+
+Each audit returns (passed, message, details). `details` is stored with the step result and
+rendered in the report (violations, metrics, offending elements) so both QA engineers and
+developers can see exactly what to fix. None of these audits mutate the application.
+"""
+from __future__ import annotations
+
+import re
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
+from urllib.parse import urljoin, urlparse
+
+from playwright.async_api import Page
+
+from app.services.scope import Scope
+
+ASSETS = Path(__file__).resolve().parents[2] / "assets"
+IMPACT_ORDER = ["minor", "moderate", "serious", "critical"]
+
+AuditResult = tuple[bool, str, dict[str, Any]]
+
+
+def _checks(items: list[dict]) -> dict:
+    """items: [{name, status: passed|failed|warning, detail}] -> summary counted as individual checks."""
+    return {"total": len(items), "passed": sum(1 for i in items if i["status"] != "failed"),
+            "failed": sum(1 for i in items if i["status"] == "failed"),
+            "warnings": sum(1 for i in items if i["status"] == "warning"), "items": items[:200]}
+
+
+@lru_cache(maxsize=1)
+def _axe_source() -> str:
+    return (ASSETS / "axe.min.js").read_text(encoding="utf-8")
+
+
+async def _scroll_through(page: Page, max_steps: int = 12) -> None:
+    """Scroll the page so lazy-loaded images/sections load, then return to the top."""
+    try:
+        await page.evaluate("""async (n) => {
+            const h = () => document.documentElement.scrollHeight;
+            for (let i = 0; i < n && window.scrollY + innerHeight < h(); i++) {
+                window.scrollBy(0, innerHeight); await new Promise(r => setTimeout(r, 120));
+            }
+            window.scrollTo(0, 0);
+        }""", max_steps)
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------------------------------- accessibility
+async def audit_accessibility(page: Page, threshold: str | None) -> AuditResult:
+    """axe-core WCAG 2.0/2.1 A + AA scan. Fails on violations at or above the threshold impact (default: serious)."""
+    level = (threshold or "serious").strip().lower()
+    min_idx = IMPACT_ORDER.index(level) if level in IMPACT_ORDER else 2
+    # evaluate() runs through the DevTools protocol, so the page's CSP cannot block the injected engine.
+    if not await page.evaluate("() => typeof window.axe !== 'undefined'"):
+        await page.evaluate(_axe_source())
+    raw = await page.evaluate("""async () => {
+        const r = await axe.run(document, {runOnly: {type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa']},
+                                           resultTypes: ['violations']});
+        return {violations: r.violations.map(v => ({id: v.id, impact: v.impact, help: v.help, description: v.description,
+                 helpUrl: v.helpUrl, tags: v.tags.filter(t => t.startsWith('wcag')),
+                 count: v.nodes.length, samples: v.nodes.slice(0, 3).map(n => ({target: n.target.join(' '),
+                 html: (n.html || '').slice(0, 160), fix: (n.failureSummary || '').slice(0, 300)}))})),
+                passes: r.passes ? r.passes.map(p => ({id: p.id, help: p.help})) : [], url: location.href};
+    }""")
+    violations = sorted(raw["violations"], key=lambda v: -IMPACT_ORDER.index(v["impact"] or "minor"))
+    blocking = [v for v in violations if IMPACT_ORDER.index(v["impact"] or "minor") >= min_idx]
+    counts = {i: sum(1 for v in violations if v["impact"] == i) for i in reversed(IMPACT_ORDER)}
+    items = [{"name": f"{v['id']}: {v['help']}", "detail": f"{v['impact']} · {v['count']} element(s)",
+              "status": "failed" if IMPACT_ORDER.index(v["impact"] or "minor") >= min_idx else "warning"} for v in violations]
+    items += [{"name": f"{p_['id']}: {p_['help']}", "detail": "rule passed", "status": "passed"} for p_ in raw["passes"]]
+    details = {"type": "accessibility", "standard": "WCAG 2.1 A/AA (axe-core 4.10)", "threshold": IMPACT_ORDER[min_idx],
+               "violations": violations, "counts": counts, "checks": _checks(items)}
+    if blocking:
+        top = ", ".join(f"{v['id']} ({v['impact']}, {v['count']} element{'s' if v['count'] != 1 else ''})" for v in blocking[:4])
+        return False, f"{len(blocking)} accessibility violation type(s) at '{IMPACT_ORDER[min_idx]}' or worse: {top}", details
+    msg = "No accessibility violations at or above threshold" + (f" ({len(violations)} lower-impact issue(s) noted)" if violations else "")
+    return True, msg, details
+
+
+# ---------------------------------------------------------------------------------------------- performance
+_BUDGET_RE = re.compile(r"(load_ms|dcl_ms|lcp_ms|weight_kb|requests|ttfb_ms)\s*<=?\s*(\d+)")
+DEFAULT_BUDGET = "ttfb_ms<=800;dcl_ms<=2500;load_ms<=4000;lcp_ms<=2500;weight_kb<=3000;requests<=100"
+
+
+async def audit_performance(page: Page, budget: str | None) -> AuditResult:
+    """Measures real navigation timings, Largest Contentful Paint, transfer size and request count against a budget."""
+    budgets = {k: int(v) for k, v in _BUDGET_RE.findall(budget or DEFAULT_BUDGET)}
+    try:
+        await page.wait_for_load_state("load", timeout=15000)
+    except Exception:
+        pass
+    m = await page.evaluate("""() => new Promise(resolve => {
+        let lcp = null;
+        try {
+            new PerformanceObserver(list => { const e = list.getEntries(); if (e.length) lcp = e[e.length - 1].startTime; })
+                .observe({type: 'largest-contentful-paint', buffered: true});
+        } catch (e) {}
+        setTimeout(() => {
+            const nav = performance.getEntriesByType('navigation')[0] || {};
+            const res = performance.getEntriesByType('resource');
+            const docBytes = nav.transferSize || nav.encodedBodySize || 0;
+            const bytes = res.reduce((a, r) => a + (r.transferSize || r.encodedBodySize || 0), docBytes);
+            const byType = {};
+            res.forEach(r => { const t = r.initiatorType || 'other'; byType[t] = (byType[t] || 0) + (r.transferSize || r.encodedBodySize || 0); });
+            const largest = res.map(r => ({url: r.name.slice(0, 160), kb: Math.round((r.transferSize || r.encodedBodySize || 0) / 1024)}))
+                .sort((a, b) => b.kb - a.kb).slice(0, 5);
+            resolve({ttfb_ms: Math.round(nav.responseStart || 0), dcl_ms: Math.round(nav.domContentLoadedEventEnd || 0),
+                     load_ms: Math.round(nav.loadEventEnd || 0), lcp_ms: lcp === null ? null : Math.round(lcp),
+                     weight_kb: Math.round(bytes / 1024), document_kb: Math.round(docBytes / 1024), requests: res.length + 1,
+                     by_type_kb: Object.fromEntries(Object.entries(byType).map(([k, v]) => [k, Math.round(v / 1024)])), largest});
+        }, 600);
+    })""")
+    labels = {"ttfb_ms": "time to first byte", "dcl_ms": "DOM ready", "load_ms": "full load", "lcp_ms": "largest contentful paint",
+              "weight_kb": "page weight", "requests": "requests"}
+    over = []
+    for k, limit in budgets.items():
+        v = m.get(k)
+        if v is not None and v > limit:
+            over.append({"metric": k, "value": v, "budget": limit})
+    over_keys = {o["metric"] for o in over}
+    items = [{"name": f"{labels[k]} ≤ {limit}", "detail": f"measured {m.get(k)}",
+              "status": "failed" if k in over_keys else ("warning" if m.get(k) is None else "passed")} for k, limit in budgets.items()]
+    details = {"type": "performance", "metrics": m, "budget": budgets, "over_budget": over, "checks": _checks(items)}
+    if over:
+        parts = [f"{labels[o['metric']]} {o['value']}{'KB' if o['metric'].endswith('kb') else ('ms' if o['metric'].endswith('ms') else '')}"
+                 f" > budget {o['budget']}" for o in over]
+        return False, "Performance budget exceeded: " + "; ".join(parts), details
+    return True, f"Within budget (load {m.get('load_ms')} ms, LCP {m.get('lcp_ms')} ms, {m.get('weight_kb')} KB)", details
+
+
+# ---------------------------------------------------------------------------------------------- SEO
+async def audit_seo(page: Page, mode: str | None) -> AuditResult:
+    info = await page.evaluate("""() => {
+        const meta = n => (document.querySelector(`meta[name="${n}"]`) || {}).content || '';
+        const prop = n => (document.querySelector(`meta[property="${n}"]`) || {}).content || '';
+        return {title: document.title || '', description: meta('description'), viewport: meta('viewport'),
+                robots: meta('robots'), lang: document.documentElement.lang || '',
+                h1: Array.from(document.querySelectorAll('h1')).map(h => h.innerText.trim().slice(0, 80)),
+                canonical: (document.querySelector('link[rel=canonical]') || {}).href || '',
+                og_title: prop('og:title'), og_description: prop('og:description'), og_image: prop('og:image'),
+                favicon: !!document.querySelector('link[rel~=icon]'),
+                images_without_alt: Array.from(document.images).filter(i => !i.hasAttribute('alt')).length,
+                charset: document.characterSet};
+    }""")
+    required, advisory = [], []
+    t = info["title"]
+    if not t:
+        required.append("Missing <title>")
+    elif not 10 <= len(t) <= 70:
+        advisory.append(f"Title length {len(t)} characters (recommended 10-70)")
+    if not info["description"]:
+        required.append("Missing meta description")
+    elif not 50 <= len(info["description"]) <= 160:
+        advisory.append(f"Meta description length {len(info['description'])} (recommended 50-160)")
+    if "width=device-width" not in info["viewport"]:
+        required.append("Missing responsive viewport meta tag")
+    if not info["lang"]:
+        required.append("Missing lang attribute on <html>")
+    if len(info["h1"]) == 0:
+        required.append("No <h1> heading")
+    elif len(info["h1"]) > 1:
+        advisory.append(f"{len(info['h1'])} <h1> headings (one is recommended)")
+    if "noindex" in info["robots"].lower():
+        advisory.append("Page is marked noindex")
+    for k, label in (("canonical", "canonical URL"), ("og_title", "Open Graph title"), ("og_image", "Open Graph image")):
+        if not info[k]:
+            advisory.append(f"Missing {label}")
+    if not info["favicon"]:
+        advisory.append("No favicon declared")
+    if info["images_without_alt"]:
+        advisory.append(f"{info['images_without_alt']} image(s) without alt text")
+    strict = (mode or "").lower() == "strict"
+    failures = required + (advisory if strict else [])
+    names = ["Title present", "Title length 10-70", "Meta description present", "Meta description length 50-160",
+             "Responsive viewport meta", "Language attribute", "Has an H1", "Single H1", "Indexable (no noindex)",
+             "Canonical URL", "Open Graph title", "Open Graph image", "Favicon", "Images have alt text"]
+    keys = ["Missing <title>", "Title length", "Missing meta description", "Meta description length", "viewport", "lang",
+            "No <h1>", "<h1> headings", "noindex", "canonical", "Open Graph title", "Open Graph image", "favicon", "alt text"]
+    items = []
+    for name, key in zip(names, keys):
+        hit_req = next((x for x in required if key.lower() in x.lower()), None)
+        hit_adv = next((x for x in advisory if key.lower() in x.lower()), None)
+        items.append({"name": name, "detail": hit_req or hit_adv or "ok",
+                      "status": "failed" if hit_req or (strict and hit_adv) else ("warning" if hit_adv else "passed")})
+    details = {"type": "seo", "page": info, "required_issues": required, "recommendations": advisory, "checks": _checks(items)}
+    if failures:
+        return False, "SEO/metadata issues: " + "; ".join(failures[:6]), details
+    return True, "Essential metadata present" + (f" ({len(advisory)} recommendation(s))" if advisory else ""), details
+
+
+# ---------------------------------------------------------------------------------------------- security
+async def audit_security(page: Page, scope: Scope, mode: str | None) -> AuditResult:
+    url = page.url
+    parsed = urlparse(url)
+    host = parsed.hostname or ""
+    # Local/sandbox hosts (localhost, docker service names, *.local) are not expected to use HTTPS.
+    local = host in ("localhost", "127.0.0.1") or "." not in host or host.endswith((".local", ".internal", ".test"))
+    if not scope.is_url_allowed(url):
+        return False, "Current page is outside the testing scope", {"type": "security"}
+    resp = await page.context.request.get(url, max_redirects=0, timeout=15000)
+    h = {k.lower(): v for k, v in resp.headers.items()}
+    mixed = await page.evaluate("""() => location.protocol === 'https:' ?
+        performance.getEntriesByType('resource').map(r => r.name).filter(n => n.startsWith('http:')).slice(0, 10) : []""")
+    insecure_forms = await page.evaluate("""() => Array.from(document.forms).filter(f => f.action && f.action.startsWith('http:')).length""")
+    required, advisory = [], []
+    if parsed.scheme != "https" and not local:
+        required.append("Page is not served over HTTPS")
+    if parsed.scheme == "https" and "strict-transport-security" not in h:
+        advisory.append("No Strict-Transport-Security (HSTS) header")
+    if h.get("x-content-type-options", "").lower() != "nosniff":
+        required.append("Missing X-Content-Type-Options: nosniff")
+    csp = h.get("content-security-policy", "")
+    if "x-frame-options" not in h and "frame-ancestors" not in csp:
+        required.append("No clickjacking protection (X-Frame-Options or CSP frame-ancestors)")
+    if not csp:
+        advisory.append("No Content-Security-Policy header")
+    if "referrer-policy" not in h:
+        advisory.append("No Referrer-Policy header")
+    if "server" in h and re.search(r"\d", h["server"]):
+        advisory.append(f"Server header discloses version: {h['server'][:60]}")
+    if "x-powered-by" in h:
+        advisory.append(f"X-Powered-By discloses technology: {h['x-powered-by'][:60]}")
+    if mixed:
+        required.append(f"{len(mixed)} insecure (http) resource(s) loaded on an https page")
+    if insecure_forms:
+        required.append(f"{insecure_forms} form(s) submit over plain http")
+    cookies = [c for c in await page.context.cookies(url) if parsed.scheme == "https"]
+    weak_cookies = [c["name"] for c in cookies if not c.get("secure") or not c.get("httpOnly")]
+    if weak_cookies:
+        advisory.append(f"Cookies without Secure/HttpOnly: {', '.join(weak_cookies[:5])}")
+    shown = {k: h.get(k, "") for k in ("strict-transport-security", "content-security-policy", "x-content-type-options",
+                                        "x-frame-options", "referrer-policy", "permissions-policy", "server")}
+    details = {"type": "security", "url": url, "headers": shown, "required_issues": required, "recommendations": advisory,
+               "mixed_content": mixed}
+    sec_items = [("Served over HTTPS", "HTTPS"), ("HSTS header", "Strict-Transport-Security"), ("X-Content-Type-Options: nosniff", "nosniff"),
+                 ("Clickjacking protection", "clickjacking"), ("Content-Security-Policy", "Content-Security-Policy"),
+                 ("Referrer-Policy", "Referrer-Policy"), ("No server version disclosure", "Server header"),
+                 ("No X-Powered-By disclosure", "X-Powered-By"), ("No mixed content", "insecure (http) resource"),
+                 ("Forms submit over HTTPS", "form(s) submit"), ("Secure / HttpOnly cookies", "Cookies without")]
+    strict = (mode or "").lower() == "strict"
+    items = []
+    for name, key in sec_items:
+        hr = next((x for x in required if key.lower() in x.lower()), None)
+        ha = next((x for x in advisory if key.lower() in x.lower()), None)
+        items.append({"name": name, "detail": hr or ha or "ok",
+                      "status": "failed" if hr or (strict and ha) else ("warning" if ha else "passed")})
+    details["checks"] = _checks(items)
+    failures = required + (advisory if strict else [])
+    if failures:
+        return False, "Security issues: " + "; ".join(failures[:5]), details
+    return True, "Transport and security headers OK" + (f" ({len(advisory)} recommendation(s))" if advisory else ""), details
+
+
+# ---------------------------------------------------------------------------------------------- links & images
+_TEL = re.compile(r"^tel:\+?[\d\s().-]{6,20}$")
+_MAIL = re.compile(r"^mailto:[^@\s]+@[^@\s]+\.[^@\s]+")
+
+
+async def audit_links(page: Page, scope: Scope, limit: str | None) -> AuditResult:
+    """Checks every link: in-scope URLs must respond < 400; tel:/mailto: must be well-formed; #anchors must exist."""
+    max_checks = int(limit) if (limit or "").isdigit() else 60
+    links = await page.evaluate("""() => Array.from(document.querySelectorAll('a[href]')).map(a => ({
+        href: a.href, raw: a.getAttribute('href'), text: (a.innerText || a.getAttribute('aria-label') || '').trim().slice(0, 60)}))""")
+    anchors = set(await page.evaluate("() => Array.from(document.querySelectorAll('[id],[name]')).map(e => e.id || e.getAttribute('name'))"))
+    checked: dict[str, int | str] = {}
+    broken, malformed, missing_anchor, external = [], [], [], []
+    base = page.url.split("#")[0]
+    for l in links:
+        raw, href = l["raw"] or "", l["href"]
+        if raw.startswith("#"):
+            frag = raw[1:]
+            if frag and frag not in anchors:
+                missing_anchor.append({"href": raw, "text": l["text"]})
+            continue
+        if href.startswith("tel:"):
+            if not _TEL.match(href.replace("%20", " ")):
+                malformed.append({"href": href, "text": l["text"], "problem": "invalid phone number format"})
+            continue
+        if href.startswith("mailto:"):
+            if not _MAIL.match(href):
+                malformed.append({"href": href, "text": l["text"], "problem": "invalid email address"})
+            continue
+        if href.startswith("javascript:") or not href.startswith(("http://", "https://")):
+            continue
+        target = href.split("#")[0]
+        if target == base:
+            frag = urlparse(href).fragment
+            if frag and frag not in anchors:
+                missing_anchor.append({"href": href, "text": l["text"]})
+            continue
+        if not scope.is_url_allowed(target):
+            external.append({"href": href[:200], "text": l["text"]})
+            continue
+        if target in checked or len(checked) >= max_checks:
+            continue
+        try:
+            r = await page.context.request.get(target, timeout=15000, max_redirects=5)
+            checked[target] = r.status
+            if r.status >= 400:
+                broken.append({"href": target, "text": l["text"], "status": r.status})
+        except Exception as exc:
+            checked[target] = "error"
+            broken.append({"href": target, "text": l["text"], "status": str(exc)[:80]})
+    bad_hrefs = {b["href"] for b in broken} | {m["href"] for m in malformed} | {m["href"] for m in missing_anchor}
+    items = [{"name": f"{(l['text'] or l['raw'] or '')[:50]} → {l['href'][:120]}",
+              "detail": "outside scope, not fetched" if any(e["href"] == l["href"][:200] for e in external) else "ok",
+              "status": "failed" if (l["href"] in bad_hrefs or l["href"].split("#")[0] in bad_hrefs or l["raw"] in bad_hrefs)
+              else ("warning" if any(e["href"] == l["href"][:200] for e in external) else "passed")}
+             for l in links if not (l["href"] or "").startswith("javascript:")]
+    details = {"type": "links", "checks": _checks(items), "total_links": len(links), "checked": len(checked), "broken": broken,
+               "malformed": malformed, "missing_anchors": missing_anchor,
+               "external_not_checked": external[:30], "note": "External links are listed but not requested (outside testing scope)."}
+    problems = broken + malformed + missing_anchor
+    if problems:
+        parts = []
+        if broken:
+            parts.append(f"{len(broken)} broken link(s) e.g. {broken[0]['href']} -> {broken[0]['status']}")
+        if malformed:
+            parts.append(f"{len(malformed)} malformed tel/mailto link(s)")
+        if missing_anchor:
+            parts.append(f"{len(missing_anchor)} in-page link(s) to missing sections e.g. {missing_anchor[0]['href']}")
+        return False, "; ".join(parts), details
+    return True, f"{len(links)} links OK ({len(checked)} fetched, {len(external)} external not fetched)", details
+
+
+async def audit_images(page: Page) -> AuditResult:
+    await _scroll_through(page)
+    await page.wait_for_timeout(400)
+    imgs = await page.evaluate("""() => Array.from(document.images).map(i => ({src: (i.currentSrc || i.src || '').slice(0, 160),
+        loaded: i.complete && i.naturalWidth > 0, alt: i.getAttribute('alt'), w: i.naturalWidth, h: i.naturalHeight,
+        shown_w: i.clientWidth, lazy: i.loading === 'lazy'}))""")
+    broken = [i for i in imgs if not i["loaded"] and i["src"]]
+    oversized = [i for i in imgs if i["loaded"] and i["shown_w"] and i["w"] > 2.5 * i["shown_w"] and i["w"] > 1200]
+    no_alt = [i for i in imgs if i["alt"] is None]
+    items = [{"name": (i["src"] or "(inline image)")[:120], "detail": "loaded" if i["loaded"] else "failed to load",
+              "status": "passed" if i["loaded"] or not i["src"] else "failed"} for i in imgs]
+    details = {"type": "images", "checks": _checks(items), "total": len(imgs), "broken": broken[:20], "missing_alt": [i["src"] for i in no_alt][:20],
+               "oversized": [{"src": i["src"], "natural_width": i["w"], "displayed_width": i["shown_w"]} for i in oversized][:10]}
+    if broken:
+        return False, f"{len(broken)} of {len(imgs)} image(s) failed to load, e.g. {broken[0]['src'][:100]}", details
+    extra = []
+    if no_alt:
+        extra.append(f"{len(no_alt)} without alt text")
+    if oversized:
+        extra.append(f"{len(oversized)} much larger than displayed")
+    return True, f"All {len(imgs)} image(s) loaded" + (f" ({'; '.join(extra)})" if extra else ""), details
+
+
+# ---------------------------------------------------------------------------------------------- layout & keyboard
+async def assert_no_horizontal_scroll(page: Page) -> AuditResult:
+    await page.wait_for_timeout(300)
+    r = await page.evaluate("""() => {
+        const vw = document.documentElement.clientWidth;
+        const sw = document.documentElement.scrollWidth;
+        const off = [];
+        if (sw > vw + 1) {
+            for (const el of document.querySelectorAll('body *')) {
+                const b = el.getBoundingClientRect();
+                if (b.right > vw + 1 && b.width > 0 && getComputedStyle(el).position !== 'fixed') {
+                    off.push({tag: el.tagName.toLowerCase(), id: el.id || '', cls: (el.className && el.className.baseVal === undefined ? String(el.className) : '').slice(0, 60),
+                              right: Math.round(b.right), text: (el.innerText || '').trim().slice(0, 40)});
+                    if (off.length >= 8) break;
+                }
+            }
+        }
+        return {viewport_width: vw, content_width: sw, offenders: off};
+    }""")
+    details = {"type": "layout", **r}
+    if r["content_width"] > r["viewport_width"] + 1:
+        return False, (f"Content is {r['content_width']}px wide in a {r['viewport_width']}px viewport "
+                       f"(horizontal scrolling); widest element: {r['offenders'][0]['tag'] if r['offenders'] else 'unknown'}"), details
+    return True, f"Layout fits the {r['viewport_width']}px viewport", details
+
+
+async def audit_keyboard(page: Page, presses: str | None) -> AuditResult:
+    n = int(presses) if (presses or "").isdigit() else 15
+    await page.evaluate("() => { document.activeElement && document.activeElement.blur && document.activeElement.blur(); window.scrollTo(0,0); }")
+    total_focusable = await page.evaluate("""() => Array.from(document.querySelectorAll(
+        'a[href], button, input:not([type=hidden]), select, textarea, [tabindex]:not([tabindex="-1"])'))
+        .filter(e => e.offsetParent !== null && !e.disabled).length""")
+    stops, no_indicator = [], []
+    for _ in range(min(n, max(total_focusable, 1))):
+        await page.keyboard.press("Tab")
+        info = await page.evaluate("""() => {
+            const e = document.activeElement;
+            if (!e || e === document.body) return null;
+            const s = getComputedStyle(e);
+            const visible = (s.outlineStyle !== 'none' && parseFloat(s.outlineWidth) > 0) || (s.boxShadow && s.boxShadow !== 'none');
+            return {tag: e.tagName.toLowerCase(), name: (e.innerText || e.getAttribute('aria-label') || e.value || '').trim().slice(0, 40),
+                    focus_visible: visible};
+        }""")
+        if info is None:
+            continue
+        stops.append(info)
+        if not info["focus_visible"]:
+            no_indicator.append(info)
+    items = [{"name": f"Tab stop {n + 1}: {st_['tag']} '{st_['name']}'", "detail": "focus visible" if st_["focus_visible"] else "no visible focus",
+              "status": "passed" if st_["focus_visible"] else "failed"} for n, st_ in enumerate(stops)]
+    if total_focusable and not stops:
+        items = [{"name": "Tab reaches interactive elements", "detail": "no element received focus", "status": "failed"}]
+    details = {"type": "keyboard", "checks": _checks(items), "focusable_elements": total_focusable, "tab_stops": stops,
+               "without_visible_focus": no_indicator}
+    if total_focusable and not stops:
+        return False, "Keyboard Tab does not reach any interactive element", details
+    if stops and len(no_indicator) > len(stops) / 2:
+        return False, f"{len(no_indicator)} of {len(stops)} focused elements show no visible focus indicator (WCAG 2.4.7)", details
+    return True, f"Keyboard reaches {len(stops)} element(s) with visible focus", details
+
+
+async def assert_in_viewport(page: Page, locator) -> AuditResult:
+    await page.wait_for_timeout(500)  # allow smooth scrolling to finish
+    box = await locator.bounding_box()
+    vh = await page.evaluate("() => innerHeight")
+    details = {"type": "viewport", "box": box, "viewport_height": vh}
+    if box is None:
+        return False, "Target element is not rendered", details
+    if box["y"] + box["height"] < 0 or box["y"] > vh:
+        return False, f"Target element is outside the visible area (top at {round(box['y'])}px, viewport {vh}px)", details
+    return True, "Target section is scrolled into view", details

@@ -1,0 +1,690 @@
+"""Application Discovery Engine (spec §5).
+
+Crawls from the supplied URL within the configured scope, builds a structured,
+normalized Application Map JSON artifact: pages/routes, titles, visible text,
+interactive elements with stable locators, forms with observable validation,
+links/navigation graph, console errors, network/API calls and candidate journeys.
+
+Safety: never clicks destructive controls, never follows logout links, never
+leaves the allowlist (enforced by request interception), respects robots.txt
+when configured, and only probes validation in-page without submitting unless
+form probing is authorized for non-destructive forms.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any, Awaitable, Callable
+from urllib import robotparser
+from urllib.parse import urldefrag, urljoin, urlparse
+
+import httpx
+from playwright.async_api import Page, async_playwright
+
+from app.core.redaction import redact_text
+from app.schemas.domain import APP_MAP_SCHEMA_VERSION
+from app.services.discovery.extract import EXTRACT_JS, PROBE_VALIDATION_JS
+from app.services.execution.browser import (
+    AuthConfig,
+    PageTelemetry,
+    launch_browser,
+    new_isolated_context,
+    perform_form_login,
+)
+from app.services.scope import Scope, summarize_blocked
+
+logger = logging.getLogger(__name__)
+
+LOGOUT_RE = re.compile(r"(log[-_ ]?out|sign[-_ ]?out|logoff)", re.I)
+SKIP_EXT_RE = re.compile(r"\.(pdf|zip|gz|tar|rar|7z|exe|dmg|msi|jpg|jpeg|png|gif|svg|webp|ico|mp4|mp3|wav|avi|mov|woff2?|ttf|eot|css|js|map|xml|json|csv|xlsx?|docx?|pptx?)$", re.I)
+DESTRUCTIVE_PATH_RE = re.compile(r"/(delete|remove|destroy|drop|unsubscribe|deactivate|cancel|purge)(/|$|\?)", re.I)
+
+
+@dataclass
+class DiscoveryConfig:
+    start_url: str
+    allowed_domains: list[str]
+    excluded_paths: list[str] = field(default_factory=list)
+    max_pages: int = 25
+    max_depth: int = 3
+    respect_robots: bool = True
+    allow_form_probing: bool = True
+    allow_destructive: bool = False
+    browser: str = "chromium"
+    viewport: tuple[int, int] = (1366, 768)
+    auth: AuthConfig | None = None
+    page_timeout_ms: int = 30000
+    capture_screenshots: bool = True
+    allow_private: bool = True
+    explore_interactions: bool = True
+    max_interactions: int = 24  # safe clicks per page to reveal dynamic UI (menus, modals, carts, tabs)
+
+
+ProgressCb = Callable[[int, str], Awaitable[None] | None]
+CancelCb = Callable[[], bool]
+ScreenshotSink = Callable[[str, bytes], str]  # (page_key, png) -> object key
+
+
+def normalize_url(url: str) -> str:
+    url, _ = urldefrag(url)
+    p = urlparse(url)
+    path = p.path or "/"
+    if len(path) > 1 and path.endswith("/"):
+        path = path[:-1]
+    # Drop volatile tracking parameters for dedup; keep other query params (they can change content).
+    query = "&".join(sorted(q for q in p.query.split("&") if q and not q.lower().startswith(("utm_", "fbclid", "gclid"))))
+    return f"{p.scheme}://{(p.netloc or '').lower()}{path}" + (f"?{query}" if query else "")
+
+
+def route_of(url: str) -> str:
+    p = urlparse(url)
+    return (p.path or "/") + (f"?{p.query}" if p.query else "")
+
+
+def classify_page(extracted: dict, url: str) -> list[str]:
+    """Classify a page from its own content (title, headings, path, forms, inputs) — not shared navigation."""
+    kinds: set[str] = set()
+    title = re.split(r"\s[|\-–—]\s", extracted.get("title", ""))[0]
+    path = urlparse(url).path.lower()
+    text = (title + " " + " ".join(h["text"] for h in extracted.get("headings", [])) + " " + path).lower()
+    forms = extracted.get("forms", [])
+    elements = extracted.get("elements", [])
+    fields = [e for e in elements if e.get("tag") in ("input", "textarea", "select")]
+    field_names = " ".join((e.get("field_name", "") + " " + e.get("label", "")).lower() for e in fields)
+    if any(f.get("password_fields", 0) >= 2 for f in forms) or (re.search(r"sign ?up|register|create (an )?account", text) and forms):
+        kinds.add("registration")
+    elif any(f.get("has_password") for f in forms):
+        kinds.add("login")
+    if any(e.get("input_type") == "search" for e in fields) or re.search(r"\b(q|query|search)\b", field_names):
+        kinds.add("search")
+    if re.search(r"checkout|payment|billing|shipping", text) or re.search(r"\bcard\b|cvv|expiry", field_names):
+        kinds.add("checkout")
+    if re.search(r"\bcart\b|basket", text):
+        kinds.add("cart")
+    if re.search(r"profile|account settings|my account|settings", text):
+        kinds.add("profile")
+    if re.search(r"contact|support|feedback", text) and forms:
+        kinds.add("contact")
+    if any(e.get("is_logout") for e in elements):
+        kinds.add("authenticated_area")
+    btn_text = " ".join(e.get("accessible_name", "").lower() for e in elements if e.get("element_type") == "button")
+    if re.search(r"\b(add|new|create)\b", btn_text) and re.search(r"\b(edit|update|delete|remove)\b", btn_text):
+        kinds.add("crud")
+    if re.search(r"dashboard|overview", text):
+        kinds.add("dashboard")
+    if re.search(r"products?|catalog|items?\b", text) or re.search(r"add to (cart|basket|bag)", btn_text):
+        kinds.add("catalog")
+    if path in ("", "/"):
+        kinds.add("home")
+    if forms and not kinds - {"authenticated_area", "home"}:
+        kinds.add("form")
+    return sorted(kinds) or ["content"]
+
+
+def build_locators(el: dict) -> list[dict]:
+    """Stable locators ordered by robustness: test id, role+name, label, placeholder, text, css, xpath."""
+    locs: list[dict] = []
+    if el.get("test_id"):
+        locs.append({"strategy": "testid", "value": el["test_id"], "attr": el.get("test_id_attr", "data-testid")})
+    if el.get("role") and el.get("accessible_name"):
+        locs.append({"strategy": "role", "role": el["role"], "value": el["accessible_name"][:120]})
+    if el.get("label"):
+        locs.append({"strategy": "label", "value": el["label"][:120]})
+    if el.get("placeholder"):
+        locs.append({"strategy": "placeholder", "value": el["placeholder"][:120]})
+    if el.get("element_type") in ("link", "button") and el.get("text") and len(el["text"]) <= 60:
+        locs.append({"strategy": "text", "value": el["text"]})
+    if el.get("css"):
+        locs.append({"strategy": "css", "value": el["css"]})
+    if el.get("xpath"):
+        locs.append({"strategy": "xpath", "value": el["xpath"]})
+    return locs
+
+
+def _mark_ambiguous(elements: list[dict]) -> None:
+    """Flag elements whose role+name is shared with another element; tests then prefer a unique locator."""
+    seen: dict[tuple, int] = {}
+    for e in elements:
+        k = (e.get("role"), (e.get("accessible_name") or "").strip().lower())
+        seen[k] = seen.get(k, 0) + 1
+    for e in elements:
+        k = (e.get("role"), (e.get("accessible_name") or "").strip().lower())
+        e["ambiguous_name"] = seen[k] > 1 and bool(k[1])
+        if e["ambiguous_name"] and e.get("href") and e["element_type"] == "link":
+            href_css = {"strategy": "css", "value": f'a[href="{e["href"]}"]'}
+            if href_css not in e["locators"]:
+                e["locators"].insert(0, href_css)
+
+
+def derive_journeys(pages: list[dict]) -> list[dict]:
+    """Deterministic candidate journeys from page classifications and the navigation graph."""
+    journeys: list[dict] = []
+    by_kind: dict[str, list[dict]] = {}
+    for p in pages:
+        for k in p["page_kinds"]:
+            by_kind.setdefault(k, []).append(p)
+    templates = [
+        ("registration", "User registration", ["registration"]),
+        ("login", "User login", ["login"]),
+        ("search", "Search", ["search"]),
+        ("crud", "Create / read / update / delete records", ["crud"]),
+        ("checkout", "Browse, add to cart and checkout", ["catalog", "cart", "checkout"]),
+        ("profile_update", "Update profile / account settings", ["profile"]),
+        ("contact", "Submit contact / support form", ["contact"]),
+    ]
+    for jtype, name, kinds in templates:
+        involved = [p for k in kinds for p in by_kind.get(k, [])]
+        if not involved:
+            continue
+        seen, ordered = set(), []
+        for p in involved:
+            if p["page_key"] not in seen:
+                seen.add(p["page_key"])
+                ordered.append(p["page_key"])
+        coverage = sum(1 for k in kinds if by_kind.get(k)) / len(kinds)
+        journeys.append({
+            "journey_key": f"J-{len(journeys) + 1:03d}", "name": name, "type": jtype, "page_refs": ordered[:8],
+            "steps": [f"Visit {next(p['route'] for p in pages if p['page_key'] == k)}" for k in ordered[:8]],
+            "confidence": round(0.5 + 0.4 * coverage, 2), "inferred": coverage < 1.0, "source": "heuristic",
+        })
+    if any(p.get("has_logout") for p in pages):
+        logout_pages = [p["page_key"] for p in pages if p.get("has_logout")][:3]
+        journeys.append({"journey_key": f"J-{len(journeys) + 1:03d}", "name": "Logout", "type": "logout",
+                         "page_refs": logout_pages, "steps": ["Click the logout control", "Verify session ended"],
+                         "confidence": 0.8, "inferred": False, "source": "heuristic"})
+    return journeys
+
+
+class Crawler:
+    def __init__(self, config: DiscoveryConfig, *, progress: ProgressCb | None = None, cancelled: CancelCb | None = None,
+                 screenshot_sink: ScreenshotSink | None = None) -> None:
+        self.cfg = config
+        self.scope = Scope(allowed_domains=config.allowed_domains, excluded_paths=config.excluded_paths,
+                           allow_private=config.allow_private)
+        self.progress = progress
+        self.cancelled = cancelled or (lambda: False)
+        self.screenshot_sink = screenshot_sink
+        self.robots: robotparser.RobotFileParser | None = None
+        self.errors: list[dict] = []
+        self.element_counter = 0
+        self.form_counter = 0
+        self.secrets = config.auth.secret_values() if config.auth else []
+
+    async def _report(self, pct: int, msg: str) -> None:
+        if self.progress:
+            r = self.progress(pct, msg)
+            if asyncio.iscoroutine(r):
+                await r
+
+    def _load_robots(self) -> None:
+        if not self.cfg.respect_robots:
+            return
+        p = urlparse(self.cfg.start_url)
+        robots_url = f"{p.scheme}://{p.netloc}/robots.txt"
+        if not self.scope.is_url_allowed(robots_url):
+            return
+        try:
+            r = httpx.get(robots_url, timeout=10, follow_redirects=False)
+            rp = robotparser.RobotFileParser()
+            rp.parse(r.text.splitlines() if r.status_code == 200 else [])
+            self.robots = rp
+        except Exception as exc:
+            self.errors.append({"stage": "robots", "error": str(exc)[:300]})
+
+    def _robots_allows(self, url: str) -> bool:
+        if not self.robots:
+            return True
+        return self.robots.can_fetch("QAPlatformBot", url) and self.robots.can_fetch("*", url)
+
+    def _should_visit(self, url: str) -> tuple[bool, str]:
+        if not self.scope.is_url_allowed(url):
+            return False, "out_of_scope"
+        if self.scope.is_path_excluded(url):
+            return False, "excluded_path"
+        if SKIP_EXT_RE.search(urlparse(url).path):
+            return False, "non_html_resource"
+        if LOGOUT_RE.search(url):
+            return False, "logout_link"
+        if not self.cfg.allow_destructive and DESTRUCTIVE_PATH_RE.search(urlparse(url).path + "?"):
+            return False, "destructive_link"
+        if not self._robots_allows(url):
+            return False, "robots_disallowed"
+        return True, ""
+
+    async def run(self) -> dict[str, Any]:
+        started = time.monotonic()
+        await asyncio.to_thread(self._load_robots)
+        start = normalize_url(self.cfg.start_url)
+        pages: list[dict] = []
+        navigation: list[dict] = []
+        skipped: dict[str, int] = {}
+        recorded: dict[str, str] = {}  # normalized url -> page_key
+        auth_status = "not_required"
+        auth = self.cfg.auth if self.cfg.auth and self.cfg.auth.auth_type != "none" else None
+
+        # Two phases when auth is configured: public (anonymous) pages first, then the authenticated area.
+        # Pages first seen in the authenticated phase are marked requires_auth.
+        phases: list[tuple[str, AuthConfig | None, int]] = []
+        if auth:
+            anon_budget = max(5, self.cfg.max_pages // 2)
+            phases = [("anonymous", None, anon_budget), ("authenticated", auth, self.cfg.max_pages)]
+        else:
+            phases = [("anonymous", None, self.cfg.max_pages)]
+
+        async with async_playwright() as pw:
+            browser = await launch_browser(pw, self.cfg.browser)
+            try:
+                for phase, phase_auth, budget in phases:
+                    if self.cancelled():
+                        break
+                    seeds: list[tuple[str, int, str | None]] = [(start, 0, None)]
+                    context = await new_isolated_context(browser, self.scope, auth=phase_auth, viewport=self.cfg.viewport)
+                    try:
+                        page = await context.new_page()
+                        page.set_default_timeout(self.cfg.page_timeout_ms)
+                        if phase == "anonymous" and auth and auth.login_url:
+                            seeds.append((normalize_url(auth.login_url), 1, None))
+                        if phase_auth and phase_auth.auth_type == "form_login":
+                            await self._report(3, "Authenticating")
+                            ok, msg = await perform_form_login(page, phase_auth, self.cfg.page_timeout_ms)
+                            auth_status = "authenticated" if ok else "failed"
+                            if not ok:
+                                self.errors.append({"stage": "authentication", "error": msg})
+                                break
+                            seeds.insert(0, (normalize_url(page.url), 0, None))
+                        elif phase_auth:
+                            auth_status = "configured"
+                        await self._crawl_phase(page, seeds, phase, budget, pages, recorded, navigation, skipped)
+                    finally:
+                        await context.close()
+                if auth and any(p.get("discovered_in") == "authenticated" for p in pages):
+                    await self._verify_protection(browser, pages)
+            finally:
+                await browser.close()
+
+        navigation = [dict(t) for t in {tuple(sorted(e.items())) for e in navigation if e.get("from") and e.get("to")}]
+
+        journeys = derive_journeys(pages)
+        api_endpoints: dict[str, dict] = {}
+        for p in pages:
+            for call in p["api_calls"]:
+                key = f"{call['method']} {urlparse(call['url']).path}"
+                api_endpoints.setdefault(key, {"method": call["method"], "path": urlparse(call["url"]).path,
+                                               "statuses": [], "observed_on": []})
+                ep = api_endpoints[key]
+                if call["status"] not in ep["statuses"]:
+                    ep["statuses"].append(call["status"])
+                if p["page_key"] not in ep["observed_on"]:
+                    ep["observed_on"].append(p["page_key"])
+
+        return {
+            "schema_version": APP_MAP_SCHEMA_VERSION,
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "target": {"start_url": self.cfg.start_url, "allowed_domains": self.cfg.allowed_domains,
+                       "excluded_paths": self.cfg.excluded_paths, "max_pages": self.cfg.max_pages,
+                       "max_depth": self.cfg.max_depth, "respect_robots": self.cfg.respect_robots},
+            "authentication": {"status": auth_status, "type": self.cfg.auth.auth_type if self.cfg.auth else "none"},
+            "pages": pages,
+            "navigation": navigation,
+            "journeys": journeys,
+            "api_endpoints": list(api_endpoints.values()),
+            "blocked_requests": self.scope.blocked[:200],
+            "blocked_hosts": summarize_blocked(self.scope.blocked),
+            "skipped_links": skipped,
+            "errors": self.errors,
+            "stats": {
+                "pages": len(pages),
+                "elements": sum(len(p["elements"]) for p in pages),
+                "forms": sum(len(p["forms"]) for p in pages),
+                "journeys": len(journeys),
+                "console_errors": sum(len(p["console_errors"]) for p in pages),
+                "network_errors": sum(len(p["network_errors"]) for p in pages),
+                "blocked_requests": len(self.scope.blocked),
+                "duration_ms": int((time.monotonic() - started) * 1000),
+            },
+        }
+
+    async def _verify_protection(self, browser, pages: list[dict]) -> None:
+        """Determine requires_auth from observed behaviour: request each page anonymously (no redirects followed)."""
+        await self._report(92, "Verifying which pages require authentication")
+        context = await new_isolated_context(browser, self.scope, auth=None, viewport=self.cfg.viewport)
+        try:
+            for p in pages:
+                if p.get("discovered_in") != "authenticated":
+                    continue
+                try:
+                    r = await context.request.get(p["url"], max_redirects=0, timeout=15000)
+                    location = r.headers.get("location", "")
+                    protected = r.status in (401, 403) or (r.status in (301, 302, 303, 307, 308) and bool(
+                        re.search(r"log[-_]?in|sign[-_]?in|auth|sso", location, re.I)))
+                    p["requires_auth"] = protected
+                    p["auth_check"] = {"method": "anonymous_http", "status": r.status,
+                                       "redirect": route_of(urljoin(p["url"], location)) if location else ""}
+                except Exception as exc:
+                    p["auth_check"] = {"method": "anonymous_http", "error": str(exc)[:200]}
+        finally:
+            await context.close()
+
+    async def _crawl_phase(self, page: Page, seeds: list, phase: str, budget: int, pages: list[dict],
+                           recorded: dict[str, str], navigation: list[dict], skipped: dict[str, int]) -> None:
+        queue: deque[tuple[str, int, str | None]] = deque(seeds)
+        visited: set[str] = set()
+        visits = 0
+        max_visits = self.cfg.max_pages * 3
+        while queue and len(pages) < min(budget, self.cfg.max_pages) and visits < max_visits:
+            if self.cancelled():
+                self.errors.append({"stage": "crawl", "error": "cancelled by user"})
+                return
+            url, depth, parent = queue.popleft()
+            if url in visited:
+                continue
+            ok, reason = self._should_visit(url)
+            if not ok:
+                skipped[reason] = skipped.get(reason, 0) + 1
+                continue
+            visited.add(url)
+            visits += 1
+            await self._report(5 + int(85 * len(pages) / max(self.cfg.max_pages, 1)),
+                               f"Mapping ({phase}) page {len(pages) + 1}/{self.cfg.max_pages}: {route_of(url)}")
+            info = await self._visit(page, url, depth, len(pages) + 1)
+            if info is None:
+                continue
+            final = normalize_url(info["url"])
+            visited.add(final)
+            if final in recorded:
+                # Already mapped (redirect or seen in the public phase): keep the edge, still follow its links.
+                if parent and parent != recorded[final]:
+                    navigation.append({"from": parent, "to": recorded[final], "via": "redirect" if final != url else "link"})
+            else:
+                info["discovered_in"] = phase
+                info["requires_auth"] = phase == "authenticated"
+                if final != url:
+                    info["redirected_from"] = route_of(url)
+                recorded[final] = info["page_key"]
+                pages.append(info)
+                if parent:
+                    navigation.append({"from": parent, "to": info["page_key"], "via": "link"})
+            if depth < self.cfg.max_depth:
+                for link in info["links"]:
+                    if link["internal"]:
+                        nxt = normalize_url(link["href"])
+                        if nxt not in visited:
+                            queue.append((nxt, depth + 1, recorded.get(final)))
+
+    async def _visit(self, page: Page, url: str, depth: int, index: int) -> dict | None:
+        telemetry = PageTelemetry(secrets=self.secrets)
+        telemetry.attach(page)
+        status = None
+        try:
+            resp = await page.goto(url, wait_until="domcontentloaded", timeout=self.cfg.page_timeout_ms)
+            status = resp.status if resp else None
+            try:
+                await page.wait_for_load_state("networkidle", timeout=5000)
+            except Exception:
+                pass
+            extracted = await page.evaluate(EXTRACT_JS)
+        except Exception as exc:
+            self.errors.append({"stage": "visit", "url": redact_text(url), "error": redact_text(str(exc))[:400]})
+            return None
+        finally:
+            for ev, fn in (("console", telemetry._on_console), ("pageerror", telemetry._on_pageerror),
+                           ("response", telemetry._on_response), ("requestfailed", telemetry._on_requestfailed),
+                           ("request", telemetry._on_request), ("requestfinished", telemetry._on_request_done)):
+                page.remove_listener(ev, fn)
+
+        page_key = f"P-{index:03d}"
+        final_url = extracted.get("url") or page.url
+        # Elements
+        elements: list[dict] = []
+        form_keys: dict[int, str] = {}
+        forms_out: list[dict] = []
+        for f in extracted.get("forms", []):
+            self.form_counter += 1
+            fk = f"F-{self.form_counter:03d}"
+            form_keys[f["form_index"]] = fk
+            forms_out.append({**f, "form_key": fk, "fields": [], "submit_element_key": None, "validation_observed": []})
+        for el in extracted.get("elements", []):
+            fk = form_keys.get(el.get("form_index", -1), "")
+            item = self._make_element(el, fk)
+            ek = item["element_key"]
+            elements.append(item)
+            if fk:
+                form = next(x for x in forms_out if x["form_key"] == fk)
+                if el["element_type"] == "button" and (el["input_type"] == "submit" or el["tag"] == "button"):
+                    form["submit_element_key"] = form["submit_element_key"] or ek
+                else:
+                    form["fields"].append(ek)
+
+        # Observable validation (in-page, no submission).
+        for f in forms_out:
+            if self.cfg.allow_form_probing and (self.cfg.allow_destructive or not f["is_destructive"]):
+                try:
+                    f["validation_observed"] = await page.evaluate(PROBE_VALIDATION_JS, f["form_index"])
+                except Exception as exc:
+                    f["validation_observed"] = []
+                    self.errors.append({"stage": "validation_probe", "url": url, "error": str(exc)[:200]})
+
+        links = []
+        for l in extracted.get("links", []):
+            href = urljoin(final_url, l["href"])
+            if not href.startswith(("http://", "https://")):
+                continue
+            links.append({"href": redact_text(href, extra_secrets=self.secrets), "text": l["text"],
+                          "internal": self.scope.is_url_allowed(href)})
+
+        screenshot_key = ""
+        if self.cfg.capture_screenshots and self.screenshot_sink:
+            try:
+                png = await page.screenshot(full_page=False, type="png")
+                screenshot_key = self.screenshot_sink(page_key, png)
+            except Exception as exc:
+                self.errors.append({"stage": "screenshot", "url": url, "error": str(exc)[:200]})
+
+        info = {
+            "page_key": page_key,
+            "url": redact_text(final_url, extra_secrets=self.secrets),
+            "route": route_of(final_url),
+            "title": extracted.get("title", "")[:300],
+            "depth": depth,
+            "status_code": status,
+            "headings": extracted.get("headings", []),
+            "visible_text": redact_text(extracted.get("visible_text", ""), extra_secrets=self.secrets, pii=True),
+            "meta_description": extracted.get("meta_description", ""),
+            "observed_error_texts": extracted.get("error_texts", []),
+            "forms": forms_out,
+            "elements": elements,
+            "links": links[:300],
+            "console_errors": telemetry.console[:50],
+            "network_errors": telemetry.network_failures[:50],
+            "api_calls": telemetry.api_calls[:100],
+            "screenshot_key": screenshot_key,
+            "has_logout": any(e["is_logout"] for e in elements),
+        }
+        _mark_ambiguous(elements)
+        info["fragment_targets"] = extracted.get("fragment_targets", [])
+        info["page_kinds"] = classify_page(extracted, final_url)
+        info["states"] = []
+        if self.cfg.explore_interactions:
+            try:
+                info["states"] = await self._explore_states(page, final_url, info)
+            except Exception as exc:
+                self.errors.append({"stage": "interaction_exploration", "url": url, "error": redact_text(str(exc))[:300]})
+        return info
+
+    def _make_element(self, el: dict, form_key: str = "", revealed_by: str | None = None) -> dict:
+        self.element_counter += 1
+        item = {
+            "element_key": f"E-{self.element_counter:04d}", "element_type": el["element_type"], "tag": el["tag"],
+            "role": el["role"], "accessible_name": redact_text(el["accessible_name"], extra_secrets=self.secrets),
+            "label": el["label"], "test_id": el["test_id"], "placeholder": el["placeholder"], "input_type": el["input_type"],
+            "field_name": el["field_name"], "css": el["css"], "xpath": el["xpath"], "text": el["text"],
+            "validation": el["validation"], "options": el["options"], "form_key": form_key, "href": el["href"],
+            "is_destructive": el["is_destructive"], "is_logout": el["is_logout"], "visible": el["visible"],
+            "disabled": el["disabled"], "locators": build_locators(el),
+        }
+        if revealed_by:
+            item["revealed_by"] = revealed_by
+        return item
+
+    @staticmethod
+    def _is_trigger(e: dict) -> bool:
+        if e.get("disabled") or not e.get("visible", True) or e.get("is_destructive") or e.get("is_logout"):
+            return False
+        if e["element_type"] == "button" and not e.get("form_key"):
+            return True
+        href = e.get("href") or ""
+        return e["element_type"] == "link" and (href.endswith("#") or href.startswith("javascript:"))
+
+    async def _explore_states(self, page: Page, url: str, info: dict) -> list[dict]:
+        """Click safe, non-submitting controls (fresh page each time) and record what they reveal or change.
+
+        Discovers dynamic UI that is invisible on first load: menus, modals, product lists, carts, tabs, accordions.
+        Destructive controls, form submits and logout are never clicked. Explores up to three levels deep.
+        """
+        states: list[dict] = []
+        budget = self.cfg.max_interactions
+        page_elements = info["elements"]
+        initially_visible = {e["css"] for e in page_elements if e.get("visible", True)}
+        by_key = {e["element_key"]: e for e in page_elements}
+        name_uses: dict[str, int] = {}
+
+        def enqueue(path: list[str]) -> None:
+            # Repeated controls (one "View details" per product card) are sampled, not explored one by one.
+            name = (by_key[path[-1]]["accessible_name"] or by_key[path[-1]]["css"]).strip().lower()
+            if name_uses.get(name, 0) >= 1:
+                return
+            name_uses[name] = name_uses.get(name, 0) + 1
+            queue.append(path)
+
+        queue: list[list[str]] = []
+        for e in page_elements:
+            if self._is_trigger(e):
+                enqueue([e["element_key"]])
+        seen_paths: set[tuple] = set()
+        consecutive_failures = 0
+
+        async def fresh() -> None:
+            await page.goto(url, wait_until="domcontentloaded", timeout=self.cfg.page_timeout_ms)
+            try:
+                await page.wait_for_load_state("networkidle", timeout=4000)
+            except Exception:
+                pass
+
+        async def snapshot() -> dict:
+            return await page.evaluate(EXTRACT_JS)
+
+        while queue and budget > 0:
+            if self.cancelled():
+                break
+            path = queue.pop(0)
+            if tuple(path) in seen_paths:
+                continue
+            seen_paths.add(tuple(path))
+            budget -= 1
+            try:
+                await fresh()
+            except Exception as exc:  # slow/unavailable reload: skip this path, keep everything found so far
+                self.errors.append({"stage": "interaction_exploration", "url": url, "error": redact_text(str(exc)).splitlines()[0][:200]})
+                consecutive_failures += 1
+                if consecutive_failures >= 3:
+                    break
+                continue
+            consecutive_failures = 0
+            ok = True
+            for key in path[:-1]:  # replay the prefix to reach the parent state
+                try:
+                    await page.locator(by_key[key]["css"]).first.click(timeout=3000)
+                    await page.wait_for_timeout(600)
+                except Exception:
+                    ok = False
+                    break
+            if not ok:
+                continue
+            try:
+                before = await snapshot()
+            except Exception:
+                continue
+            before_css = {e["css"] for e in before["elements"] if e["visible"]}
+            before_names = {e["css"]: e["accessible_name"] for e in before["elements"]}
+            before_scroll = await page.evaluate("() => window.scrollY")
+            trig = by_key[path[-1]]
+            try:
+                await page.locator(trig["css"]).first.click(timeout=3000)
+            except Exception:
+                continue
+            await page.wait_for_timeout(900)
+            if normalize_url(page.url).split("#")[0] != normalize_url(url).split("#")[0]:
+                states.append({"state_key": f"S-{len(states) + 1:03d}", "trigger_path": path, "effect": "navigation",
+                               "trigger_name": trig["accessible_name"][:80], "navigates_to": route_of(page.url)})
+                continue
+            try:
+                after = await snapshot()
+            except Exception:
+                continue
+            revealed_raw = [e for e in after["elements"] if e["visible"] and e["css"] not in before_css]
+            after_css = {e["css"] for e in after["elements"] if e["visible"]}
+            # Repeated items (cards, rows) whose visible count changed => filtering / pagination behaviour.
+            def counts(snap: dict) -> dict[str, int]:
+                c: dict[str, int] = {}
+                for e in snap["elements"]:
+                    if e["visible"] and e["accessible_name"]:
+                        c[e["accessible_name"]] = c.get(e["accessible_name"], 0) + 1
+                return c
+            bc, ac = counts(before), counts(after)
+            count_changes = {n: {"before": bc.get(n, 0), "after": ac.get(n, 0)} for n in set(bc) | set(ac)
+                             if max(bc.get(n, 0), ac.get(n, 0)) >= 2 and bc.get(n, 0) != ac.get(n, 0)}
+            hidden_count = len(before_css - after_css)
+            changes = [{"css": e["css"], "before": before_names[e["css"]][:80], "after": e["accessible_name"][:80]}
+                       for e in after["elements"] if e["css"] in before_names and e["visible"]
+                       and before_names[e["css"]] != e["accessible_name"] and e["accessible_name"]][:5]
+            scrolled_to = ""
+            if not revealed_raw and abs(await page.evaluate("() => window.scrollY") - before_scroll) > 150:
+                scrolled_to = await page.evaluate("""() => { const c = Array.from(document.querySelectorAll('[id]'))
+                    .filter(e => { const b = e.getBoundingClientRect(); const pos = getComputedStyle(e).position;
+                      return pos !== 'fixed' && pos !== 'sticky' && b.top >= -80 && b.top < innerHeight / 2 && b.height > 40; });
+                    return c.length ? c[0].id : ''; }""")
+            if not (revealed_raw or changes or scrolled_to or count_changes):
+                continue
+            revealed = []
+            known_css = {e["css"]: e for e in page_elements}
+            for el in revealed_raw[:40]:
+                if el["css"] in known_css:  # already known (e.g. re-shown when returning home)
+                    if el["css"] not in initially_visible:
+                        known_css[el["css"]].setdefault("revealed_by", path[-1])
+                    revealed.append(known_css[el["css"]])
+                    continue
+                item = self._make_element(el, "", revealed_by=path[-1])
+                page_elements.append(item)
+                by_key[item["element_key"]] = item
+                known_css[item["css"]] = item
+                revealed.append(item)
+            for c in changes:
+                c["element_key"] = known_css[c["css"]]["element_key"] if c["css"] in known_css else None
+            state = {"state_key": f"S-{len(states) + 1:03d}", "trigger_path": path, "trigger_name": trig["accessible_name"][:80],
+                     "effect": "reveal" if revealed else ("update" if changes else ("filter" if count_changes else "scroll")),
+                     "count_changes": dict(list(count_changes.items())[:5]), "hidden_count": hidden_count,
+                     "revealed": [e["element_key"] for e in revealed], "revealed_names": [e["accessible_name"][:50] for e in revealed if e["accessible_name"]][:15],
+                     "changes": changes, "scrolled_to": scrolled_to}
+            states.append(state)
+            if len(path) < 3:  # deeper levels: explore controls that just appeared (e.g. "Add to cart" in a product list)
+                for e in revealed:
+                    if self._is_trigger(e) and e["element_key"] not in path:
+                        enqueue(path + [e["element_key"]])
+        _mark_ambiguous(page_elements)
+        info["exploration"] = {"clicks": self.cfg.max_interactions - budget, "budget": self.cfg.max_interactions,
+                               "unexplored": len(queue)}
+        if states:
+            try:
+                await fresh()
+            except Exception:
+                pass
+        return states
+
+
+async def discover(config: DiscoveryConfig, **kwargs) -> dict[str, Any]:
+    return await Crawler(config, **kwargs).run()

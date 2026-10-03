@@ -1,0 +1,384 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<title>QA Report {{ r.executive_summary.run_id }}</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; color: #1c2230; font-size: 10.5px; line-height: 1.5; margin: 0; }
+  h1 { font-size: 26px; margin: 0; letter-spacing: -.01em; }
+  h2 { font-size: 15px; margin: 0 0 10px; padding-bottom: 5px; border-bottom: 2px solid #e3e7ef; page-break-after: avoid; }
+  h3 { font-size: 12px; margin: 10px 0 4px; page-break-after: avoid; }
+  section { margin-top: 20px; }
+  .page { page-break-before: always; }
+  .muted { color: #5d6678; } .small { font-size: 9.5px; }
+  .mono, code { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 9px; word-break: break-all; }
+  table { width: 100%; border-collapse: collapse; margin: 6px 0; }
+  th, td { border-bottom: 1px solid #edf0f5; padding: 4px 6px; text-align: left; vertical-align: top; }
+  th { background: #f6f8fb; font-size: 8.5px; text-transform: uppercase; letter-spacing: .04em; color: #4a5366; }
+  tr { page-break-inside: avoid; }
+  .band { display: inline-block; font-size: 8px; font-weight: 700; letter-spacing: .07em; text-transform: uppercase; padding: 2px 6px; border-radius: 3px; margin-left: 6px; vertical-align: middle; }
+  .fact { background: #e6f1ea; color: #1d6b3a; } .ai { background: #efe8fb; color: #5b34a8; }
+  .pill { display: inline-block; padding: 1px 7px; border-radius: 10px; font-size: 8.5px; font-weight: 700; white-space: nowrap; }
+  .sev-Critical { background: #b3261e; color: #fff; } .sev-High { background: #d9480f; color: #fff; }
+  .sev-Medium { background: #ffd8a8; color: #1c2230; } .sev-Low { background: #e3e7ef; color: #1c2230; }
+  .st-PASSED { color: #1d6b3a; font-weight: 700; } .st-FAILED { color: #b3261e; font-weight: 700; }
+  .st-BLOCKED { color: #9a5b00; font-weight: 700; } .st-SKIPPED { color: #5d6678; font-weight: 700; }
+  /* cover */
+  .cover { height: 250mm; display: flex; flex-direction: column; }
+  .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; color: #2f55d4; font-size: 11px; letter-spacing: .06em; text-transform: uppercase; }
+  .brand .logo { width: 26px; height: 26px; border-radius: 6px; background: #2f55d4; color: #fff; display: grid; place-items: center; font-size: 10px; }
+  .cover-title { margin-top: 40px; }
+  .cover-title .kicker { font-size: 12px; color: #5d6678; text-transform: uppercase; letter-spacing: .1em; }
+  .cover-meta { margin-top: 18px; display: grid; grid-template-columns: 120px 1fr; gap: 3px 12px; font-size: 11px; }
+  .cover-meta div:nth-child(odd) { color: #5d6678; }
+  .scorecard { margin-top: 36px; display: flex; gap: 22px; align-items: center; border: 1px solid #e3e7ef; border-radius: 12px; padding: 20px; }
+  .score { width: 118px; height: 118px; border-radius: 50%; display: grid; place-items: center; text-align: center; color: #fff; flex: none; }
+  .score .n { font-size: 38px; font-weight: 800; line-height: 1; } .score .g { font-size: 11px; font-weight: 700; opacity: .9; }
+  .g-A, .g-B { background: #1d6b3a; } .g-C { background: #9a5b00; } .g-D, .g-F { background: #b3261e; } .g-– { background: #8a93a6; }
+  .verdict { flex: 1; }
+  .verdict .v { font-size: 20px; font-weight: 800; } .v-ready { color: #1d6b3a; } .v-caution { color: #9a5b00; } .v-blocked { color: #b3261e; }
+  .tiles { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; margin-top: 16px; }
+  .tile { border: 1px solid #e3e7ef; border-radius: 8px; padding: 8px 10px; }
+  .tile .v { font-size: 20px; font-weight: 800; } .tile .l { font-size: 8.5px; text-transform: uppercase; letter-spacing: .05em; color: #5d6678; }
+  .cover-foot { margin-top: auto; font-size: 9px; color: #5d6678; border-top: 1px solid #e3e7ef; padding-top: 8px; }
+  .toc { columns: 2; font-size: 10.5px; } .toc li { margin: 2px 0; }
+  .howto { background: #f6f8fb; border-radius: 8px; padding: 10px 12px; }
+  /* findings */
+  .kf { border: 1px solid #e3e7ef; border-left: 4px solid #d9480f; border-radius: 6px; padding: 8px 10px; margin: 6px 0; page-break-inside: avoid; }
+  .kf.Critical { border-left-color: #b3261e; } .kf.Medium { border-left-color: #f0a24a; } .kf.Low { border-left-color: #b6bdcb; }
+  .kf .h { font-weight: 700; font-size: 11.5px; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 16px; }
+  .lbl { font-size: 8.5px; text-transform: uppercase; letter-spacing: .05em; color: #5d6678; font-weight: 700; }
+  .card { border: 1px solid #e3e7ef; border-radius: 8px; padding: 10px 12px; margin: 10px 0; page-break-inside: avoid; }
+  .card-h { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; border-bottom: 1px solid #edf0f5; padding-bottom: 6px; margin-bottom: 8px; }
+  .card-h .t { font-size: 12px; font-weight: 700; }
+  ol.steps { margin: 2px 0 0 16px; padding: 0; } ol.steps li { margin: 1px 0; }
+  .fail-step { color: #b3261e; font-weight: 700; }
+  .fix { background: #eef7f0; border-radius: 6px; padding: 6px 10px; } .fix ul { margin: 2px 0 0 14px; padding: 0; }
+  .aibox { border: 1px dashed #b9a6e3; background: #faf8fe; border-radius: 6px; padding: 6px 10px; margin-top: 6px; }
+  .shot { max-width: 100%; max-height: 230px; border: 1px solid #e3e7ef; border-radius: 4px; margin-top: 6px; }
+  td .ok, td .bad, td .muted, td.st-PASSED, td.st-FAILED { white-space: nowrap; }
+  .ok { color: #1d6b3a; font-weight: 700; } .bad { color: #b3261e; font-weight: 700; } .warn { color: #9a5b00; font-weight: 700; }
+</style></head>
+<body>
+{% set es = r.executive_summary %}{% set rs = r.result_summary %}{% set ov = r.overview %}{% set qs = ov.quality_score %}
+
+<!-- ================================================================ COVER -->
+<div class="cover">
+  <div class="brand"><span class="logo">QA</span> QA Automation Platform</div>
+  <div class="cover-title">
+    <div class="kicker">Quality Assurance Report</div>
+    <h1>{{ es.project }}</h1>
+    <div class="cover-meta">
+      <div>Application</div><div class="mono" style="font-size:10.5px">{{ es.application_tested }}</div>
+      <div>Test run</div><div>{{ es.run_id }} · {{ es.trigger }}{% if es.parent_run %} (re-run of {{ es.parent_run }}){% endif %}</div>
+      <div>Date</div><div>{{ es.started_at | dt }}</div>
+      <div>Environment</div><div>{{ es.environment.name }} · {{ es.environment.browser }} · viewport {{ es.environment.viewport }}</div>
+      <div>Duration</div><div>{{ (es.run_time_ms / 1000) | round(1) }} seconds</div>
+    </div>
+  </div>
+  <div class="scorecard">
+    <div class="score g-{{ qs.grade }}"><div><div class="n">{{ qs.score if qs.score is not none else '–' }}</div><div class="g">GRADE {{ qs.grade }}</div></div></div>
+    <div class="verdict">
+      <div class="small muted">Release verdict</div>
+      <div class="v v-{{ ov.verdict.level }}">{% if ov.verdict.level == 'ready' %}✓{% elif ov.verdict.level == 'caution' %}!{% else %}✕{% endif %} {{ ov.verdict.label }}</div>
+      <div>{{ ov.verdict.reason }}</div>
+      <div class="small muted" style="margin-top:4px">Quality score 0–100 · {{ qs.basis }}</div>
+    </div>
+  </div>
+  <div class="tiles">
+    <div class="tile"><div class="v">{{ rs.total }}</div><div class="l">Test cases run</div></div>
+    <div class="tile"><div class="v st-PASSED">✓ {{ rs.passed }}</div><div class="l">Passed · {{ rs.passed_pct }}%</div></div>
+    <div class="tile"><div class="v st-FAILED">✕ {{ rs.failed }}</div><div class="l">Failed · {{ rs.failed_pct }}%</div></div>
+    <div class="tile"><div class="v st-BLOCKED">! {{ rs.blocked }}</div><div class="l">Blocked · {{ rs.blocked_pct }}%</div></div>
+    <div class="tile"><div class="v st-SKIPPED">– {{ rs.skipped }}</div><div class="l">Skipped · {{ rs.skipped_pct }}%</div></div>
+  </div>
+  {% set tt = r.totals %}
+  <div class="tiles" style="grid-template-columns: repeat(4, 1fr)">
+    <div class="tile"><div class="v">{{ tt.test_conditions }}</div><div class="l">Test conditions verified</div></div>
+    <div class="tile"><div class="v">{{ ov.areas | length }}</div><div class="l">Quality areas covered</div></div>
+    <div class="tile"><div class="v">{{ tt.checks_total }}</div><div class="l">Individual checks performed</div></div>
+    <div class="tile"><div class="v"><span class="st-PASSED">{{ tt.checks_passed }}</span> / <span class="st-FAILED">{{ tt.checks_failed }}</span></div><div class="l">Checks passed / failed</div></div>
+  </div>
+  <div class="cover-foot">Confidential — contains details of the tested application. Generated {{ r.generated_at | dt }} · report schema {{ r.report_schema_version }}.
+    Observed results are facts recorded during execution; sections marked <span class="band ai">AI-inferred</span> are interpretations to be verified.</div>
+</div>
+
+<!-- ================================================================ CONTENTS -->
+<div class="page">
+  <h2>Contents</h2>
+  <ol class="toc">
+    <li>Executive summary</li><li>Results by quality area</li><li>Test conditions &amp; test cases</li><li>Key findings (plain language)</li><li>Detailed findings for QA &amp; developers</li>
+    <li>Quality metrics (accessibility, performance, security, SEO, layout)</li><li>Coverage &amp; what was not tested</li>
+    <li>Root-cause analysis <span class="band ai">AI</span></li><li>Recommendations <span class="band ai">AI</span></li><li>Regression history</li>
+    <li>Appendix A — Test case inventory</li><li>Appendix B — Complete execution log (every test case and check)</li><li>Appendix C — Methodology &amp; environment</li><li>Appendix D — Glossary</li><li>Appendix E — AI audit trail</li>
+  </ol>
+  <div class="howto" style="margin-top:12px">
+    <b>How to read this report.</b> Start with the <b>release verdict</b> and <b>key findings</b> — they are written for everyone.
+    Developers and QA engineers will find step-by-step reproduction, expected vs actual behaviour, evidence and fix guidance in
+    <b>Detailed findings</b>. Anything written by AI is labelled <span class="band ai">AI-inferred</span>; everything else was measured.
+  </div>
+
+  <!-- ============================================================== 1 -->
+  <section>
+    <h2>1. Executive summary <span class="band fact">Observed</span></h2>
+    <p><b>{{ ov.verdict.label }}.</b> {{ ov.verdict.reason }}
+      We verified <b>{{ r.totals.test_conditions }} test conditions</b> with <b>{{ rs.total }} test cases</b>, which performed
+      <b>{{ r.totals.checks_total }} individual checks</b> ({{ r.totals.checks_passed }} passed, {{ r.totals.checks_failed }} failed{% if r.totals.checks_not_run %}, {{ r.totals.checks_not_run }} not reached{% endif %})
+      across {{ ov.areas | length }} quality areas and {{ ov.pages_tested | length }} page address(es).
+      Of the test cases, {{ rs.passed }} passed ({{ rs.passed_pct }}%), {{ rs.failed }} failed, {{ rs.blocked }} were blocked and {{ rs.skipped }} skipped.
+      The overall quality score is <b>{{ qs.score if qs.score is not none else 'n/a' }}/100 (grade {{ qs.grade }})</b>.</p>
+    {% if ov.key_findings %}<p>The most important issues are:</p>
+    <ol>{% for f in ov.key_findings[:5] %}<li><b>{{ f.headline }}</b> <span class="pill sev-{{ f.severity }}">{{ f.severity }}</span> — {{ f.what_it_means }}</li>{% endfor %}</ol>
+    {% else %}<p class="ok">✓ No failures were found in the tested scope.</p>{% endif %}
+    {% if r.ai_hypotheses.run_assessment %}<div class="aibox"><span class="band ai">AI-inferred</span> {{ r.ai_hypotheses.run_assessment }}</div>{% endif %}
+  </section>
+
+  <!-- ============================================================== 2 -->
+  <section>
+    <h2>2. Results by quality area <span class="band fact">Observed</span></h2>
+    <table><tr><th style="width:24%">Area</th><th>What it covers</th><th>Tests</th><th>Passed</th><th>Failed</th><th>Status</th></tr>
+    {% for a in ov.areas %}<tr><td><b>{{ a.name }}</b></td><td class="muted">{{ a.description }}</td><td>{{ a.tests }}</td><td>{{ a.passed }}</td><td>{{ a.failed }}</td>
+      <td>{% if a.status == 'pass' %}<span class="ok">✓ Pass</span>{% elif a.status == 'fail' %}<span class="bad">✕ Issues</span> <span class="pill sev-{{ a.worst_severity }}">{{ a.worst_severity }}</span>{% else %}<span class="muted">– Not run</span>{% endif %}</td></tr>{% endfor %}
+    </table>
+  </section>
+</div>
+
+<!-- ================================================================ 2b TEST CONDITIONS -->
+<div style="margin-top:22px">
+  <h2>Test conditions &amp; test cases <span class="band fact">Observed</span></h2>
+  <p class="muted">A <b>test condition</b> is what we verify (e.g. “Verify email format validation”). Each is covered by one or more
+    <b>test cases</b> (a specific scenario with input and expected result), and each test case performs several <b>checks</b>.</p>
+  <table><tr><th style="width:34%">Test condition</th><th>Test cases</th><th>Passed</th><th>Failed</th><th>Checks performed</th><th>Checks passed</th><th>Checks failed</th><th>Status</th></tr>
+  {% for c in r.test_conditions %}<tr><td><b>{{ c.condition }}</b></td><td>{{ c.test_cases }}</td><td>{{ c.passed_cases }}</td><td>{{ c.failed_cases }}</td>
+    <td>{{ c.checks_total }}</td><td>{{ c.checks_passed }}</td><td>{{ c.checks_failed }}</td>
+    <td>{% if c.status == 'pass' %}<span class="ok">✓ Pass</span>{% elif c.status == 'fail' %}<span class="bad">✕ Fail</span>{% else %}<span class="muted">– Not run</span>{% endif %}</td></tr>{% endfor %}
+  <tr><th>Total</th><th>{{ r.totals.test_cases }}</th><th>{{ rs.passed }}</th><th>{{ rs.failed + rs.blocked }}</th><th>{{ r.totals.checks_total }}</th><th>{{ r.totals.checks_passed }}</th><th>{{ r.totals.checks_failed }}</th><th></th></tr>
+  </table>
+  {% for c in r.test_conditions if c.failed_cases %}
+    <h3>{{ c.condition }} — which test cases and checks failed</h3>
+    <table><tr><th>Test case</th><th>Result</th><th>Checks</th><th>Failed checks</th></tr>
+    {% for tc in c.cases %}<tr><td><span class="mono">{{ tc.test_id }}</span> {{ tc.title }}</td><td class="st-{{ tc.status }}">{{ tc.status }}</td>
+      <td>{{ tc.checks_passed }}/{{ tc.checks_total }} passed</td><td>{% for f in tc.failed_checks %}<div class="bad">✕ {{ f }}</div>{% else %}<span class="muted">—</span>{% endfor %}</td></tr>{% endfor %}</table>
+  {% endfor %}
+</div>
+
+<!-- ================================================================ 3 KEY FINDINGS -->
+<div class="page">
+  <h2>3. Key findings (plain language) <span class="band fact">Observed</span></h2>
+  <p class="muted">Each finding groups tests that failed for the same reason, ordered by severity. Findings that are probably a test-design problem rather than a product defect are listed last and marked.</p>
+  {% for f in ov.key_findings %}
+  <div class="kf {{ f.severity }}">
+    <div class="h">{{ loop.index }}. {{ f.headline }} <span class="pill sev-{{ f.severity }}">{{ f.severity }}</span> <span class="muted small">· {{ f.area }}</span>
+      {% if f.likely_test_issue %}<span class="pill sev-Low">likely a test issue</span>{% endif %}</div>
+    <div class="grid2" style="margin-top:4px">
+      <div><div class="lbl">What this means</div>{{ f.what_it_means }}</div>
+      <div><div class="lbl">What happened</div>{{ f.what_happened }}</div>
+      <div><div class="lbl">Where</div><span class="mono">{{ f.where }}</span> · tests {{ f.tests | join(', ') }}</div>
+      <div><div class="lbl">How to fix</div>{% if f.how_to_fix %}{{ f.how_to_fix[0] }}{% else %}See detailed findings.{% endif %}</div>
+      {% if f.test_condition %}<div><div class="lbl">Test condition</div>{{ f.test_condition }}</div>{% endif %}
+      {% if f.failed_checks %}<div><div class="lbl">Failed checks</div>{% for c in f.failed_checks %}<div>✕ {{ c }}</div>{% endfor %}</div>{% endif %}
+    </div>
+  </div>
+  {% else %}<p class="ok">✓ No product findings in the tested scope.</p>{% endfor %}
+  {% if ov.test_maintenance %}
+  <h3>Test maintenance needed (not counted against the product)</h3>
+  <p class="muted small">These test cases failed because of the test itself — a control that does not exist in that form, a changed label or an
+    unsupported interaction — not because the application misbehaved. They are excluded from the quality score and release verdict; review and edit them.</p>
+  <table><tr><th>Test case</th><th>Origin</th><th>Reason</th></tr>{% for m in ov.test_maintenance %}<tr><td><span class="mono">{{ m.test_id }}</span> {{ m.title }}</td><td>{{ m.origin | replace('_', ' ') }}</td><td class="small">{{ m.reason }}</td></tr>{% endfor %}</table>
+  {% endif %}
+</div>
+
+<!-- ================================================================ 4 DETAILED FINDINGS -->
+<div class="page">
+  <h2>4. Detailed findings for QA &amp; developers <span class="band fact">Observed</span></h2>
+  {% for f in r.observed_facts.failures %}
+  <div class="card">
+    <div class="card-h">
+      <div class="t">{{ f.test_id }} — {{ f.title }}</div>
+      <div><span class="st-{{ f.status }}">{{ '✕' if f.status == 'FAILED' else '!' }} {{ f.status }}</span> {% if f.severity %}<span class="pill sev-{{ f.severity }}">{{ f.severity }}</span>{% endif %}</div>
+    </div>
+    <div class="grid2">
+      <div><div class="lbl">Test condition</div><b>{{ f.test_condition }}</b></div>
+      <div><div class="lbl">Checks in this test case</div>{{ f.checks_total }} performed · <span class="ok">{{ f.checks_passed }} passed</span> · <span class="bad">{{ f.checks_failed }} failed</span>{% if f.checks_not_run %} · {{ f.checks_not_run }} not reached{% endif %}</div>
+      <div><div class="lbl">Area · priority · version</div>{{ f.area }} · {{ f.priority }} · v{{ f.test_version }} ({{ f.origin | replace('_', ' ') }})</div>
+      <div><div class="lbl">Page</div><span class="mono">{{ f.url or f.target_url }}</span></div>
+      <div><div class="lbl">What we tested</div>{{ f.what_we_tested }}</div>
+      <div><div class="lbl">Why it matters</div>{{ f.why_it_matters or '—' }}</div>
+    </div>
+    <div class="grid2" style="margin-top:6px">
+      <div><div class="lbl">Steps to reproduce</div><ol class="steps">{% for s in f.reproduce %}<li class="{{ 'fail-step' if s.startswith('➜') else '' }}">{{ s | replace('➜ ', '') }}{% if s.startswith('➜') %} ← fails here{% endif %}</li>{% endfor %}</ol></div>
+      <div>
+        <div class="lbl">Expected</div>{{ f.expected }}
+        <div class="lbl" style="margin-top:4px">Actual</div>{{ f.actual }}
+        <div class="lbl" style="margin-top:4px">Failure type</div>{{ f.error_type }} — {{ f.plain_error }}
+        {% if f.console_errors %}<div class="lbl" style="margin-top:4px">Browser console</div><span class="mono">{{ f.console_errors | join(' | ') }}</span>{% endif %}
+        {% if f.network_failures %}<div class="lbl" style="margin-top:4px">Failed requests</div><span class="mono">{{ f.network_failures | join(' | ') }}</span>{% endif %}
+      </div>
+    </div>
+    {% if f.check_failures %}<div class="lbl" style="margin-top:6px">Failed checks in this test case</div>
+      <table><tr><th style="width:8%">Step</th><th style="width:40%">Check</th><th>Why it failed</th></tr>
+      {% for c in f.check_failures %}<tr><td>{{ c.step_index }}</td><td>{{ c.check }}</td><td class="bad">{{ c.error }}</td></tr>{% endfor %}</table>{% endif %}
+    {% set a = f.audit %}
+    {% if a and a.type == 'accessibility' and a.violations %}
+      <div class="lbl" style="margin-top:6px">Accessibility violations ({{ a.standard }})</div>
+      <table><tr><th>Rule</th><th>Impact</th><th>Elements</th><th>WCAG</th><th>Example element</th></tr>
+      {% for v in a.violations[:8] %}<tr><td><b>{{ v.id }}</b><br>{{ v.help }}</td><td>{{ v.impact }}</td><td>{{ v.count }}</td><td>{{ v.tags[:3] | join(', ') }}</td><td class="mono">{{ (v.samples[0].target if v.samples else '') }}</td></tr>{% endfor %}</table>
+    {% elif a and a.type == 'performance' %}
+      <div class="lbl" style="margin-top:6px">Performance measurements</div>
+      <table><tr><th>Metric</th><th>Measured</th><th>Budget</th></tr>
+      {% for k, lbl, unit in [('ttfb_ms','Time to first byte','ms'),('dcl_ms','DOM ready','ms'),('load_ms','Full load','ms'),('lcp_ms','Largest contentful paint','ms'),('weight_kb','Page weight','KB'),('document_kb','HTML document size','KB'),('requests','Requests','')] %}
+        {% if a.metrics[k] is not none %}<tr><td>{{ lbl }}</td><td class="{{ 'bad' if a.budget.get(k) and a.metrics[k] > a.budget[k] else '' }}">{{ a.metrics[k] }} {{ unit }}</td><td>{{ a.budget.get(k, '—') }} {{ unit if a.budget.get(k) else '' }}</td></tr>{% endif %}
+      {% endfor %}</table>
+    {% elif a and a.type in ('security', 'seo') %}
+      <div class="lbl" style="margin-top:6px">Issues</div>
+      <ul style="margin:2px 0 0 14px">{% for i in a.required_issues %}<li class="bad">{{ i }}</li>{% endfor %}{% for i in a.recommendations %}<li>{{ i }} <span class="muted">(recommendation)</span></li>{% endfor %}</ul>
+    {% elif a and a.type == 'links' %}
+      <div class="lbl" style="margin-top:6px">Link problems</div>
+      <ul style="margin:2px 0 0 14px">{% for b in a.broken %}<li class="bad">{{ b.href }} → {{ b.status }}</li>{% endfor %}{% for m in a.missing_anchors %}<li>{{ m.href }} → section missing</li>{% endfor %}{% for m in a.malformed %}<li>{{ m.href }} → {{ m.problem }}</li>{% endfor %}</ul>
+    {% endif %}
+    {% if f.how_to_fix %}<div class="fix" style="margin-top:6px"><div class="lbl">How to fix</div><ul>{% for t in f.how_to_fix %}<li>{{ t }}</li>{% endfor %}</ul></div>{% endif %}
+    {% if thumbs.get(f.test_id) %}<img class="shot" src="{{ thumbs[f.test_id] }}" alt="Screenshot at failure">{% endif %}
+    <div class="small muted" style="margin-top:4px">Evidence: {% for e in f.evidence %}{{ e.kind | replace('_', ' ') }}{% if e.step %} (step {{ e.step }}){% endif %}{% if not loop.last %}, {% endif %}{% else %}none{% endfor %}{% if f.evidence_unavailable_reason %} — {{ f.evidence_unavailable_reason }}{% endif %} · attempts: {{ f.attempts }}</div>
+    {% if f.ai %}<div class="aibox"><span class="band ai">AI-inferred</span> <b>{{ f.ai.classification | replace('_', ' ') }}</b> · confidence {{ (f.ai.confidence * 100) | round | int }}%{% if f.ai.uncertain %} · uncertain{% endif %}<br>{{ f.ai.hypothesis }} <span class="muted small">({{ f.ai.provider }} / {{ f.ai.model }})</span></div>{% endif %}
+  </div>
+  {% else %}<p class="ok">✓ No failed or blocked tests.</p>{% endfor %}
+</div>
+
+<!-- ================================================================ 5 QUALITY METRICS -->
+{% set qm = r.quality_metrics %}
+<div class="page">
+  <h2>5. Quality metrics <span class="band fact">Observed</span></h2>
+  <h3>Accessibility (WCAG 2.1 A/AA, axe-core)</h3>
+  {% for p in qm.accessibility %}
+    <div class="small mono">{{ p.page }}</div>
+    <table><tr><th>Critical</th><th>Serious</th><th>Moderate</th><th>Minor</th></tr><tr><td>{{ p.counts.critical or 0 }}</td><td>{{ p.counts.serious or 0 }}</td><td>{{ p.counts.moderate or 0 }}</td><td>{{ p.counts.minor or 0 }}</td></tr></table>
+    {% if p.violations %}<table><tr><th>Rule</th><th>Impact</th><th>Elements</th><th>What to do</th></tr>{% for v in p.violations %}<tr><td class="mono">{{ v.id }}</td><td>{{ v.impact }}</td><td>{{ v.count }}</td><td>{{ v.help }}</td></tr>{% endfor %}</table>{% endif %}
+  {% else %}<p class="muted">No accessibility scan in this run.</p>{% endfor %}
+
+  <h3>Performance</h3>
+  {% if qm.performance %}<table><tr><th>Page</th><th>TTFB</th><th>DOM ready</th><th>Load</th><th>LCP</th><th>Weight</th><th>Requests</th><th>Budget</th></tr>
+  {% for p in qm.performance %}{% set m = p.metrics %}<tr><td class="mono">{{ p.page }}</td><td>{{ m.ttfb_ms }} ms</td><td>{{ m.dcl_ms }} ms</td><td>{{ m.load_ms }} ms</td><td>{{ m.lcp_ms if m.lcp_ms is not none else '—' }} ms</td><td>{{ m.weight_kb }} KB</td><td>{{ m.requests }}</td>
+    <td>{% if p.over_budget %}<span class="bad">✕ {{ p.over_budget | length }} over</span>{% else %}<span class="ok">✓ within</span>{% endif %}</td></tr>{% endfor %}</table>
+  {% else %}<p class="muted">No performance audit in this run.</p>{% endif %}
+
+  <h3>Security headers</h3>
+  {% for p in qm.security %}<table><tr><th style="width:32%">Header</th><th>Value</th></tr>
+    {% for k, v in p.headers.items() %}<tr><td class="mono">{{ k }}</td><td class="mono">{% if v %}{{ v[:120] }}{% else %}<span class="bad">missing</span>{% endif %}</td></tr>{% endfor %}</table>
+  {% else %}<p class="muted">No security audit in this run{% if r.executive_summary.environment.name and 'Uploaded code' in r.executive_summary.environment.name %} (uploaded code is served by the preview sandbox, whose headers do not reflect production){% endif %}.</p>{% endfor %}
+
+  <h3>SEO &amp; metadata</h3>
+  {% for p in qm.seo %}<table><tr><th style="width:32%">Item</th><th>Value</th></tr>
+    <tr><td>Title</td><td>{{ p.info.title or '—' }}</td></tr><tr><td>Meta description</td><td>{{ p.info.description or '—' }}</td></tr>
+    <tr><td>Language</td><td>{{ p.info.lang or '—' }}</td></tr><tr><td>H1 headings</td><td>{{ p.info.h1 | join(' | ') or '—' }}</td></tr>
+    <tr><td>Canonical / Open Graph</td><td>{{ p.info.canonical or '—' }} / {{ p.info.og_title or '—' }}</td></tr></table>
+    {% if p.required or p.recommendations %}<ul style="margin:0 0 0 14px">{% for i in p.required %}<li class="bad">{{ i }}</li>{% endfor %}{% for i in p.recommendations %}<li>{{ i }}</li>{% endfor %}</ul>{% endif %}
+  {% else %}<p class="muted">No SEO audit in this run.</p>{% endfor %}
+
+  <h3>Responsive layout</h3>
+  {% if qm.layout %}<table><tr><th>Check</th><th>Screen width</th><th>Content width</th><th>Result</th></tr>
+    {% for l in qm.layout %}<tr><td>{{ l.test }}</td><td>{{ l.viewport }} px</td><td>{{ l.content_width }} px</td><td>{% if l.ok %}<span class="ok">✓ fits</span>{% else %}<span class="bad">✕ overflows</span>{% endif %}</td></tr>{% endfor %}</table>
+  {% else %}<p class="muted">No layout checks in this run.</p>{% endif %}
+</div>
+
+<!-- ================================================================ 6 COVERAGE -->
+<div class="page">
+  <h2>6. Coverage &amp; what was not tested <span class="band fact">Observed</span></h2>
+  <div class="grid2">
+    <table><tr><th>Category</th><th>Designed</th><th>Executed</th></tr>{% for c, v in r.coverage.by_category.items() %}<tr><td>{{ c | replace('_', ' ') }}</td><td>{{ v.generated }}</td><td>{{ v.executed }}</td></tr>{% endfor %}</table>
+    <table><tr><th>Priority</th><th>Designed</th><th>Executed</th></tr>{% for p, v in r.coverage.by_priority.items() %}<tr><td>{{ p }}</td><td>{{ v.generated }}</td><td>{{ v.executed }}</td></tr>{% endfor %}</table>
+  </div>
+  {% if r.ai_hypotheses.missing_coverage %}<h3>Gaps identified</h3><ul>{% for g in r.ai_hypotheses.missing_coverage %}<li>{{ g }}</li>{% endfor %}</ul>{% endif %}
+  <p class="small muted">Destructive scenarios (placing orders, deleting data) are disabled by default and only run when explicitly enabled by an administrator. Requirements-based coverage improves when PRDs, user stories or API specs are uploaded.</p>
+
+  <!-- ============================================================== 7 -->
+  <section>
+    <h2>7. Root-cause analysis <span class="band ai">AI-inferred</span></h2>
+    {% for rc in r.ai_hypotheses.root_cause_analysis %}
+    <div class="aibox"><b>{{ rc.test_id }}</b> · {{ rc.classification | replace('_', ' ') }} · confidence {{ (rc.confidence * 100) | round | int }}%{% if rc.uncertain %} · <em>uncertain</em>{% endif %}
+      <div>{{ rc.hypothesis }}</div>{% if rc.evidence_refs %}<div class="mono">Evidence: {{ rc.evidence_refs | join('; ') }}</div>{% endif %}
+      <div class="muted small">{{ rc.source.provider }} / {{ rc.source.model }} · prompt {{ rc.source.prompt_version }}</div></div>
+    {% else %}<p class="muted">No AI analyses (no failures, or analysis disabled).</p>{% endfor %}
+    {% if r.ai_hypotheses.failure_clusters %}<h3>Failures sharing a likely common cause</h3>
+    <table><tr><th>Group</th><th>Tests</th><th>Common cause</th></tr>{% for c in r.ai_hypotheses.failure_clusters %}<tr><td>{{ c.title }}</td><td>{{ c.test_ids | join(', ') }}</td><td>{{ c.common_root_cause }}</td></tr>{% endfor %}</table>{% endif %}
+  </section>
+
+  <!-- ============================================================== 8 -->
+  <section>
+    <h2>8. Recommendations <span class="band ai">AI-inferred</span></h2>
+    <div class="grid2">
+      <div><h3>For developers</h3><table><tr><th>Priority</th><th>Action</th></tr>{% for x in r.recommendations.developer %}<tr><td>{{ x.priority }}</td><td>{{ x.title }}{% if x.tests %}<div class="muted small">{{ x.tests | join(', ') }}</div>{% endif %}</td></tr>{% else %}<tr><td colspan="2">None</td></tr>{% endfor %}</table></div>
+      <div><h3>For QA</h3><table><tr><th>Priority</th><th>Action</th></tr>{% for x in r.recommendations.qa %}<tr><td>{{ x.priority }}</td><td>{{ x.title }}{% if x.tests %}<div class="muted small">{{ x.tests | join(', ') }}</div>{% endif %}</td></tr>{% else %}<tr><td colspan="2">None</td></tr>{% endfor %}</table></div>
+    </div>
+  </section>
+
+  <!-- ============================================================== 9 -->
+  <section>
+    <h2>9. Regression history <span class="band fact">Observed</span></h2>
+    {% set rh = r.regression_history %}
+    {% if rh.comparison %}<p>Compared with <b>{{ rh.previous_run }}</b>: {% for k, v in rh.comparison.summary.items() %}{{ k | replace('_', ' ') }} {{ v }}{% if not loop.last %} · {% endif %}{% endfor %}.</p>
+      <p class="small muted">“Passed after failure” is evidence that behaviour changed in this run — not proof that a defect is fixed.</p>
+    {% else %}<p class="muted">This is the first completed run for the project — later runs will be compared with it.</p>{% endif %}
+    <table><tr><th>Run</th><th>Status</th><th>Total</th><th>Passed</th><th>Failed</th><th>Blocked</th><th>Skipped</th></tr>
+    {% for t in rh.trend %}<tr><td>{{ t.run_key }}</td><td>{{ t.status }}</td><td>{{ t.total }}</td><td>{{ t.passed }}</td><td>{{ t.failed }}</td><td>{{ t.blocked }}</td><td>{{ t.skipped }}</td></tr>{% endfor %}</table>
+  </section>
+</div>
+
+<!-- ================================================================ APPENDICES -->
+<div class="page">
+  <h2>Appendix A — Test case inventory <span class="band fact">Observed</span></h2>
+  <table><tr><th>ID</th><th>Test case</th><th>Test condition</th><th>Prio</th><th>Checks</th><th>Result</th><th>Severity</th><th>Origin</th><th>Time</th></tr>
+  {% for t in r.test_inventory %}<tr><td class="mono">{{ t.test_id }}</td><td>{{ t.title }}</td><td class="small">{{ t.test_condition }}</td><td>{{ t.priority }}</td><td>{{ t.checks }}</td>
+    <td class="st-{{ t.status }}">{{ {'PASSED': '✓', 'FAILED': '✕', 'BLOCKED': '!', 'SKIPPED': '–'}[t.status] }} {{ t.status }}</td>
+    <td>{% if t.severity %}<span class="pill sev-{{ t.severity }}">{{ t.severity }}</span>{% endif %}</td><td>{{ t.origin | replace('_', ' ') }}</td><td>{{ (t.duration_ms / 1000) | round(1) }} s</td></tr>{% endfor %}</table>
+
+</div>
+<div class="page">
+  <h2>Appendix B — Complete execution log <span class="band fact">Observed</span></h2>
+  <p class="muted">Every test case that was executed — passed and failed — with its input data, expected result and every step and check it performed.
+    Checks marked ✓ passed, ✕ failed, – were not reached because an earlier action failed. Audit checks list their individual rules/items.</p>
+  {% for t in r.execution_log %}
+  <div class="card" style="margin:6px 0">
+    <div class="card-h"><div class="t">{{ t.test_id }} — {{ t.title }}</div>
+      <div><span class="st-{{ t.status }}">{{ {'PASSED': '✓', 'FAILED': '✕', 'BLOCKED': '!', 'SKIPPED': '–'}[t.status] }} {{ t.status }}</span>
+        · {{ t.checks_passed }}/{{ t.checks_total }} checks passed{% if t.severity %} <span class="pill sev-{{ t.severity }}">{{ t.severity }}</span>{% endif %}</div></div>
+    <div class="grid2 small">
+      <div><span class="lbl">Test condition</span> {{ t.test_condition }}</div><div><span class="lbl">Priority</span> {{ t.priority }} · {{ t.origin | replace('_', ' ') }} · {{ (t.duration_ms / 1000) | round(1) }} s</div>
+      {% if t.test_data %}<div><span class="lbl">Input / test data</span> <span class="mono">{% for k, v in t.test_data.items() %}{{ k }}={{ v }}{% if not loop.last %}; {% endif %}{% endfor %}</span></div>{% endif %}
+      <div><span class="lbl">Expected result</span> {{ t.expected }}</div>
+    </div>
+    <table style="margin-top:4px"><tr><th style="width:5%">#</th><th style="width:9%">Type</th><th>Step / check</th><th style="width:12%">Result</th></tr>
+    {% for st in t.step_log %}<tr><td>{{ st.n }}</td><td class="small">{{ 'check' if st.is_check else 'action' }}</td>
+      <td>{{ st.description }}{% if st.inner %}<div class="small muted">{{ st.inner.total }} rule/item checks: {{ st.inner.passed }} passed, {{ st.inner.failed }} failed{% if st.inner.warnings %}, {{ st.inner.warnings }} warnings{% endif %}</div>
+        {% for i in st.inner.issues %}<div class="small {{ 'bad' if i.status == 'failed' else 'warn' }}">{{ '✕' if i.status == 'failed' else '!' }} {{ i.name }} — {{ i.detail }}</div>{% endfor %}{% endif %}
+        {% if st.error %}<div class="small bad">{{ st.error }}</div>{% endif %}</td>
+      <td class="{{ 'ok' if st.status == 'passed' else ('bad' if st.status == 'failed' else 'muted') }}">{{ {'passed': '✓ passed', 'failed': '✕ failed', 'skipped': '– not reached'}[st.status] }}</td></tr>{% endfor %}
+    </table>
+  </div>
+  {% endfor %}
+</div>
+<div class="page">
+  <section>
+    <h2>Appendix C — Methodology &amp; environment</h2>
+    <ul>{% for m in r.methodology %}<li>{{ m }}</li>{% endfor %}</ul>
+    <table><tr><th style="width:30%">Item</th><th>Value</th></tr>
+      <tr><td>Application</td><td class="mono">{{ es.application_tested }}</td></tr>
+      <tr><td>Browser / viewport</td><td>{{ es.environment.browser }} · {{ es.environment.viewport }}</td></tr>
+      <tr><td>Started / finished</td><td>{{ es.started_at | dt }} → {{ es.finished_at | dt }}</td></tr>
+      <tr><td>Evidence stored</td><td>{{ r.artifacts | length }} artifact(s) — screenshots, traces, console/network logs, DOM snapshots</td></tr>
+      <tr><td>Retried attempts</td><td>{{ rs.retried_attempts }} (original attempts are preserved)</td></tr>
+    </table>
+  </section>
+  <section>
+    <h2>Appendix D — Glossary</h2>
+    <table>{% for term, meaning in r.glossary %}<tr><td style="width:22%"><b>{{ term }}</b></td><td>{{ meaning }}</td></tr>{% endfor %}</table>
+  </section>
+  <section>
+    <h2>Appendix E — AI audit trail</h2>
+    <p>{{ r.ai_audit.ai_generated_test_count }} executed tests were AI-generated, {{ r.ai_audit.rule_generated_test_count }} rule-generated and {{ r.ai_audit.human_or_imported_test_count }} human-authored or imported. Every test was approved by a person before execution. {{ r.ai_audit.ai_inferred_conclusions | length }} conclusions in this report are AI-inferred.</p>
+    <table><tr><th>Test</th><th>Ver.</th><th>Origin</th><th>Generator</th><th>Conf.</th><th>Inferred items</th><th>Approved</th></tr>
+    {% for t in r.ai_audit.tests %}<tr><td class="mono">{{ t.test_id }}</td><td>{{ t.version }}</td><td>{{ t.origin | replace('_', ' ') }}</td>
+      <td class="small">{% if t.generator %}{{ t.generator.provider }}/{{ t.generator.model }} · {{ t.generator.prompt_version }}{% endif %}</td>
+      <td>{{ (t.confidence * 100) | round | int }}%</td><td>{{ t.inferred_items | length }}</td><td class="small">{{ t.approved_at | dt }}</td></tr>{% endfor %}</table>
+  </section>
+</div>
+</body></html>

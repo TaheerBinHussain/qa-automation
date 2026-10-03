@@ -1,0 +1,223 @@
+"""In-page extraction script. Runs inside the target page (read-only: it never clicks, submits or mutates)."""
+
+EXTRACT_JS = r"""
+() => {
+  const MAX_ELEMENTS = 400;
+  const TESTID_ATTRS = ['data-testid', 'data-test-id', 'data-test', 'data-qa', 'data-cy', 'data-automation-id'];
+  const DESTRUCTIVE = /\b(delete|remove|destroy|drop|erase|purge|wipe|deactivate|terminate|close account|cancel (subscription|order|account)|unsubscribe|place order|confirm order|buy now|purchase|pay( now)?|checkout now|submit payment|transfer|send money|reset (all|data)|revoke)\b/i;
+  const LOGOUT = /\b(log ?out|sign ?out|logoff)\b/i;
+
+  const clean = (s, n = 200) => (s || '').replace(/\s+/g, ' ').trim().slice(0, n);
+  const isVisible = (el) => {
+    const r = el.getBoundingClientRect();
+    const st = window.getComputedStyle(el);
+    // Off-canvas drawers/modals (translated beside the viewport) are not visible to users.
+    const onScreenX = r.right > 0 && r.left < window.innerWidth;
+    return r.width > 0 && r.height > 0 && onScreenX && st.visibility !== 'hidden' && st.display !== 'none' && st.opacity !== '0'
+      && !el.closest('[aria-hidden="true"], [inert]');
+  };
+  const cssEscape = (s) => (window.CSS && CSS.escape) ? CSS.escape(s) : s.replace(/([^a-zA-Z0-9_-])/g, '\\$1');
+
+  const labelText = (el) => {
+    if (el.labels && el.labels.length) return clean(Array.from(el.labels).map(l => l.innerText).join(' '));
+    const lb = el.getAttribute('aria-labelledby');
+    if (lb) return clean(lb.split(/\s+/).map(id => (document.getElementById(id) || {}).innerText || '').join(' '));
+    const wrap = el.closest('label');
+    if (wrap) return clean(wrap.innerText);
+    return '';
+  };
+
+  const implicitRole = (el) => {
+    const tag = el.tagName.toLowerCase();
+    const type = (el.getAttribute('type') || '').toLowerCase();
+    if (el.getAttribute('role')) return el.getAttribute('role');
+    if (tag === 'a' && el.hasAttribute('href')) return 'link';
+    if (tag === 'button') return 'button';
+    if (tag === 'select') return el.multiple ? 'listbox' : 'combobox';
+    if (tag === 'textarea') return 'textbox';
+    if (tag === 'input') {
+      if (['submit', 'button', 'reset', 'image'].includes(type)) return 'button';
+      if (type === 'checkbox') return 'checkbox';
+      if (type === 'radio') return 'radio';
+      if (type === 'search') return 'searchbox';
+      if (type === 'number') return 'spinbutton';
+      if (type === 'range') return 'slider';
+      if (['', 'text', 'email', 'tel', 'url'].includes(type)) return 'textbox';
+    }
+    return '';
+  };
+
+  const accessibleName = (el) => {
+    const aria = el.getAttribute('aria-label');
+    if (aria) return clean(aria);
+    const lbl = labelText(el);
+    if (lbl) return lbl;
+    const tag = el.tagName.toLowerCase();
+    const type = (el.getAttribute('type') || '').toLowerCase();
+    if (tag === 'input' && ['submit', 'button', 'reset'].includes(type)) return clean(el.value || type);
+    if (tag === 'input' || tag === 'textarea' || tag === 'select') return clean(el.getAttribute('placeholder') || el.getAttribute('title') || '');
+    if (tag === 'img') return clean(el.getAttribute('alt'));
+    return clean(el.innerText || el.getAttribute('title') || (el.querySelector('img[alt]') || {}).alt || '');
+  };
+
+  const uniqueCss = (el) => {
+    if (el.id && document.querySelectorAll('#' + cssEscape(el.id)).length === 1) return '#' + cssEscape(el.id);
+    for (const a of TESTID_ATTRS) {
+      const v = el.getAttribute(a);
+      if (v && document.querySelectorAll(`[${a}="${v}"]`).length === 1) return `[${a}="${v}"]`;
+    }
+    const name = el.getAttribute('name');
+    const tag = el.tagName.toLowerCase();
+    if (name) {
+      const sel = `${tag}[name="${name}"]`;
+      if (document.querySelectorAll(sel).length === 1) return sel;
+    }
+    const parts = [];
+    let cur = el;
+    while (cur && cur.nodeType === 1 && parts.length < 6) {
+      let part = cur.tagName.toLowerCase();
+      if (cur.id && document.querySelectorAll('#' + cssEscape(cur.id)).length === 1) { parts.unshift('#' + cssEscape(cur.id)); break; }
+      const parent = cur.parentElement;
+      if (parent) {
+        const sibs = Array.from(parent.children).filter(c => c.tagName === cur.tagName);
+        if (sibs.length > 1) part += `:nth-of-type(${sibs.indexOf(cur) + 1})`;
+      }
+      parts.unshift(part);
+      cur = parent;
+    }
+    return parts.join(' > ');
+  };
+
+  const xpath = (el) => {
+    if (el.id) return `//*[@id="${el.id}"]`;
+    const segs = [];
+    for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
+      let i = 1;
+      for (let s = cur.previousElementSibling; s; s = s.previousElementSibling) if (s.tagName === cur.tagName) i++;
+      segs.unshift(`${cur.tagName.toLowerCase()}[${i}]`);
+    }
+    return '/' + segs.join('/');
+  };
+
+  const selectors = 'a[href], button, input:not([type=hidden]), select, textarea, [role=button], [role=link], [role=checkbox], [role=radio], [role=tab], [role=menuitem], [role=combobox], [role=switch], [role=textbox], [contenteditable=true], summary';
+  const nodes = Array.from(document.querySelectorAll(selectors)).slice(0, MAX_ELEMENTS * 2);
+  const forms = Array.from(document.querySelectorAll('form'));
+  const elements = [];
+  const seen = new Set();
+
+  for (const el of nodes) {
+    if (elements.length >= MAX_ELEMENTS) break;
+    const visible = isVisible(el);
+    const tag = el.tagName.toLowerCase();
+    const type = (el.getAttribute('type') || (tag === 'input' ? 'text' : '')).toLowerCase();
+    if (!visible && !(tag === 'input' && ['checkbox', 'radio', 'file'].includes(type))) continue;
+    const css = uniqueCss(el);
+    if (seen.has(css)) continue;
+    seen.add(css);
+    const role = implicitRole(el);
+    const name = accessibleName(el);
+    const label = labelText(el);
+    let testId = '', testIdAttr = '';
+    for (const a of TESTID_ATTRS) { if (el.getAttribute(a)) { testId = el.getAttribute(a); testIdAttr = a; break; } }
+    let etype = 'other';
+    if (tag === 'a') etype = 'link';
+    else if (tag === 'button' || role === 'button') etype = 'button';
+    else if (tag === 'select') etype = 'dropdown';
+    else if (tag === 'textarea') etype = 'textarea';
+    else if (tag === 'input') etype = ({checkbox: 'checkbox', radio: 'radio', file: 'file_upload', submit: 'button', button: 'button', reset: 'button', image: 'button'})[type] || 'input';
+    else if (role) etype = role;
+    const form = el.form || el.closest('form');
+    const formIndex = form ? forms.indexOf(form) : -1;
+    const text = clean((el.innerText || el.value || ''), 120);
+    const destructive = DESTRUCTIVE.test(name + ' ' + text);
+    const validation = {};
+    if (['input', 'textarea', 'select'].includes(tag)) {
+      if (el.required || el.getAttribute('aria-required') === 'true') validation.required = true;
+      for (const a of ['minlength', 'maxlength', 'min', 'max', 'pattern', 'step']) if (el.getAttribute(a) !== null) validation[a] = el.getAttribute(a);
+      if (['email', 'url', 'number', 'tel', 'date', 'password'].includes(type)) validation.type = type;
+      if (el.getAttribute('autocomplete')) validation.autocomplete = el.getAttribute('autocomplete');
+      if (el.getAttribute('aria-invalid')) validation.aria_invalid = el.getAttribute('aria-invalid');
+    }
+    const options = tag === 'select' ? Array.from(el.options).slice(0, 50).map(o => ({value: o.value, label: clean(o.label || o.text, 80)})) : [];
+    elements.push({
+      element_type: etype, tag, role, accessible_name: name, label, test_id: testId, test_id_attr: testIdAttr,
+      placeholder: clean(el.getAttribute('placeholder')), input_type: tag === 'input' ? type : '', field_name: el.getAttribute('name') || '',
+      id_attr: el.id || '', css, xpath: xpath(el), text, validation, options, form_index: formIndex,
+      href: tag === 'a' ? (el.href || '') : '', is_destructive: destructive, is_logout: LOGOUT.test(name + ' ' + text + ' ' + (el.getAttribute('href') || '')),
+      visible, disabled: !!el.disabled,
+    });
+  }
+
+  const formInfo = forms.map((f, i) => {
+    const submit = f.querySelector('button[type=submit], input[type=submit], button:not([type])');
+    const txt = clean((f.innerText || '') + ' ' + (f.getAttribute('action') || '') + ' ' + (f.id || '') + ' ' + (f.getAttribute('name') || ''), 400);
+    return {
+      form_index: i, id_attr: f.id || '', name: f.getAttribute('name') || '', action: f.getAttribute('action') || '',
+      method: (f.getAttribute('method') || 'get').toLowerCase(), novalidate: f.noValidate,
+      submit_text: submit ? clean(submit.innerText || submit.value) : '', text_excerpt: txt,
+      has_password: !!f.querySelector('input[type=password]'),
+      password_fields: f.querySelectorAll('input[type=password]').length,
+      is_destructive: DESTRUCTIVE.test(submit ? (submit.innerText || submit.value || '') : ''),
+      css: uniqueCss(f),
+    };
+  });
+
+  const headings = Array.from(document.querySelectorAll('h1, h2, h3')).slice(0, 30).map(h => ({level: h.tagName, text: clean(h.innerText, 150)})).filter(h => h.text);
+  const links = Array.from(document.querySelectorAll('a[href]')).slice(0, 500).map(a => ({href: a.href, text: clean(a.innerText || a.getAttribute('aria-label') || '', 100)}));
+  const errorTexts = Array.from(document.querySelectorAll('[role=alert], .error, .errors, .invalid-feedback, .field-error, .help-block.error, [aria-live=assertive], .alert-danger'))
+    .filter(isVisible).map(e => clean(e.innerText, 200)).filter(Boolean).slice(0, 20);
+  return {
+    title: document.title || '',
+    url: location.href,
+    lang: document.documentElement.lang || '',
+    headings,
+    links,
+    forms: formInfo,
+    elements,
+    visible_text: clean(document.body ? document.body.innerText : '', 4000),
+    error_texts: errorTexts,
+    meta_description: clean((document.querySelector('meta[name=description]') || {}).content || '', 300),
+    fragment_targets: Array.from(new Set(Array.from(document.querySelectorAll('a[href*="#"]'))
+      .filter(a => a.pathname === location.pathname && a.hash.length > 1).map(a => decodeURIComponent(a.hash.slice(1)))))
+      .filter(id => document.getElementById(id)),
+  };
+}
+"""
+
+# Reads HTML5 constraint-validation messages without submitting anything.
+PROBE_VALIDATION_JS = r"""
+(formIndex) => {
+  const form = document.querySelectorAll('form')[formIndex];
+  if (!form) return [];
+  const out = [];
+  const fields = Array.from(form.querySelectorAll('input:not([type=hidden]):not([type=submit]):not([type=button]), textarea, select'));
+  for (const el of fields) {
+    const original = el.value;
+    const entry = {name: el.getAttribute('name') || el.id || '', type: el.getAttribute('type') || el.tagName.toLowerCase(), probes: []};
+    try {
+      if (['checkbox', 'radio', 'file'].includes(entry.type) || el.tagName === 'SELECT') {
+        entry.probes.push({input: '(unchanged)', valid: el.checkValidity(), message: el.validationMessage || ''});
+      } else {
+        el.value = '';
+        entry.probes.push({input: '(empty)', valid: el.checkValidity(), message: el.validationMessage || ''});
+        const t = (el.getAttribute('type') || '').toLowerCase();
+        const bad = t === 'email' ? 'not-an-email' : t === 'url' ? 'not a url' : t === 'number' ? 'abc' : null;
+        if (bad !== null) {
+          el.value = bad;
+          entry.probes.push({input: bad, valid: el.checkValidity(), message: el.validationMessage || ''});
+        }
+        const maxl = el.getAttribute('maxlength');
+        if (maxl) entry.maxlength = parseInt(maxl);  // a constraint, not a message: browsers silently truncate
+        const minl = el.getAttribute('minlength');
+        if (minl && parseInt(minl) > 1) {
+          el.value = 'a';
+          entry.probes.push({input: `(1 char, minlength ${minl})`, valid: el.checkValidity(), message: el.validationMessage || ''});
+        }
+      }
+    } catch (e) { entry.probes.push({input: 'error', valid: null, message: String(e)}); }
+    el.value = original;
+    if (entry.probes.some(p => p.valid === false || p.message)) out.push(entry);
+  }
+  return out;
+}
+"""

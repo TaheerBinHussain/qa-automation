@@ -1,0 +1,273 @@
+import json
+
+import httpx
+import pytest
+
+from app.services.analysis.analyzer import no_fix_claims
+from app.services.llm import client as llm_client
+from app.services.llm.client import LLMClient, LLMUnavailable
+
+
+def _client_with(handler, monkeypatch) -> LLMClient:
+    real = httpx.Client
+    monkeypatch.setattr(llm_client.httpx, "Client", lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
+    monkeypatch.setattr(llm_client.time, "sleep", lambda s: None)
+    c = LLMClient()
+    c.provider, c.api_key, c.base_url, c.model = "groq", "gsk_test_key_1234567890abcdefghij", "https://llm.test/v1", "m"
+    return c
+
+
+def _ok(content: str, usage=None):
+    return httpx.Response(200, json={"model": "m", "choices": [{"message": {"content": content}}],
+                                     "usage": usage or {"prompt_tokens": 10, "completion_tokens": 5}})
+
+
+def test_json_mode_and_fence_extraction(monkeypatch):
+    seen = {}
+
+    def handler(req: httpx.Request):
+        body = json.loads(req.content)
+        seen["body"] = body
+        seen["auth"] = req.headers["authorization"]
+        return _ok("```json\n{\"a\": 1}\n```")
+
+    c = _client_with(handler, monkeypatch)
+    r = c.complete_json("sys", "user password=hunter22")
+    assert r.data == {"a": 1} and r.tokens_in == 10
+    assert seen["body"]["response_format"] == {"type": "json_object"}
+    assert "hunter22" not in json.dumps(seen["body"])  # redacted at the boundary
+    assert "tools" not in seen["body"]  # the model is never given tools
+
+
+def test_retries_transient_then_repairs_invalid_json(monkeypatch):
+    calls = {"n": 0}
+
+    def handler(req):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return httpx.Response(503)
+        if calls["n"] == 2:
+            return _ok("not json at all")
+        return _ok('{"ok": true}')
+
+    r = _client_with(handler, monkeypatch).complete_json("s", "u")
+    assert r.data == {"ok": True} and calls["n"] == 3
+
+
+def test_gives_up_with_llm_unavailable(monkeypatch):
+    c = _client_with(lambda req: httpx.Response(500), monkeypatch)
+    with pytest.raises(LLMUnavailable):
+        c.complete_json("s", "u")
+
+
+def test_unconfigured_is_unavailable():
+    c = LLMClient()
+    c.api_key = ""
+    assert not c.is_available()
+
+
+def test_never_claims_fixed():
+    assert "fixed" not in no_fix_claims("The bug has been fixed in this build").replace("not proof of a fix", "")
+
+
+def test_daily_quota_fails_fast_and_vision_falls_back_to_text_model(monkeypatch):
+    seen = []
+
+    def handler(req):
+        body = json.loads(req.content)
+        seen.append(body["model"])
+        if body["model"] == "vision-m":
+            return httpx.Response(429, headers={"retry-after": "1520"}, json={"error": {
+                "message": "Rate limit reached on tokens per day (TPD): Limit 200000. Please try again in 25m19.7s."}})
+        return _ok('{"summary": "ok"}')
+
+    c = _client_with(handler, monkeypatch)
+    c.vision_model = "vision-m"
+    r = c.complete_json("s", "u", image_png=b"\x89PNG")
+    assert r.data == {"summary": "ok"} and seen == ["vision-m", "m"]  # one try on vision, then text model
+
+
+def test_daily_quota_does_not_wait(monkeypatch):
+    c2 = _client_with(lambda req: httpx.Response(429, json={"error": {"message": "tokens per day (TPD) ... try again in 3m2s"}}), monkeypatch)
+    with pytest.raises(LLMUnavailable):
+        c2.complete_json("s", "u")  # no long waiting loop
+
+
+def test_backup_provider_used_when_primary_out_of_quota(monkeypatch):
+    from app.core.config import settings
+
+    hosts = []
+
+    def handler(req):
+        hosts.append(req.url.host)
+        if req.url.host == "llm.test":
+            return httpx.Response(429, json={"error": {"message": "tokens per day (TPD) limit reached, try again in 20m1s"}})
+        return _ok('{"from": "backup"}')
+
+    monkeypatch.setattr(settings, "llm_fallback_base_url", "https://backup.test/v1")
+    monkeypatch.setattr(settings, "llm_fallback_api_key", "backup-key-123456")
+    monkeypatch.setattr(settings, "llm_fallback_model", "backup-m")
+    c = _client_with(handler, monkeypatch)
+    r = c.complete_json("s", "u")
+    assert r.data == {"from": "backup"} and r.provider.startswith("fallback:") and hosts == ["llm.test", "backup.test"]
+
+
+def test_analysis_tasks_use_analysis_model(monkeypatch):
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "llm_analysis_model", "small-m")
+    assert LLMClient().for_task("failure_analysis").model == "small-m"
+    assert LLMClient().for_task("test_generation").model == settings.llm_model
+
+
+# ---- GPT-4o mini / full-context behaviour ----
+
+def test_output_tokens_clamped_to_model_limit(monkeypatch):
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "llm_max_output_tokens", 16384)
+    seen = {}
+
+    def handler(req):
+        seen["body"] = json.loads(req.content)
+        return _ok('{"ok": 1}')
+
+    c = _client_with(handler, monkeypatch)
+    c.tpm = 0
+    c.complete_json("s", "u", max_tokens=50000)
+    assert seen["body"]["max_tokens"] == 16384
+
+
+def test_prompt_larger_than_context_window_is_refused(monkeypatch):
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "llm_context_window_tokens", 1000)
+    c = _client_with(lambda req: _ok("{}"), monkeypatch)
+    c.tpm = 0
+    with pytest.raises(LLMUnavailable, match="context window"):
+        c.complete_json("s", "x" * 10000)
+
+
+def test_unrelated_400_is_reported_not_degraded(monkeypatch):
+    bodies = []
+
+    def handler(req):
+        bodies.append(json.loads(req.content))
+        return httpx.Response(400, json={"error": {"code": "context_length_exceeded", "message": "maximum context length"}})
+
+    c = _client_with(handler, monkeypatch)
+    with pytest.raises(LLMUnavailable, match="400"):
+        c.complete_json("s", "u")
+    assert len(bodies) == 1 and bodies[0]["response_format"] == {"type": "json_object"}
+
+
+def test_400_naming_a_parameter_drops_only_that_parameter(monkeypatch):
+    bodies = []
+
+    def handler(req):
+        body = json.loads(req.content)
+        bodies.append(body)
+        if "max_tokens" in body:
+            return httpx.Response(400, json={"error": {"message": "Unsupported parameter: 'max_tokens'. Use 'max_completion_tokens' instead."}})
+        return _ok('{"ok": 1}')
+
+    r = _client_with(handler, monkeypatch).complete_json("s", "u")
+    assert r.data == {"ok": 1}
+    assert "max_completion_tokens" in bodies[-1] and bodies[-1]["response_format"] == {"type": "json_object"}
+
+
+def test_openai_insufficient_quota_fails_fast(monkeypatch):
+    from app.services.llm.client import LLMQuotaExhausted
+
+    calls = []
+
+    def handler(req):
+        calls.append(1)
+        return httpx.Response(429, json={"error": {"type": "insufficient_quota", "code": "insufficient_quota",
+                                                   "message": "You exceeded your current quota, please check your plan and billing details."}})
+
+    with pytest.raises(LLMQuotaExhausted, match="credit"):
+        _client_with(handler, monkeypatch).complete_json("s", "u")
+    assert len(calls) == 1
+
+
+def test_openai_tpm_rate_limit_is_waited_out(monkeypatch):
+    calls = []
+
+    def handler(req):
+        calls.append(1)
+        if len(calls) == 1:
+            return httpx.Response(429, json={"error": {"message": "Rate limit reached for gpt-4o-mini in organization org-x on "
+                                                       "tokens per min (TPM): Limit 200000, Used 199000, Requested 3000. "
+                                                       "Please try again in 300ms."}})
+        return _ok('{"ok": 1}')
+
+    assert _client_with(handler, monkeypatch).complete_json("s", "u").data == {"ok": 1} and len(calls) == 2
+
+
+def test_api_key_follows_provider(monkeypatch):
+    from app.core.config import Settings
+
+    s = Settings(llm_provider="openai", openai_api_key="sk-openai", groq_api_key="gsk-groq", llm_api_key="", _env_file=None)
+    assert s.effective_llm_api_key == "sk-openai"  # a leftover Groq key is never sent to OpenAI
+    s = Settings(llm_provider="groq", openai_api_key="sk-openai", groq_api_key="gsk-groq", llm_api_key="", _env_file=None)
+    assert s.effective_llm_api_key == "gsk-groq"
+    s = Settings(llm_provider="openai", openai_api_key="sk-openai", llm_api_key="explicit", _env_file=None)
+    assert s.effective_llm_api_key == "explicit"
+
+
+def test_defaults_target_gpt_4o_mini():
+    from app.core.config import Settings
+
+    d = {k: f.default for k, f in Settings.model_fields.items()}
+    assert (d["llm_provider"], d["llm_model"], d["llm_base_url"]) == ("openai", "gpt-4o-mini", "https://api.openai.com/v1")
+    assert d["llm_tokens_per_minute"] == 0 and d["llm_compact_context"] is False
+    assert (d["llm_context_window_tokens"], d["llm_max_output_tokens"]) == (128000, 16384)
+
+
+def _big_page() -> dict:
+    els = [{"element_key": f"E-{i:04d}", "element_type": "input", "label": f"Field number {i} " + "x" * 100,
+            "locators": [{"strategy": "label", "value": f"Field number {i}"}], "visible": True} for i in range(80)]
+    return {"page_key": "P-001", "route": "/big", "title": "T" * 200, "visible_text": "word " * 2000,
+            "headings": [{"text": f"H{i}"} for i in range(20)], "elements": els,
+            "states": [{"state_key": f"S-{i}", "trigger_path": ["E-0001"], "effect": "reveal"} for i in range(30)],
+            "console_errors": [{"text": f"err {i}"} for i in range(10)]}
+
+
+def test_full_context_mode_sends_the_whole_page(monkeypatch):
+    from app.core.config import settings
+    from app.services.generation.generator import compact_page
+
+    monkeypatch.setattr(settings, "llm_compact_context", False)
+    v = compact_page(_big_page())
+    assert len(v["elements"]) == 80 and len(v["states"]) == 30 and len(v["headings"]) == 20
+    assert v["text"] == "word " * 2000 and len(v["title"]) == 200 and len(v["console_errors"]) == 10
+    assert v["elements"][0]["n"].endswith("x" * 100)
+
+
+def test_compact_mode_still_trims_for_free_tiers(monkeypatch):
+    from app.core.config import settings
+    from app.services.generation.generator import compact_page
+
+    monkeypatch.setattr(settings, "llm_compact_context", True)
+    v = compact_page(_big_page())
+    assert len(v["elements"]) == 45 and len(v["states"]) == 14 and len(v["text"]) == 300 and len(v["elements"][0]["n"]) == 60
+
+
+def test_full_context_requirements_are_not_truncated(monkeypatch):
+    from app.core.config import settings
+    from app.services.generation.generator import _requirements_context
+
+    monkeypatch.setattr(settings, "llm_compact_context", False)
+    reqs = [{"ref": "DOC-1", "title": "PRD", "text": "r" * 50000}, {"ref": "DOC-2", "items": [{"id": i} for i in range(500)]}]
+    out = _requirements_context(reqs)
+    assert out[0]["text"] == "r" * 50000 and len(out[1]["items"]) == 500
+
+
+def test_fit_context_does_not_mutate_shared_batches():
+    from app.services.generation.generator import fit_context
+
+    page = {"elements": list(range(100)), "text": "t" * 5000, "states": list(range(20))}
+    ctx = {"pages": [page]}
+    fit_context(json.loads(json.dumps(ctx)), "s", 10)
+    assert len(page["elements"]) == 100 and len(page["text"]) == 5000

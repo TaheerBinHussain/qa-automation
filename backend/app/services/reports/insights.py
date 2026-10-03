@@ -1,0 +1,241 @@
+"""Human-oriented report insights: quality score, release verdict, quality areas, plain-language findings,
+reproduction steps and fix guidance. Everything here is derived deterministically from observed results;
+AI output is only attached (and labelled) where it exists.
+"""
+from __future__ import annotations
+
+from collections import defaultdict
+from typing import Any
+
+PRIORITY_WEIGHT = {"P0": 4, "P1": 3, "P2": 2, "P3": 1}
+SEVERITY_PENALTY = {"Critical": 12, "High": 6, "Medium": 3, "Low": 1}
+
+# Quality areas shown to readers, mapped from test categories.
+AREAS: list[tuple[str, str, tuple[str, ...], str]] = [
+    ("functionality", "Functionality & user journeys", ("functional", "regression", "api"),
+     "Core features work: buttons, dialogs, carts, filters, forms and end-to-end journeys."),
+    ("forms", "Forms & input validation", ("validation", "negative", "boundary"),
+     "Forms accept valid data, reject invalid data with clear messages and handle limits safely."),
+    ("navigation", "Navigation & links", ("navigation", "links"),
+     "Menus, in-page links, calls-to-action and page-to-page navigation reach the right place; no broken links."),
+    ("accessibility", "Accessibility (WCAG 2.1 AA)", ("accessibility",),
+     "People using screen readers, keyboards or with low vision can use the site."),
+    ("performance", "Performance", ("performance",),
+     "Pages load quickly and are not too heavy for mobile networks."),
+    ("responsive", "Responsive design & devices", ("responsive",),
+     "Layouts work on phones, tablets and desktops without sideways scrolling or cut-off content."),
+    ("security", "Security & access control", ("security", "authentication", "session"),
+     "HTTPS, security headers, login/logout and protected pages behave safely."),
+    ("seo", "SEO & metadata", ("seo",), "Search engines and link previews get correct titles, descriptions and language."),
+    ("content", "Content & media", ("content", "error_handling"),
+     "Images, contact details and error pages are correct and professional."),
+]
+CATEGORY_TO_AREA = {c: key for key, _, cats, _ in AREAS for c in cats}
+
+PLAIN_ERROR = {
+    "Application": "The website itself misbehaved (server error, script crash or missing resource).",
+    "Assertion": "The website behaved differently from what the test expected.",
+    "Quality": "An automated quality audit found issues that do not meet the standard.",
+    "Locator": "The test could not find an element on the page (the page changed, or the test needs updating).",
+    "Timeout": "The page or an action took too long to respond.",
+    "Environment": "The test environment could not be reached (network, DNS or server availability).",
+    "Authentication": "The test could not stay logged in or was refused access.",
+    "Scope": "The test tried to leave the approved testing scope and was stopped for safety.",
+    "Unknown": "The cause could not be determined automatically.",
+}
+
+
+def area_of(category: str) -> str:
+    return CATEGORY_TO_AREA.get(category, "functionality")
+
+
+def is_test_issue(r: dict) -> bool:
+    """Senior-QA triage: failures caused by the test itself (not the product) need test maintenance, not a bug fix."""
+    ai = r.get("ai") or {}
+    if r["status"] not in ("FAILED", "BLOCKED"):
+        return False
+    if r.get("error_type") in ("Locator", "Scope"):
+        return True
+    if ai.get("classification") in ("test_defect", "locator_issue") and not r.get("audit"):
+        return True
+    # Failed on an action (click/fill/...) before any check could verify behaviour, and not a server/script error.
+    return not r.get("check_failures") and r.get("error_type") not in ("Application", "Quality", "Environment", "Authentication")
+
+
+def quality_score(finals: list[dict]) -> dict:
+    """Weighted pass rate (priority-weighted) minus a penalty per failure severity. 0-100 with a letter grade.
+    Test-design failures (see is_test_issue) are excluded: they say nothing about product quality."""
+    counted = [r for r in finals if r["status"] != "SKIPPED" and not is_test_issue(r)]
+    if not counted:
+        return {"score": None, "grade": "–", "basis": "No tests were executed."}
+    total_w = sum(PRIORITY_WEIGHT.get(r["priority"], 2) for r in counted)
+    pass_w = sum(PRIORITY_WEIGHT.get(r["priority"], 2) for r in counted if r["status"] == "PASSED")
+    weighted = 100.0 * pass_w / total_w
+    penalty = min(40, sum(SEVERITY_PENALTY.get(r["severity"], 0) for r in counted if r["status"] in ("FAILED", "BLOCKED")) * 0.5)
+    score = max(0, round(weighted - penalty))
+    grade = "A" if score >= 90 else "B" if score >= 80 else "C" if score >= 70 else "D" if score >= 55 else "F"
+    return {"score": score, "grade": grade, "weighted_pass_rate": round(weighted, 1), "severity_penalty": round(penalty, 1),
+            "basis": "Priority-weighted pass rate (P0×4, P1×3, P2×2, P3×1) minus half a point per severity point of each "
+                     "failure (Critical 12, High 6, Medium 3, Low 1), capped at 40."}
+
+
+def verdict(score: dict, finals: list[dict]) -> dict:
+    fails = [r for r in finals if r["status"] in ("FAILED", "BLOCKED") and not is_test_issue(r)]
+    crit = [r for r in fails if r["severity"] == "Critical"]
+    p0 = [r for r in fails if r["priority"] == "P0" and r["error_type"] not in ("Locator", "Environment", "Scope")]
+    high = [r for r in fails if r["severity"] == "High"]
+    s = score.get("score")
+    if s is None:
+        return {"level": "unknown", "label": "No verdict", "reason": "No tests were executed."}
+    if crit or p0 or s < 55:
+        return {"level": "blocked", "label": "Not ready for release",
+                "reason": f"{len(crit)} critical issue(s) and {len(p0)} failed top-priority (P0) test(s) must be fixed first."
+                if (crit or p0) else "Overall quality is too low for release."}
+    if high or s < 80:
+        return {"level": "caution", "label": "Release with caution",
+                "reason": f"{len(high)} high-severity issue(s) should be fixed or explicitly accepted before release."}
+    return {"level": "ready", "label": "Ready for release",
+            "reason": "No critical or high-severity issues were found in the tested scope."}
+
+
+def reproduce_steps(snapshot: dict, failed_index: int | None) -> list[str]:
+    out = []
+    for i, st in enumerate(snapshot.get("steps", []), start=1):
+        desc = st.get("description") or st.get("action", "")
+        val = st.get("value")
+        if st.get("action") == "goto" and val:
+            desc = f"Open {val}"
+        elif st.get("action") == "fill" and val is not None and "{{credential" not in str(val):
+            desc = f"{desc} — enter: {str(val)[:60]}"
+        out.append(("➜ " if failed_index == i else "") + desc)
+    return out
+
+
+def fix_guidance(details: dict | None, category: str, error_type: str) -> list[str]:
+    """Concrete, standard remediation advice for audit findings (independent of AI)."""
+    d = details or {}
+    t = d.get("type")
+    tips: list[str] = []
+    if t == "accessibility":
+        for v in d.get("violations", [])[:5]:
+            tips.append(f"{v['help']} — {v['count']} element(s), e.g. `{(v.get('samples') or [{}])[0].get('target', '')}` "
+                        f"({', '.join(v.get('tags', [])[:2])}). Guide: {v.get('helpUrl', '')}")
+    elif t == "performance":
+        m = d.get("metrics", {})
+        if (m.get("document_kb") or 0) > 500:
+            tips.append(f"The HTML document itself is {m['document_kb']} KB — move inline/base64 images and large scripts into "
+                        "separate, cacheable files.")
+        if (m.get("weight_kb") or 0) > 3000:
+            tips.append("Compress and resize images (WebP/AVIF, correct dimensions), enable gzip/brotli and remove unused code.")
+        if (m.get("lcp_ms") or 0) > 2500:
+            tips.append("Speed up the largest visible element: preload the hero image, avoid render-blocking CSS/JS, use a CDN.")
+        if (m.get("requests") or 0) > 100:
+            tips.append("Reduce the number of requests: bundle assets, lazy-load below-the-fold media, drop unused third-party tags.")
+        for big in (m.get("largest") or [])[:2]:
+            if big.get("kb", 0) > 300:
+                tips.append(f"Largest resource: {big['url'][:90]} ({big['kb']} KB).")
+    elif t == "security":
+        fixes = {"nosniff": "Add header `X-Content-Type-Options: nosniff`.",
+                 "clickjacking": "Add `Content-Security-Policy: frame-ancestors 'self'` (or `X-Frame-Options: SAMEORIGIN`).",
+                 "HTTPS": "Serve the site over HTTPS and redirect http→https.",
+                 "HSTS": "Add `Strict-Transport-Security: max-age=31536000; includeSubDomains` once HTTPS is stable.",
+                 "Content-Security-Policy": "Define a Content-Security-Policy limiting script/style sources.",
+                 "insecure (http) resource": "Load every resource over https (mixed content).",
+                 "Referrer-Policy": "Add `Referrer-Policy: strict-origin-when-cross-origin`."}
+        for issue in d.get("required_issues", []) + d.get("recommendations", []):
+            tip = next((v for k, v in fixes.items() if k.lower() in issue.lower()), None)
+            if tip and tip not in tips:
+                tips.append(tip)
+        if tips:
+            tips.append("Static hosts that cannot set headers (e.g. GitHub Pages) need a CDN/proxy such as Cloudflare to add them.")
+    elif t == "seo":
+        for i in d.get("required_issues", []) + d.get("recommendations", [])[:3]:
+            tips.append(f"{i} — add it in the page <head>.")
+    elif t == "links":
+        for b in d.get("broken", [])[:5]:
+            tips.append(f"Fix or remove the broken link {b['href']} (status {b['status']}).")
+        for m in d.get("missing_anchors", [])[:5]:
+            tips.append(f"Link {m['href']} points to a section id that does not exist.")
+        for m in d.get("malformed", [])[:5]:
+            tips.append(f"Correct {m['href']}: {m['problem']}.")
+    elif t == "images":
+        for b in d.get("broken", [])[:5]:
+            tips.append(f"Image failed to load: {b['src']}")
+    elif t == "layout":
+        off = (d.get("offenders") or [{}])[0]
+        tips.append(f"An element is wider than the {d.get('viewport_width')}px screen ({off.get('tag', '')}"
+                    f"{'#' + off['id'] if off.get('id') else ''}): use max-width:100%, flexible units and media queries.")
+    elif t == "keyboard":
+        tips.append("Give every interactive element a visible :focus-visible style and keep a logical tab order (WCAG 2.4.7).")
+    if not tips:
+        tips = {"Application": ["Check server logs / browser console around the failing step and handle the error gracefully."],
+                "Assertion": ["Compare the actual behaviour with the specification; fix the site or update the test's expectation."],
+                "Locator": ["The page structure changed: re-run discovery and update the test, or add stable data-testid attributes."],
+                "Timeout": ["Investigate slow responses at this step; re-run to rule out a transient network issue."],
+                "Environment": ["Verify the environment is reachable and healthy, then re-run."]}.get(error_type, [])
+    return tips[:6]
+
+
+def plain_headline(f: dict) -> str:
+    d = f.get("audit") or {}
+    t = d.get("type")
+    if t == "accessibility":
+        c = d.get("counts", {})
+        return f"Accessibility barriers: {c.get('critical', 0)} critical and {c.get('serious', 0)} serious issue type(s)"
+    if t == "performance":
+        return "Pages are slower or heavier than recommended"
+    if t == "security":
+        return "Missing browser security protections"
+    if t == "seo":
+        return "Search-engine metadata is incomplete"
+    if t == "links":
+        return "Broken or incorrect links"
+    if t == "layout":
+        return f"Layout breaks on {d.get('viewport_width')}px-wide screens"
+    if t == "images":
+        return "Images fail to load"
+    if f["error_type"] == "Application":
+        return f"Site error while: {f['title']}"
+    return f["title"]
+
+
+def build_insights(results: list[dict]) -> dict[str, Any]:
+    """results: one dict per final result with test metadata, audit details and AI analysis attached."""
+    score = quality_score(results)
+    v = verdict(score, results)
+    areas = []
+    for key, name, cats, desc in AREAS:
+        rs = [r for r in results if area_of(r["category"]) == key]
+        if not rs:
+            continue
+        failed = [r for r in rs if r["status"] in ("FAILED", "BLOCKED")]
+        passed = sum(1 for r in rs if r["status"] == "PASSED")
+        worst = next((s for s in ("Critical", "High", "Medium", "Low") if any(r["severity"] == s for r in failed)), "")
+        areas.append({"key": key, "name": name, "description": desc, "tests": len(rs), "passed": passed, "failed": len(failed),
+                      "skipped": sum(1 for r in rs if r["status"] == "SKIPPED"), "worst_severity": worst,
+                      "status": "fail" if failed else ("pass" if passed else "not_run")})
+    # Key findings: one per failure signature, most severe first.
+    order = {"Critical": 0, "High": 1, "Medium": 2, "Low": 3, "": 4}
+    groups: dict[str, list[dict]] = defaultdict(list)
+    for r in results:
+        if r["status"] in ("FAILED", "BLOCKED"):
+            groups[r.get("signature") or r["test_id"]].append(r)
+    findings = []
+    for rs in groups.values():
+        rs.sort(key=lambda r: order.get(r["severity"], 4))
+        head = rs[0]
+        findings.append({
+            "headline": plain_headline(head), "severity": head["severity"], "area": dict((a[0], a[1]) for a in AREAS).get(area_of(head["category"]), ""),
+            "tests": [r["test_id"] for r in rs], "where": head.get("url") or head.get("target_url", ""),
+            "test_condition": head.get("test_condition", ""),
+            "failed_checks": [f"{r['test_id']}: {f['check']}" for r in rs for f in r.get("check_failures", [])][:8],
+            "what_it_means": head.get("risk") or PLAIN_ERROR.get(head["error_type"], ""),
+            "what_happened": head.get("error_message", "")[:300],
+            "how_to_fix": fix_guidance(head.get("audit"), head["category"], head["error_type"])[:3],
+            "likely_test_issue": is_test_issue(head),
+        })
+    findings.sort(key=lambda f: (f["likely_test_issue"], order.get(f["severity"], 4)))
+    maintenance = [{"test_id": r["test_id"], "title": r["title"], "reason": r.get("error_message", "")[:200], "origin": r.get("origin", "")}
+                   for r in results if is_test_issue(r)]
+    return {"score": score, "verdict": v, "areas": areas, "key_findings": [f for f in findings if not f["likely_test_issue"]][:10],
+            "test_maintenance": maintenance, "plain_error_types": PLAIN_ERROR}
