@@ -268,3 +268,18 @@ def test_required_message_on_a_field_seen_accepting_empty_is_soft(scope):
         {"action": "assert_validation_message", "locator": {"strategy": "role", "role": "textbox", "value": "Email"}}]},
         m, scope, BASE, indexes=build_index(m))
     assert not spec["steps"][3].get("soft")
+
+
+def test_select_option_description_may_name_the_option(scope):
+    sort = {"element_key": "E-1", "element_type": "dropdown", "tag": "select", "role": "combobox", "accessible_name": "Sort",
+            "visible": True, "options": [{"value": "created-descending", "label": "Date, new to old"}],
+            "locators": [{"strategy": "role", "role": "combobox", "value": "Sort"}]}
+    m = {"pages": [{"page_key": "P-1", "route": "/collections/all", "url": BASE + "/collections/all", "title": "Products",
+                    "visible_text": "Sort Date, new to old", "headings": [], "states": [], "forms": [], "status_code": 200,
+                    "page_kinds": ["catalog"], "elements": [sort]}]}
+    steps = [{"action": "goto", "value": "/collections/all"},
+             {"action": "select_option", "value": "created-descending", "description": "Select 'Date, new to old'",
+              "locator": {"strategy": "role", "role": "combobox", "value": "Sort"}},
+             {"action": "assert_value", "value": "created-descending", "locator": {"strategy": "role", "role": "combobox", "value": "Sort"}}]
+    _, rep = validate_test({"title": "Sort by date", "expected_result": "x", "steps": steps}, m, scope, BASE, indexes=build_index(m))
+    assert not rep.needs_review

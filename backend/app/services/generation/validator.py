@@ -587,6 +587,9 @@ def _check_description_matches(s: dict, i: int, el: dict, rep: ValidationReport)
         m = _CLICK_TARGET.search(desc)
         phrases = quoted or ([m.group(1)] if m else [])
     name = " ".join([el.get("accessible_name") or "", el.get("text") or "", el.get("label") or "", el.get("placeholder") or ""])
+    if s.get("action") == "select_option":
+        # "Select 'Date, new to old'" names the option being chosen, not the dropdown.
+        name += " " + " ".join(f"{o.get('label', '')} {o.get('value', '')}" for o in el.get("options") or [])
     target_words = _words(name)
     for ph in phrases:
         want = _words(ph)
