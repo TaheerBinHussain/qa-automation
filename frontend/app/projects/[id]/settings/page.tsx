@@ -94,7 +94,7 @@ export default function ProjectSettings() {
         reload();
       }, "Coverage saved")}>Save</Button>}>
         <p className="mb-3 text-sm text-ink-muted">Every test runs once per selected browser and screen size (a form is only submitted once per run).
-          Whatever is not selected is listed under "Not tested" in the report.</p>
+          Whatever is not selected is listed under “Not tested” in the report.</p>
         <div className="grid gap-3 md:grid-cols-3">
           <div className="space-y-1"><div className="text-sm font-medium">Browsers</div>
             {[["chromium", "Chromium (Chrome, Edge)"], ["firefox", "Firefox"], ["webkit", "WebKit (Safari engine)"]].map(([k, l]) =>
