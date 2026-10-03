@@ -502,7 +502,14 @@ def _check_locator(s: dict, i: int, loc: dict, current: dict | None, idx: MapInd
         # match is kept, so an unknown current page never rebinds 'Email' to another form's field.
         loc["element_ref"] = ref = matches[0]["element_key"]
     el = idx.by_key.get(ref) if ref else None
-    if "[REDACTED" in str(loc.get("value", "")):
+    if el is not None and not matches and loc.get("strategy") in ("role", "text", "label", "placeholder") \
+            and str(loc.get("value", "")).strip():
+        el_name = " ".join(str(el.get(k) or "") for k in ("accessible_name", "text", "label", "placeholder"))
+        if not (_words(str(loc.get("value"))) & _words(el_name)):
+            # The reference comes from another discovery run: its key now names an unrelated control ('Pause slideshow'
+            # pointing at 'Home'). Treat the target as not observed instead of rebinding the step to the wrong control.
+            el, ref = None, None
+            loc["element_ref"] = None
         # Secret redaction hid text from the AI; rebuild the locator from the observed element.
         if el is not None and el.get("locators"):
             s["locator"] = loc = _best_locator(el)

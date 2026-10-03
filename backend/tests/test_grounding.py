@@ -283,3 +283,13 @@ def test_select_option_description_may_name_the_option(scope):
              {"action": "assert_value", "value": "created-descending", "locator": {"strategy": "role", "role": "combobox", "value": "Sort"}}]
     _, rep = validate_test({"title": "Sort by date", "expected_result": "x", "steps": steps}, m, scope, BASE, indexes=build_index(m))
     assert not rep.needs_review
+
+
+def test_stale_reference_is_not_used_when_it_names_another_control(shop, scope):
+    # Acceptance run: a control that is no longer recorded carried an element key that now belongs to 'Contact'.
+    spec, rep = run({"title": "Stop the carousel", "steps": [
+        {"action": "goto", "value": "/"},
+        {"action": "click", "locator": {"strategy": "role", "role": "button", "value": "Stop carousel", "element_ref": "E-003"}},
+        {"action": "assert_http_ok"}]}, shop, scope)
+    assert spec["steps"][1]["locator"]["value"] == "Stop carousel" and spec["steps"][1]["locator"]["element_ref"] is None
+    assert rep.needs_review and "never observed" in rep.review_reasons[0]
