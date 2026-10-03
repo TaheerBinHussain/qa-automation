@@ -173,7 +173,9 @@ class _Builder:
             self.add(title=f"Navigate from '{home['route']}' to '{route}' via '{_name(el)}'", category="navigation", priority="P2",
                      steps=[_step("goto", "Open start page", value=home["route"]),
                             _step("click", f"Click '{_name(el)}'", el),
-                            _step("assert_url", f"URL contains {route}", value=route),
+                            # The target comes from the link's href; a script may legitimately handle the click instead
+                            # (Zahrun's 'Search' link opens a drawer), so a different URL needs review, not a defect.
+                            _step("assert_url", f"URL contains {route}", value=route, soft=True),
                             _step("assert_http_ok", "Destination loads without HTTP errors")],
                      expected_result=f"The user lands on {route} without errors.", target_url=home["route"],
                      risk="Broken navigation prevents users from reaching key content.",

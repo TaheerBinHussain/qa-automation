@@ -331,13 +331,17 @@ async def audit_images(page: Page) -> AuditResult:
     await page.wait_for_timeout(400)
     imgs = await page.evaluate("""() => Array.from(document.images).map(i => ({src: (i.currentSrc || i.src || '').slice(0, 160),
         loaded: i.complete && i.naturalWidth > 0, alt: i.getAttribute('alt'), w: i.naturalWidth, h: i.naturalHeight,
-        shown_w: i.clientWidth, lazy: i.loading === 'lazy'}))""")
-    broken = [i for i in imgs if not i["loaded"] and i["src"]]
+        shown_w: i.clientWidth, lazy: i.loading === 'lazy', rendered: i.getClientRects().length > 0 && i.clientWidth > 0}))""")
+    # A lazy image the page never displayed (closed panel, inactive slide) is not requested by the browser: not broken.
+    hidden_lazy = [i for i in imgs if not i["loaded"] and i["src"] and i["lazy"] and not i.get("rendered")]
+    broken = [i for i in imgs if not i["loaded"] and i["src"] and i not in hidden_lazy]
     oversized = [i for i in imgs if i["loaded"] and i["shown_w"] and i["w"] > 2.5 * i["shown_w"] and i["w"] > 1200]
     no_alt = [i for i in imgs if i["alt"] is None]
-    items = [{"name": (i["src"] or "(inline image)")[:120], "detail": "loaded" if i["loaded"] else "failed to load",
-              "status": "passed" if i["loaded"] or not i["src"] else "failed"} for i in imgs]
-    details = {"type": "images", "checks": _checks(items), "total": len(imgs), "broken": broken[:20], "missing_alt": [i["src"] for i in no_alt][:20],
+    items = [{"name": (i["src"] or "(inline image)")[:120],
+              "detail": "loaded" if i["loaded"] else ("not displayed (lazy, never requested)" if i in hidden_lazy else "failed to load"),
+              "status": "passed" if i["loaded"] or not i["src"] or i in hidden_lazy else "failed"} for i in imgs]
+    details = {"type": "images", "checks": _checks(items), "total": len(imgs), "broken": broken[:20],
+               "not_displayed_lazy": len(hidden_lazy), "missing_alt": [i["src"] for i in no_alt][:20],
                "oversized": [{"src": i["src"], "natural_width": i["w"], "displayed_width": i["shown_w"]} for i in oversized][:10]}
     if broken:
         return False, f"{len(broken)} of {len(imgs)} image(s) failed to load, e.g. {broken[0]['src'][:100]}", details

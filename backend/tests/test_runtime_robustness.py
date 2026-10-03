@@ -187,3 +187,35 @@ def test_safe_mode_skips_before_touching_the_site_and_never_retries_a_submission
     (s,) = by_key["SKIP"]
     assert s["status"] == "SKIPPED" and "Safe mode" in s["error_message"] and s["duration_ms"] == 0 and s["steps"] == []
     assert len(by_key["ONCE"]) == 1 and by_key["ONCE"][0]["is_final"]
+
+
+@pytest.mark.browser
+def test_hidden_lazy_images_are_not_broken():
+    """Acceptance run 2026-10-03: a lazy image inside a closed panel on About Us was reported as failing to load."""
+    import asyncio
+
+    from playwright.async_api import async_playwright
+
+    from app.services.execution.audits import audit_images
+
+    html = """<html><body><img src="https://img.test/ok.png" alt="ok">
+      <div style="display:none"><img loading="lazy" src="https://img.test/never-shown.jpg" alt="hidden"></div>
+      <img src="https://img.test/missing.png" alt="broken"></body></html>"""
+    png = bytes.fromhex("89504e470d0a1a0a0000000d4948445200000001000000010806000000"
+                        "1f15c4890000000d49444154789c6360000002000154a24f5d0000000049454e44ae426082")
+
+    async def run():
+        async with async_playwright() as pw:
+            b = await pw.chromium.launch()
+            page = await b.new_page()
+            await page.route("https://img.test/ok.png", lambda r: r.fulfill(status=200, body=png, content_type="image/png"))
+            await page.route("https://img.test/missing.png", lambda r: r.fulfill(status=404, body=""))
+            await page.route("https://img.test/never-shown.jpg", lambda r: r.abort())
+            await page.set_content(html)
+            out = await audit_images(page)
+            await b.close()
+            return out
+
+    ok, msg, details = asyncio.run(run())
+    assert not ok and [i["src"] for i in details["broken"]] == ["https://img.test/missing.png"]
+    assert details["not_displayed_lazy"] == 1
