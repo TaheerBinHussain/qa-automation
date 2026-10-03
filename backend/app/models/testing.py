@@ -144,6 +144,9 @@ class TestCase(IdMixin, TimestampMixin, Base):
     validated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     approved_by: Mapped[str | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
     approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # "individual" (approved on its own) or "bulk" (selected with others and approved in one action, not reviewed
+    # one by one). Reports state which, instead of claiming every test was reviewed by a person.
+    approval_mode: Mapped[str] = mapped_column(String(20), default="", nullable=False)
     discovery_run_id: Mapped[str | None] = mapped_column(ForeignKey("discovery_runs.id", ondelete="SET NULL"))
     generation_id: Mapped[str | None] = mapped_column(ForeignKey("ai_generations.id", ondelete="SET NULL"))
     derived_from_result_id: Mapped[str | None] = mapped_column(String(36))

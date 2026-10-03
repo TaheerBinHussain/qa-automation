@@ -384,11 +384,11 @@
   </section>
   <section>
     <h2>Appendix E — AI audit trail</h2>
-    <p>{{ r.ai_audit.ai_generated_test_count }} executed tests were AI-generated, {{ r.ai_audit.rule_generated_test_count }} rule-generated and {{ r.ai_audit.human_or_imported_test_count }} human-authored or imported. Every test was approved by a person before execution. {{ r.ai_audit.ai_inferred_conclusions | length }} conclusions in this report are AI-inferred.</p>
+    <p>{{ r.ai_audit.ai_generated_test_count }} executed tests were AI-generated, {{ r.ai_audit.rule_generated_test_count }} rule-generated and {{ r.ai_audit.human_or_imported_test_count }} human-authored or imported. {{ r.ai_audit.approved_individually }} were approved individually{% if r.ai_audit.approved_in_bulk %} and {{ r.ai_audit.approved_in_bulk }} were approved in bulk (selected together and approved in one action, not reviewed one by one){% endif %}. {{ r.ai_audit.ai_inferred_conclusions | length }} conclusions in this report are AI-inferred.</p>
     <table><tr><th>Test</th><th>Ver.</th><th>Origin</th><th>Generator</th><th>Conf.</th><th>Inferred items</th><th>Approved</th></tr>
     {% for t in r.ai_audit.tests %}<tr><td class="mono">{{ t.test_id }}</td><td>{{ t.version }}</td><td>{{ t.origin | replace('_', ' ') }}</td>
       <td class="small">{% if t.generator %}{{ t.generator.provider }}/{{ t.generator.model }} · {{ t.generator.prompt_version }}{% endif %}</td>
-      <td>{{ (t.confidence * 100) | round | int }}%</td><td>{{ t.inferred_items | length }}</td><td class="small">{{ t.approved_at | dt }}</td></tr>{% endfor %}</table>
+      <td>{{ (t.confidence * 100) | round | int }}%</td><td>{{ t.inferred_items | length }}</td><td class="small">{{ t.approval_mode }} · {{ t.approved_at | dt }}</td></tr>{% endfor %}</table>
   </section>
 </div>
 </body></html>

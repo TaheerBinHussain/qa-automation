@@ -411,6 +411,7 @@ class TestCaseOut(ORM):
     validated_at: datetime | None
     approved_by: str | None
     approved_at: datetime | None
+    approval_mode: str = ""
     generation_id: str | None
     last_result_status: str
     created_at: datetime

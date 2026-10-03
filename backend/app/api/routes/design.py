@@ -481,9 +481,13 @@ def edit_test(test_id: str, body: TestCaseUpdate, p: Principal = Depends(get_pri
     return tc
 
 
-def _approve(db: Session, tc: TestCase, p: Principal) -> tuple[bool, str]:
+def _approve(db: Session, tc: TestCase, p: Principal, mode: str = "individual") -> tuple[bool, str]:
     if tc.deleted_at:
         return False, "deleted"
+    if mode == "bulk" and "needs-review" in (tc.tags or []):
+        # A hypothesis or a test that cannot act as written must be looked at on its own, never waved through.
+        reasons = [i.removeprefix("Needs review: ") for i in tc.validation_issues if i.startswith("Needs review: ")]
+        return False, "needs individual review: " + ("; ".join(reasons) or "flagged during validation")
     if tc.validated_at is None:
         return False, "not validated"
     blocking = [i for i in tc.validation_issues if "outside the allowed" in i or "no assertion" in i or "excluded path" in i
@@ -495,6 +499,7 @@ def _approve(db: Session, tc: TestCase, p: Principal) -> tuple[bool, str]:
     tc.status = "approved"
     tc.approved_by = p.user_id
     tc.approved_at = datetime.now(timezone.utc)
+    tc.approval_mode = mode
     if not tc.is_destructive:
         tc.is_enabled = True
     return True, ""
@@ -517,7 +522,7 @@ def bulk_approve(project_id: str, body: BulkIdsIn, p: Principal = Depends(get_pr
     project = load_project(db, project_id, p, Role.EDITOR)
     approved, skipped = [], []
     for tc in db.scalars(select(TestCase).where(TestCase.project_id == project.id, TestCase.id.in_(body.test_case_ids))):
-        ok, why = _approve(db, tc, p)
+        ok, why = _approve(db, tc, p, mode="bulk")
         (approved if ok else skipped).append(tc.test_key if ok else {"test_id": tc.test_key, "reason": why})
     audit(db, action="tests.bulk_approved", actor=p.actor(), org_id=p.org_id, project_id=project.id, entity_type="project",
           entity_id=project.id, details={"approved": approved, "skipped": len(skipped)})

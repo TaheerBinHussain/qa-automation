@@ -313,6 +313,7 @@ def test_run_normalization_analysis_report_and_immutability(client, app_map, mon
     html = render_html(data, include_images=False)
     assert "Background noise (recorded, not counted)" in html and "Platform analytics / telemetry beacons" in html
     assert data["ai_hypotheses"]["label"].startswith("AI-inferred") and data["ai_audit"]["tests"]
+    assert data["ai_audit"]["approved_individually"] == len(data["ai_audit"]["tests"]) and data["ai_audit"]["approved_in_bulk"] == 0
     assert client.get(f"/api/v1/reports/{rout['report_id']}/download?format=json", headers=h).status_code == 200
 
 
@@ -330,6 +331,26 @@ def test_edit_creates_version_and_resets_approval(client, app_map):
     r = client.patch(f"/api/v1/tests/{tid}", headers=h, json={"steps": [{"action": "goto", "value": "https://evil.example.org"}, {"action": "assert_http_ok"}]})
     assert any("outside" in i for i in r.json()["validation_issues"])
     assert client.post(f"/api/v1/tests/{tid}/approve", headers=h).status_code == 409
+
+
+def test_bulk_approval_is_labelled_and_never_waves_through_flagged_tests(client, app_map):
+    h, pid, *_ = _seed_project_with_map(client, app_map)
+    ok = client.post(f"/api/v1/projects/{pid}/tests", headers=h, json={
+        "title": "About page loads", "expected_result": "Page renders",
+        "steps": [{"action": "goto", "value": "/about"}, {"action": "assert_http_ok"}]}).json()
+    # Expects a login redirect on a page discovery loaded publicly: a hypothesis (audit item 5).
+    flagged = client.post(f"/api/v1/projects/{pid}/tests", headers=h, json={
+        "title": "About page redirects anonymous users", "expected_result": "Redirected to login", "priority": "P0",
+        "steps": [{"action": "goto", "value": "/about"}, {"action": "assert_url", "value": "/login"}]}).json()
+    assert "needs-review" in flagged["tags"] and "hypothesis" in flagged["tags"] and flagged["priority"] == "P2"
+    r = client.post(f"/api/v1/projects/{pid}/tests/approve", headers=h,
+                    json={"test_case_ids": [ok["id"], flagged["id"]]}).json()
+    assert r["approved"] == [ok["test_key"]]
+    assert r["skipped"][0]["test_id"] == flagged["test_key"] and "needs individual review" in r["skipped"][0]["reason"]
+    assert client.get(f"/api/v1/tests/{ok['id']}", headers=h).json()["approval_mode"] == "bulk"
+    # A person can still approve it on its own, after looking at it.
+    one = client.post(f"/api/v1/tests/{flagged['id']}/approve", headers=h).json()
+    assert one["status"] == "approved" and one["approval_mode"] == "individual"
 
 
 def test_cancel_run_closes_out_safely(client, app_map):

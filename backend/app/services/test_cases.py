@@ -103,6 +103,7 @@ def update_test_case(db: Session, tc: TestCase, changes: dict, *, user_id: str |
         tc.status = "draft"
         tc.approved_at = None
         tc.approved_by = None
+        tc.approval_mode = ""
     _add_version(db, tc, reason=reason, user_id=user_id, by_ai=False, generation_id=None)
     return tc
 
