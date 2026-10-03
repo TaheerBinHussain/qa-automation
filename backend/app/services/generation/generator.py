@@ -53,6 +53,11 @@ class GenerationOutcome:
     ai_test_cap_reached: bool = False
 
 
+# Hard per-page limits for AI input, in every mode: one very large page (thousands of elements, long articles) must not
+# crowd out the other pages or the budget (Part 4).
+PAGE_BUDGET = {"elements": 250, "states": 40, "forms": 20, "text": 6000, "headings": 30, "api_calls": 30}
+
+
 def compact_page(p: dict, global_first: dict[str, str] | None = None) -> dict:
     """Page view for the LLM: everything needed to write executable tests. The size caps apply only in compact mode.
 
@@ -102,13 +107,16 @@ def compact_page(p: dict, global_first: dict[str, str] | None = None) -> dict:
             continue
         seen_names.add(key)
         uniq_els.append(e)
-    els = cap(uniq_els, 45)
+    els = cap(uniq_els, 45)[:PAGE_BUDGET["elements"]]
     states = [{"k": st["state_key"], "click": st["trigger_path"], "effect": st["effect"],
                "revealed": cap(st.get("revealed_names", []), 8),
                "changes": cap([{"el": c.get("element_key"), "from": c["before"], "to": c["after"]} for c in st.get("changes", [])], 3),
                "counts": st.get("count_changes") or {}, "scrolled_to": st.get("scrolled_to", ""),
-               "to": st.get("navigates_to", "")} for st in cap(p.get("states") or [], 14)]
-    return {
+               "to": st.get("navigates_to", "")} for st in cap(p.get("states") or [], 14)][:PAGE_BUDGET["states"]]
+    truncated = {k: n for k, n in (("elements", len(uniq_els)), ("states", len(p.get("states") or [])),
+                                   ("forms", len(forms))) if n > PAGE_BUDGET[k]}
+    forms = forms[:PAGE_BUDGET["forms"]]
+    view = {
         "page": p["page_key"], "route": p["route"], "title": cap(p.get("title", ""), 80), "kinds": p.get("page_kinds", []),
         "requires_auth": p.get("requires_auth", False), "headings": cap([h["text"] for h in p.get("headings", [])], 6),
         "text": cap(p.get("visible_text", ""), 300), "forms": forms, "elements": els,
@@ -116,8 +124,15 @@ def compact_page(p: dict, global_first: dict[str, str] | None = None) -> dict:
         "failed_requests": cap([f"{n.get('method')} {cap(n.get('url', '').split('://', 1)[-1], 80)} {n.get('status')}"
                                 for n in p.get("network_errors", [])], 3),
         "api_calls": cap([f"{a['method']} {cap(a['url'].split('://', 1)[-1], 80)} {a['status']}" for a in p.get("api_calls", [])], 5),
-        "states": states, "in_page_sections": cap(p.get("fragment_targets", []), 10),
+        "states": states, "in_page_sections": cap(p.get("fragment_targets", []), 10)[:30],
+        **({"soft_404": True} if p.get("soft_404") else {}),
     }
+    view["text"] = view["text"][:PAGE_BUDGET["text"]]
+    view["headings"] = view["headings"][:PAGE_BUDGET["headings"]]
+    view["api_calls"] = view["api_calls"][:PAGE_BUDGET["api_calls"]]
+    if truncated:
+        view["truncated"] = {k: f"showing {PAGE_BUDGET[k]} of {n}" for k, n in truncated.items()}
+    return view
 
 
 def fit_context(context: dict, system: str, budget_tokens: int) -> dict:
@@ -251,6 +266,7 @@ def generate_tests(
     budget=None,
     max_ai_tests: int | None = None,
     use_cache: bool = True,
+    coverage: dict | None = None,
 ) -> GenerationOutcome:
     out = GenerationOutcome()
     llm = get_llm()
@@ -294,6 +310,7 @@ def generate_tests(
                 "application": {"start_url": app_map.get("target", {}).get("start_url"),
                                 "authentication_configured": has_credentials,
                                 "platform": app_map.get("platform", ""),
+                                "site": app_map.get("site") or {},
                                 "global_forms": [{"k": g["global_key"], "purpose": g["purpose"], "region": g["region"],
                                                   "on_pages": g["pages"], "tested_on": g["first_route"]}
                                                  for g in app_map.get("global_forms", [])],
@@ -371,7 +388,8 @@ def generate_tests(
             note = "LLM unavailable: " + (out.llm_error or "no provider configured") + " — rule-based generator used"
         # De-duplication and the per-condition cap (TEST_VALIDATION) keep the suite proportionate; cutting the rule-based
         # list here by priority dropped whole conditions (security headers, keyboard access) before they were seen.
-        heuristic = generate_heuristic(app_map, has_credentials=has_credentials, max_tests=max(300, max_tests * 2))
+        heuristic = generate_heuristic(app_map, has_credentials=has_credentials, max_tests=max(300, max_tests * 2),
+                                       coverage=coverage)
         gen = heuristic_record(db, purpose="test_generation", version=HEURISTIC_VERSION, org_id=org_id,
                                project_id=project_id, job_id=job_id, note=note,
                                context_summary={"pages": len(pages), "has_credentials": has_credentials})

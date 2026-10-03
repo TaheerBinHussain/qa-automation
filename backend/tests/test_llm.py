@@ -238,7 +238,10 @@ def test_full_context_mode_sends_the_whole_page(monkeypatch):
     monkeypatch.setattr(settings, "llm_compact_context", False)
     v = compact_page(_big_page())
     assert len(v["elements"]) == 80 and len(v["states"]) == 30 and len(v["headings"]) == 20
-    assert v["text"] == "word " * 2000 and len(v["title"]) == 200 and len(v["console_errors"]) == 10
+    # Full context mode keeps everything up to the per-page budget (Part 4), not an unbounded page.
+    from app.services.generation.generator import PAGE_BUDGET
+
+    assert v["text"] == ("word " * 2000)[:PAGE_BUDGET["text"]] and len(v["title"]) == 200 and len(v["console_errors"]) == 10
     assert v["elements"][0]["n"].endswith("x" * 100)
 
 

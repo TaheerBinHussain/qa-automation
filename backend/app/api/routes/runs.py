@@ -51,6 +51,23 @@ from app.services.usage import enforce_limit, plan_limits, record_usage
 router = APIRouter(tags=["runs & results"])
 
 
+BROWSERS = ("chromium", "firefox", "webkit")
+
+
+def coverage_profiles(settings: dict, env) -> list[dict]:
+    """Browser x screen-size profiles selected in the project's coverage settings (Part 6). One combination (the
+    default) returns [] so the run behaves exactly as before."""
+    cov = settings.get("coverage") or {}
+    browsers = [b for b in (cov.get("browsers") or []) if b in BROWSERS] or [settings.get("browser") or env.browser]
+    viewports = [v for v in (cov.get("viewports") or []) if v.get("width") and v.get("height")] or \
+        [{"name": "desktop", "width": env.viewport_width, "height": env.viewport_height}]
+    if len(browsers) * len(viewports) <= 1:
+        return []
+    return [{"key": f"{b}-{v['width']}x{v['height']}", "browser": b, "viewport": [v["width"], v["height"]],
+             "label": f"{b.capitalize()} {v.get('name') or ''} {v['width']}x{v['height']}".replace("  ", " ")}
+            for b in browsers for v in viewports][:9]
+
+
 def _next_run_key(db: Session) -> str:
     n = db.execute(text("SELECT nextval('run_key_seq')")).scalar_one()
     return f"RUN-{datetime.utcnow().year}-{n:06d}"
@@ -72,12 +89,14 @@ def _create_run(db: Session, project: Project, p: Principal, tests: list[TestCas
         raise HTTPException(422, "Environment base URL is outside the target allowlist")
     s = {**project.settings, **{k: v for k, v in (overrides or {}).items() if v is not None}}
     s["workers"] = min(int(s.get("workers", 2)), limits["max_workers"])
+    profiles = coverage_profiles(s, env)
     planned = [{"test_case_id": t.id, "test_key": t.test_key,
                 "version_id": (pinned_versions or {}).get(t.id) or t.current_version_id,
                 "requires_auth": t.requires_auth} for t in tests]
     run = TestRun(
         project_id=project.id, run_key=_next_run_key(db), environment_id=env.id, target_id=target.id, status="queued",
-        trigger=trigger, parent_run_id=parent.id if parent else None, total=len(tests), created_by=p.user_id,
+        trigger=trigger, parent_run_id=parent.id if parent else None, total=len(tests) * max(1, len(profiles)),
+        created_by=p.user_id,
         correlation_id=correlation_id_var.get() or "",
         config={"tests": planned, "base_url": env.base_url, "browser": s.get("browser") or env.browser,
                 "viewport": f"{env.viewport_width}x{env.viewport_height}", "viewport_tuple": [env.viewport_width, env.viewport_height],
@@ -92,7 +111,8 @@ def _create_run(db: Session, project: Project, p: Principal, tests: list[TestCas
                 "environment_type": s.get("environment_type") or "production", "safe_mode": s.get("safe_mode") or {},
                 "session_spacing_ms": s.get("session_spacing_ms", 1500),
                 "user_agent_suffix": s.get("user_agent_suffix", ""), "locale": s.get("locale", "en-US"),
-                "adapter": "playwright", "parent_run_key": parent.run_key if parent else None},
+                "adapter": "playwright", "parent_run_key": parent.run_key if parent else None,
+                "profiles": profiles, "coverage": s.get("coverage") or {}},
     )
     db.add(run)
     db.flush()

@@ -9,6 +9,12 @@ is "production" (the default), a run now:
   * uses the configured test email address for {{unique.email}} and never retries a test that submits a form.
 
 Every skipped test gets a stated reason, so the report says what was not tested and why.
+
+Classification is generic (Part 5): with the discovery map, a click on a form's submit control or Enter in one of its
+fields is a submission; a non-GET form other than search changes data; a control discovery saw sending a
+state-changing request changes data; anything that touches payment fields, a payment form or a payment provider is a
+payment. Payments never run unless a non-production project allows purchases. Button wording is only a fallback for
+tests without element references.
 """
 from __future__ import annotations
 
@@ -22,6 +28,7 @@ LOGIN = "login_attempt"
 PROBE = "security_probe"
 CREATES_DATA = "creates_data"
 SUBMITS_FORM = "submits_form"
+PAYMENT = "payment"
 
 _CREDENTIAL = re.compile(r"\{\{\s*credential\.", re.I)
 _PASSWORD_TARGET = re.compile(r"pass(word|wd)|kennwort|contrase", re.I)
@@ -33,6 +40,39 @@ _SEARCH = re.compile(r"\bsearch\b", re.I)
 _UNIQUE = re.compile(r"\{\{\s*unique\.(email|username|id)\s*\}\}", re.I)
 _EMAIL = re.compile(r"[^\s@]+@[^\s@]+\.[a-z]{2,}", re.I)
 _ADD_TO_CART = re.compile(r"add[ -]?to[ -]?(cart|bag|basket)", re.I)
+# Payment fields and providers (field names and autocomplete tokens are not translated).
+_PAYMENT_FIELD = re.compile(r"cc-(number|csc|exp)|card[-_ ]?(number|no)|cardnumber|\bcvc\b|\bcvv\b|security[-_ ]?code|"
+                            r"\biban\b|expir(y|ation)|kartennummer|num[ée]ro de carte|n[uú]mero de tarjeta|رقم البطاقة", re.I)
+_PAYMENT_HOST = re.compile(r"(stripe\.com|paypal\.com|adyen\.com|braintreegateway\.com|klarna\.com|checkout\.com|"
+                           r"squareup\.com|mollie\.com|razorpay\.com|payu\.|worldpay\.com|authorize\.net|2checkout\.com|"
+                           r"pay\.google\.com|apple\.com/apple-pay|shop\.app/pay)", re.I)
+_PAY_WORDS = re.compile(r"\b(pay|pay now|place order|complete (order|purchase)|confirm (order|purchase)|buy now|purchase|"
+                        r"bezahlen|zahlungspflichtig bestellen|payer|pagar|pagare|betalen|zapłać|öde)\b|ادفع|支付|購入", re.I)
+
+
+def element_facts(app_map: dict | None) -> dict[str, dict]:
+    """element_key -> what discovery knows about it: its form (method, purpose, payment fields), whether it is the form's
+    submit control, and whether clicking it tried to change data."""
+    facts: dict[str, dict] = {}
+    for p in (app_map or {}).get("pages", []):
+        by_key = {e["element_key"]: e for e in p.get("elements", [])}
+        payment_page = bool({"checkout", "payment"} & set(p.get("page_kinds", [])))
+        for f in p.get("forms", []):
+            fields = [by_key[k] for k in f.get("fields", []) if k in by_key]
+            has_payment = any(_PAYMENT_FIELD.search(" ".join(str(e.get(x) or "") for x in
+                                                             ("field_name", "label", "placeholder", "css", "autocomplete")))
+                              for e in fields)
+            info = {"form": f["form_key"], "method": (f.get("method") or "get").lower(), "purpose": f.get("purpose", ""),
+                    "payment": has_payment or (payment_page and f.get("purpose") not in ("search", "newsletter"))}
+            for e in fields:
+                facts[e["element_key"]] = {**info, "submit": False, "payment_field": bool(_PAYMENT_FIELD.search(
+                    " ".join(str(e.get(x) or "") for x in ("field_name", "label", "placeholder", "css"))))}
+            if f.get("submit_element_key"):
+                facts[f["submit_element_key"]] = {**info, "submit": True, "payment_field": False}
+        for e in p.get("elements", []):
+            if e.get("changes_data"):
+                facts.setdefault(e["element_key"], {})["changes_data"] = True
+    return facts
 
 
 @dataclass
@@ -43,6 +83,8 @@ class SafetyPolicy:
     allow_login_attempts: bool = False
     allow_security_probes: bool = False
     allow_data_creation: bool = False
+    # Completing a purchase or payment: never on production; elsewhere only when the project explicitly allows it.
+    allow_purchases: bool = False
 
     @property
     def safe(self) -> bool:
@@ -55,13 +97,14 @@ class SafetyPolicy:
         return cls(environment_type=env, max_form_submissions=int(sm.get("max_form_submissions", 5)),
                    test_email=str(sm.get("test_email") or ""), allow_login_attempts=bool(sm.get("allow_login_attempts")),
                    allow_security_probes=bool(sm.get("allow_security_probes")),
-                   allow_data_creation=bool(sm.get("allow_data_creation")))
+                   allow_data_creation=bool(sm.get("allow_data_creation")),
+                   allow_purchases=bool(sm.get("allow_purchases")) and env != "production")
 
     def as_dict(self) -> dict[str, Any]:
         return {"environment_type": self.environment_type, "safe_mode": self.safe,
                 "max_form_submissions": self.max_form_submissions, "test_email_configured": bool(self.test_email),
                 "allow_login_attempts": self.allow_login_attempts, "allow_security_probes": self.allow_security_probes,
-                "allow_data_creation": self.allow_data_creation}
+                "allow_data_creation": self.allow_data_creation, "allow_purchases": self.allow_purchases}
 
 
 def _target_text(step: dict) -> str:
@@ -69,15 +112,23 @@ def _target_text(step: dict) -> str:
     return " ".join(str(x or "") for x in (step.get("description"), loc.get("value"), loc.get("role")))
 
 
-def classify_test(steps: list[dict], *, category: str = "", tags: list[str] | None = None) -> set[str]:
-    """What a test does to the site, from its steps alone (works for generated, edited and imported tests)."""
+def classify_test(steps: list[dict], *, category: str = "", tags: list[str] | None = None,
+                  facts: dict[str, dict] | None = None) -> set[str]:
+    """What a test does to the site, from its steps (and, when given, what discovery knows about the elements it uses).
+    Works for generated, edited and imported tests."""
     flags: set[str] = set()
     tags = tags or []
+    facts = facts or {}
     fills: list[str] = []
     for i, st in enumerate(steps):
         action = st.get("action", "")
         value = str(st.get("value") or "")
         target = _target_text(st)
+        el = facts.get((st.get("locator") or {}).get("element_ref") or "") or {}
+        if (action in ("fill", "type", "select_option") and (el.get("payment_field") or _PAYMENT_FIELD.search(target))) or \
+                (action == "goto" and _PAYMENT_HOST.search(value)) or \
+                (action in ("click", "dblclick", "press") and (el.get("payment") or _PAYMENT_HOST.search(target))):
+            flags.add(PAYMENT)
         if _CREDENTIAL.search(value) or (action in ("fill", "type") and _PASSWORD_TARGET.search(target)):
             flags.add(LOGIN)
         if action in ("fill", "type") and _PROBE_VALUE.search(value):
@@ -91,9 +142,21 @@ def classify_test(steps: list[dict], *, category: str = "", tags: list[str] | No
         loc = st.get("locator") or {}
         is_link = loc.get("role") == "link" or str(loc.get("value", "")).startswith("a[") or \
             bool(re.search(r"\blink\b", st.get("description") or "", re.I))
-        submits = (action in ("click", "dblclick") and not is_link and _SUBMIT.search(target)
-                   and not _SEARCH.search(target) and not _ADD_TO_CART.search(target)) or \
-                  (action == "press" and (value or "Enter").lower() == "enter" and fills and not _SEARCH.search(target))
+        if el.get("changes_data") and action in ("click", "dblclick"):
+            flags |= {SUBMITS_FORM, CREATES_DATA}  # discovery saw this control send a state-changing request
+            continue
+        if el.get("form"):
+            # Known from discovery: submitting a form, by its submit control or Enter in one of its fields.
+            submits = (action in ("click", "dblclick") and el.get("submit")) or \
+                (action == "press" and (value or "Enter").lower() == "enter")
+            if submits and el.get("method", "get") == "get" or el.get("purpose") == "search":
+                submits = False  # a GET form (search, filters) reads, it does not change anything
+        else:
+            submits = (action in ("click", "dblclick") and not is_link and _SUBMIT.search(target)
+                       and not _SEARCH.search(target) and not _ADD_TO_CART.search(target)) or \
+                      (action == "press" and (value or "Enter").lower() == "enter" and fills and not _SEARCH.search(target))
+        if action in ("click", "dblclick") and not is_link and _PAY_WORDS.search(target):
+            flags.add(PAYMENT)
         if submits:
             flags.add(SUBMITS_FORM)
             # Valid-looking data is accepted and stored (a subscriber, a message, an account); an invalid or empty
@@ -128,16 +191,22 @@ class SafetyPlan:
         return {"skipped": len(self.skip), "by_reason": reasons, "form_submissions_allowed": self.submissions_allowed}
 
 
-def plan_run(tests: list[Any], policy: SafetyPolicy) -> SafetyPlan:
+def plan_run(tests: list[Any], policy: SafetyPolicy, app_map: dict | None = None) -> SafetyPlan:
     """Decide, before anything runs, which tests may touch the production site. `tests` need test_key, steps,
     category, priority and tags; higher priority tests get the limited form submissions first."""
     plan = SafetyPlan()
     order = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
+    facts = element_facts(app_map)
     for t in sorted(tests, key=lambda t: (order.get(t.priority, 2), t.test_key)):
-        flags = classify_test(t.steps, category=t.category, tags=list(getattr(t, "tags", []) or []))
+        flags = classify_test(t.steps, category=t.category, tags=list(getattr(t, "tags", []) or []), facts=facts)
         plan.flags[t.test_key] = sorted(flags)
-        if SUBMITS_FORM in flags:
+        if SUBMITS_FORM in flags or PAYMENT in flags:
             plan.no_retry.add(t.test_key)  # a retry would submit the form again
+        if PAYMENT in flags and not policy.allow_purchases:
+            # On every environment: a purchase or payment is only ever completed where a project explicitly allows it.
+            plan.skip[t.test_key] = ("Never run: this test would complete a purchase or payment. Allowed only on a "
+                                     "non-production target whose project enables purchases (allow_purchases)")
+            continue
         if not policy.safe:
             continue
         uses_unique_email = any(_UNIQUE.search(str(s.get("value") or "")) and "email" in str(s.get("value")).lower()

@@ -11,8 +11,9 @@ from app.services.reports.summary import BLOCKED, DEFECT, ENVIRONMENT, NEEDS_REV
 
 
 def final_results(db: Session, run_id: str) -> dict[str, TestResult]:
+    """Final results by test key (plus the browser x screen-size profile when a run covers several)."""
     rows = db.scalars(select(TestResult).where(TestResult.run_id == run_id, TestResult.is_final.is_(True)))
-    return {r.test_key: r for r in rows}
+    return {r.test_key + (f" [{r.profile}]" if r.profile else ""): r for r in rows}
 
 
 def previous_run(db: Session, run: TestRun) -> TestRun | None:

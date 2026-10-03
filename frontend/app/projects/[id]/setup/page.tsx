@@ -288,7 +288,7 @@ function CredForm({ rotate, envs, projectId, onClose, onSaved }: any) {
         for (const k of ["username", "password", "token", "login_url", "username_selector", "password_selector", "submit_selector", "success_url_contains", "success_selector", "header_name"]) if (f[k]) body[k] = f[k];
         try {
           if (t === "cookies") body.cookies = JSON.parse(f.cookies_json || "[]");
-          if (t === "storage_state") body.storage_state = JSON.parse(f.state_json || "{}");
+          if (t === "storage_state") { body.storage_state = JSON.parse(f.state_json || "{}"); if (f.check_url) body.check_url = f.check_url; }
           if (!rotate && f.environment_id) body.environment_id = f.environment_id;
           if (rotate) await api(`/credentials/${rotate.id}`, { method: "PUT", body });
           else await api(`/projects/${projectId}/credentials`, { body });
@@ -316,6 +316,7 @@ function CredForm({ rotate, envs, projectId, onClose, onSaved }: any) {
         </>}
         {t === "cookies" && <div className="md:col-span-2"><Field label="Cookies JSON" hint='[{"name":"session","value":"...","domain":"app.example.com"}]'><Textarea rows={5} className="mono" value={f.cookies_json || ""} onChange={set("cookies_json")} /></Field></div>}
         {t === "storage_state" && <div className="md:col-span-2"><Field label="Storage state JSON"><Textarea rows={6} className="mono" value={f.state_json || ""} onChange={set("state_json")} /></Field></div>}
+        {t === "storage_state" && <Field label="Check page (optional)" hint="A page only signed-in users see. Before each run the saved session is opened there; if it shows a login form, signed-in tests are marked Blocked with that reason."><Input value={f.check_url || ""} onChange={set("check_url")} placeholder="https://app.example.com/account" /></Field>}
         {!rotate && <Field label="Use for environment"><Select value={f.environment_id} onChange={set("environment_id")}><option value="">— none —</option>{envs.map((e: any) => <option key={e.id} value={e.id}>{e.name}</option>)}</Select></Field>}
         <div className="flex justify-end gap-2 md:col-span-2"><Button type="button" onClick={onClose}>Cancel</Button><Button variant="primary" busy={busy} type="submit">{rotate ? "Rotate secret" : "Save"}</Button></div>
       </form>

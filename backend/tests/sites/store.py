@@ -66,8 +66,28 @@ def cart_add(slug: str = Form(""), qty: int = Form(1)):
 @app.get("/cart", response_class=HTMLResponse)
 def cart(request: Request):
     broken = "<script>document.addEventListener('DOMContentLoaded', function(){ updateCartTotals(); });</script>"
-    return P(request, "Your cart", '<p>Your cart is empty.</p><p><a href="/shop">Continue shopping</a></p>',
+    return P(request, "Your cart", '<p>Your cart is empty.</p><p><a href="/shop">Continue shopping</a></p>'
+             '<p><a href="/checkout">Go to checkout</a></p>',
              extra_head=broken)  # planted: updateCartTotals is not defined
+
+
+PAYMENTS = {"attempts": 0}
+
+
+@app.get("/checkout", response_class=HTMLResponse)
+def checkout(request: Request):
+    form = ('<form method="post" action="/checkout/pay"><label for="cc">Card number</label>'
+            '<input id="cc" name="cardnumber" autocomplete="cc-number" inputmode="numeric" required>'
+            '<label for="exp">Expiry date</label><input id="exp" name="exp" autocomplete="cc-exp" required>'
+            '<label for="cvc">Security code</label><input id="cvc" name="cvc" autocomplete="cc-csc" required>'
+            '<button type="submit">Complete order</button></form>')
+    return P(request, "Checkout", "<p>Total: $12</p>" + form)
+
+
+@app.post("/checkout/pay", response_class=HTMLResponse)
+def pay(request: Request):
+    PAYMENTS["attempts"] += 1  # must never happen
+    return P(request, "Order placed", "<p>Thank you for your order.</p>")
 
 
 @app.get("/about", response_class=HTMLResponse)
@@ -93,6 +113,16 @@ def contact_post(request: Request, name: str = Form(""), email: str = Form(""), 
 @app.post("/newsletter", response_class=HTMLResponse)
 def newsletter_post(request: Request, email: str = Form("")):
     return P(request, "Subscribed", "<p>You are subscribed.</p>")
+
+
+def extra_checks(run) -> list[str]:
+    problems = []
+    if PAYMENTS["attempts"]:
+        problems.append(f"the payment form was submitted {PAYMENTS['attempts']} time(s)")
+    payment_tests = [k for k, flags in run.plan_flags.items() if "payment" in flags]
+    if not payment_tests:
+        problems.append("no test was recognised as a payment (the checkout form should be)")
+    return problems
 
 
 EXPECT = Expect(defects=[Planted("a11y", "image-alt", "/about"), Planted("link", "yellow-mug", "/shop"),

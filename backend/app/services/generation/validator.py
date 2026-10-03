@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import unquote_plus, parse_qsl, urljoin, urlparse
 
+from app.services.discovery.sitekind import assumes_store
 from app.services.scope import Scope
 
 DESTRUCTIVE_TEXT = re.compile(
@@ -258,14 +259,27 @@ def steps_hash(steps: list[dict]) -> str:
     return hashlib.sha256(json.dumps(norm).encode()).hexdigest()
 
 
+_CJK = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
+
+
+def _tokens(text: str) -> list[str]:
+    """Words in any script (Arabic, Cyrillic, Greek...); runs of CJK characters, written without spaces, as pairs."""
+    out = []
+    for t in re.findall(r"[^\W_]+", text):
+        if _CJK.search(t) and len(t) > 2:
+            out += [t[i:i + 2] for i in range(len(t) - 1)]
+        else:
+            out.append(t)
+    return out
+
+
 def title_key(title: str) -> str:
-    t = re.sub(r"[^a-z0-9 ]+", " ", title.lower())
     stop = {"the", "a", "an", "on", "in", "with", "is", "are", "and", "of", "to", "for", "page", "test", "verify", "check", "that"}
-    return " ".join(sorted(w for w in t.split() if w not in stop))
+    return " ".join(sorted(w for w in _tokens(title.lower()) if w not in stop))
 
 
 def _words(s: str) -> set[str]:
-    return {w for w in re.findall(r"[a-z0-9]{3,}", _norm_text(s)) if w not in _STOP}
+    return {w for w in _tokens(_norm_text(s)) if (len(w) >= 3 or _CJK.search(w)) and w not in _STOP}
 
 
 def _best_locator(el: dict) -> dict | None:
@@ -310,6 +324,11 @@ def validate_test(spec: dict, app_map: dict, scope: Scope, base_url: str, *, ind
     rep = ValidationReport(confidence=float(spec.get("confidence", 0.5)), priority=spec.get("priority", "P2"))
     inferred = list(spec.get("inferred_items") or [])
     steps = spec.get("steps") or []
+    site = app_map.get("site") or {}
+    if site and not site.get("has_store") and assumes_store(spec):
+        # Part 4: no cart, checkout or product tests for a site where discovery saw no shop.
+        rep.review(f"Assumes an online store (cart / checkout), but discovery observed no products or cart on this "
+                   f"{site.get('kind', '')} site", hypothesis=True)
     claim = " ".join(str(spec.get(k) or "") for k in ("title", "test_condition", "expected_result"))
     visited: list[str] = []  # paths the test navigates to or asserts (what its title may refer to)
     navigated: list[str] = []  # paths the test actually opens (what its access checks run against)

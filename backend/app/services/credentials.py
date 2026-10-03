@@ -6,6 +6,7 @@ Form-login sessions are cached as encrypted, expiring storage states (short-live
 from __future__ import annotations
 
 import asyncio
+import re
 import logging
 from datetime import datetime, timedelta, timezone
 
@@ -52,11 +53,47 @@ async def _login_storage_state(auth: AuthConfig, scope: Scope, browser_name: str
             await browser.close()
 
 
+def saved_session_problem(state: dict | None, now: datetime | None = None) -> str:
+    """Why a saved signed-in session cannot work ('' if it may): empty, or every cookie already expired."""
+    if not state or not (state.get("cookies") or state.get("origins")):
+        return "The saved signed-in session is empty"
+    now = now or datetime.now(timezone.utc)
+    cookies = state.get("cookies") or []
+    expiring = [c.get("expires", -1) for c in cookies if (c.get("expires") or -1) > 0]
+    if cookies and len(expiring) == len(cookies) and max(expiring) < now.timestamp():
+        when = datetime.fromtimestamp(max(expiring), timezone.utc).strftime("%Y-%m-%d")
+        return f"The saved signed-in session expired on {when}; export a fresh one"
+    return ""
+
+
+async def _check_saved_session(state: dict, check_url: str, scope: Scope) -> str:
+    """Open a signed-in-only page with the saved session: a login form there means it no longer works."""
+    from playwright.async_api import async_playwright
+
+    async with async_playwright() as pw:
+        browser = await launch_browser(pw, "chromium")
+        try:
+            ctx = await new_isolated_context(browser, scope, auth=AuthConfig(auth_type="storage_state", storage_state=state))
+            page = await ctx.new_page()
+            await page.goto(check_url, wait_until="domcontentloaded", timeout=30000)
+            if await page.locator("input[type=password]").count() or re.search(r"log[-_]?in|sign[-_]?in|auth", page.url, re.I):
+                return "The saved signed-in session no longer works (the check page shows a login form); export a fresh one"
+            return ""
+        finally:
+            await browser.close()
+
+
 def get_session_state(db: Session, cred: Credential, auth: AuthConfig, scope: Scope, environment_id: str | None,
                       *, force_refresh: bool = False) -> tuple[dict | None, str]:
     """Return (storage_state, message) for session-based auth, reusing a non-expired cached session."""
     if auth.auth_type == "storage_state":
-        return auth.storage_state, "Using supplied storage state"
+        problem = saved_session_problem(auth.storage_state)
+        check_url = (cred.config or {}).get("check_url")
+        if not problem and check_url:
+            problem = asyncio.run(_check_saved_session(auth.storage_state, check_url, scope))
+        cred.last_verified_at = datetime.now(timezone.utc)
+        cred.last_verification_status = "ok" if not problem else "failed: session expired"
+        return (None, problem) if problem else (auth.storage_state, "Using supplied storage state")
     if auth.auth_type != "form_login":
         return None, ""
     now = datetime.now(timezone.utc)

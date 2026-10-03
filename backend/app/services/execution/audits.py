@@ -318,7 +318,13 @@ _MAIL = re.compile(r"^mailto:[^@\s]+@[^@\s]+\.[^@\s]+")
 
 
 async def audit_links(page: Page, scope: Scope, limit: str | None) -> AuditResult:
-    """Checks every link: in-scope URLs must respond < 400; tel:/mailto: must be well-formed; #anchors must exist."""
+    """Checks every link: in-scope URLs must respond < 400; tel:/mailto: must be well-formed; #anchors must exist.
+
+    `limit` may carry the site's soft-404 fingerprint ("soft404:<title of its not-found page>"): a link that answers
+    200 with that page is broken too (sites that never send 404)."""
+    soft404 = ""
+    if (limit or "").startswith("soft404:"):
+        soft404, limit = limit[len("soft404:"):].strip(), ""
     max_checks = int(limit) if (limit or "").isdigit() else 60
     links = await page.evaluate("""() => Array.from(document.querySelectorAll('a[href]')).map(a => ({
         href: a.href, raw: a.getAttribute('href'), text: (a.innerText || a.getAttribute('aria-label') || '').trim().slice(0, 60)}))""")
@@ -361,6 +367,10 @@ async def audit_links(page: Page, scope: Scope, limit: str | None) -> AuditResul
             checked[target] = r.status
             if r.status >= 400:
                 broken.append({"href": target, "text": l["text"], "status": r.status})
+            elif soft404 and "html" in (r.headers.get("content-type") or ""):
+                m = re.search(r"<title[^>]*>(.*?)</title>", (await r.text())[:20000], re.I | re.S)
+                if m and _norm_title(m.group(1)) == _norm_title(soft404):
+                    broken.append({"href": target, "text": l["text"], "status": f"{r.status} but shows the not-found page"})
         except Exception as exc:
             checked[target] = "error"
             broken.append({"href": target, "text": l["text"], "status": str(exc)[:80]})
@@ -384,6 +394,12 @@ async def audit_links(page: Page, scope: Scope, limit: str | None) -> AuditResul
             parts.append(f"{len(missing_anchor)} in-page link(s) to missing sections e.g. {missing_anchor[0]['href']}")
         return False, "; ".join(parts), details
     return True, f"{len(links)} links OK ({len(checked)} fetched, {len(external)} external not fetched)", details
+
+
+def _norm_title(t: str) -> str:
+    import html as _html
+
+    return re.sub(r"\s+", " ", _html.unescape(t or "")).strip().lower()
 
 
 async def audit_images(page: Page, classifier=None) -> AuditResult:
@@ -457,7 +473,8 @@ async def assert_no_horizontal_scroll(page: Page) -> AuditResult:
         if (sw > vw + 1) {
             for (const el of document.querySelectorAll('body *')) {
                 const b = el.getBoundingClientRect();
-                if (b.right > vw + 1 && b.width > 0 && getComputedStyle(el).position !== 'fixed') {
+                // Right-to-left pages overflow on the left (negative left), left-to-right ones on the right.
+                if ((b.right > vw + 1 || b.left < -1) && b.width > 0 && getComputedStyle(el).position !== 'fixed') {
                     off.push({tag: el.tagName.toLowerCase(), id: el.id || '', cls: (el.className && el.className.baseVal === undefined ? String(el.className) : '').slice(0, 60),
                               right: Math.round(b.right), text: (el.innerText || '').trim().slice(0, 40)});
                     if (off.length >= 8) break;

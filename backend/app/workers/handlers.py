@@ -9,6 +9,7 @@ cancellation never loses completed work.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import logging
 import time
@@ -280,7 +281,8 @@ def handle_generation(db: Session, job: Job) -> dict:
                              max_tests=max_tests, has_credentials=has_creds,
                              include_baseline=job.input.get("include_baseline", True), focus=job.input.get("focus", ""),
                              budget=budget, max_ai_tests=max_ai_tests(project.settings),
-                             use_cache=not job.input.get("bypass_cache", False))
+                             use_cache=not job.input.get("bypass_cache", False),
+                             coverage=(project.settings or {}).get("coverage"))
     candidates = [{"spec": c.spec.model_dump(), "origin": c.origin, "generation_id": c.generation_id} for c in outcome.candidates]
     candidates += [{"spec": t, "origin": "api_spec", "generation_id": None} for t in api_tests]
     payload = {"discovery_run_id": dr.id if dr else None, "candidates": candidates, "conflicts": outcome.conflicts,
@@ -385,14 +387,28 @@ def handle_validation(db: Session, job: Job) -> dict:
 # ---------------------------------------------------------------------------------------------------------------------
 # TEST_EXECUTION
 # ---------------------------------------------------------------------------------------------------------------------
+def _latest_app_map(db: Session, project_id: str) -> dict:
+    dr = db.scalars(select(DiscoveryRun).where(DiscoveryRun.project_id == project_id,
+                                               DiscoveryRun.status.in_(["completed", "partial"]))
+                    .order_by(DiscoveryRun.created_at.desc()).limit(1)).first()
+    return dr.app_map if dr else {}
+
+
 def _baseline_for(db: Session, project_id: str) -> dict:
     """Per-page errors learned during the latest discovery (empty for discoveries made before baselines existed)."""
     from app.services.execution.baseline import Baseline
 
-    dr = db.scalars(select(DiscoveryRun).where(DiscoveryRun.project_id == project_id,
-                                               DiscoveryRun.status.in_(["completed", "partial"]))
-                    .order_by(DiscoveryRun.created_at.desc()).limit(1)).first()
-    return Baseline.from_app_map(dr.app_map if dr else None).as_dict()
+    return Baseline.from_app_map(_latest_app_map(db, project_id)).as_dict()
+
+
+def run_profiles(config: dict, env=None) -> list[dict]:
+    """The run's browser x screen-size profiles (Part 6). A run with one profile keeps the key '' (as before)."""
+    profiles = config.get("profiles") or []
+    if not profiles:
+        vp = config.get("viewport_tuple") or ([env.viewport_width, env.viewport_height] if env else [1366, 768])
+        return [{"key": "", "browser": config.get("browser", "chromium"), "viewport": vp,
+                 "label": f"{config.get('browser', 'chromium')} {vp[0]}x{vp[1]}"}]
+    return profiles
 
 
 def _ext(content_type: str) -> str:
@@ -414,8 +430,12 @@ def handle_execution(db: Session, job: Job) -> dict:
     auth = build_auth_config(db, cred)
     storage_state, auth_error = None, ""
     planned: list[dict] = run.config.get("tests", [])
-    done_ids = set(db.scalars(select(TestResult.test_case_id).where(TestResult.run_id == run.id, TestResult.is_final.is_(True))))
-    pending = [p for p in planned if p["test_case_id"] not in done_ids]
+    profiles = run_profiles(run.config, env)
+    done = set(db.execute(select(TestResult.test_case_id, TestResult.profile).where(
+        TestResult.run_id == run.id, TestResult.is_final.is_(True))).all())
+    done_ids = {tc for tc, _ in done}
+    pending_by_profile = {pr["key"]: [p for p in planned if (p["test_case_id"], pr["key"]) not in done] for pr in profiles}
+    pending = [p for pr in profiles for p in pending_by_profile[pr["key"]]]
     if auth and any(p.get("requires_auth") for p in pending) and auth.auth_type in ("form_login", "storage_state"):
         jobsvc.update_progress(job.id, 2, "Establishing authenticated session")
         storage_state, msg = get_session_state(db, cred, auth, scope, env.id)
@@ -434,26 +454,35 @@ def handle_execution(db: Session, job: Job) -> dict:
         _chain(db, job, JobType.RESULT_NORMALIZATION, {"run_id": run.id}, run_id=run.id)
         return {"executed": 0, "note": "nothing pending (all tests already have results)"}
 
-    max_attempt = dict(db.execute(select(TestResult.test_case_id, func.max(TestResult.attempt))
-                                  .where(TestResult.run_id == run.id).group_by(TestResult.test_case_id)).all())
+    max_attempt = {(tc, pr): n for tc, pr, n in db.execute(
+        select(TestResult.test_case_id, TestResult.profile, func.max(TestResult.attempt))
+        .where(TestResult.run_id == run.id).group_by(TestResult.test_case_id, TestResult.profile)).all()}
     versions = {v.id: v for v in db.scalars(select(TestCaseVersion).where(
-        TestCaseVersion.id.in_([p["version_id"] for p in pending])))}
-    tests = []
-    for p in pending:
+        TestCaseVersion.id.in_([p["version_id"] for p in planned])))}
+
+    def executable(p: dict, profile: str) -> ExecutableTest:
         v = versions[p["version_id"]]
         snap = v.snapshot
-        tests.append(ExecutableTest(
+        return ExecutableTest(
             test_case_id=p["test_case_id"], version_id=v.id, test_key=snap["test_id"], version=v.version, title=snap["title"],
             category=snap["category"], priority=snap["priority"], steps=snap["steps"], test_data=snap.get("test_data") or {},
             expected_result=snap["expected_result"], target_url=snap.get("target_url", ""),
             requires_auth=bool(snap.get("requires_auth")), is_destructive=bool(snap.get("is_destructive")),
-            start_attempt=(max_attempt.get(p["test_case_id"]) or 0) + 1, tags=list(snap.get("tags") or [])))
-    # Safe mode: decide before anything runs which tests may touch a production site (audit item 32).
+            start_attempt=(max_attempt.get((p["test_case_id"], profile)) or 0) + 1, tags=list(snap.get("tags") or []))
+
+    tests_by_profile = {pr["key"]: [executable(p, pr["key"]) for p in pending_by_profile[pr["key"]]] for pr in profiles}
+    # Safe mode: decide before anything runs which tests may touch a production site (audit item 32). One plan for
+    # the run: the submission limit counts once, and a test that submits a form or pays runs in one profile only.
     policy = SafetyPolicy.from_settings(run.config.get("environment_type"), run.config.get("safe_mode"))
-    safety = plan_run(tests, policy)
-    for t in tests:
-        t.safety_skip = safety.skip.get(t.test_key, "")
-        t.no_retry = t.test_key in safety.no_retry
+    safety = plan_run([executable(p, profiles[0]["key"]) for p in planned], policy, app_map=_latest_app_map(db, project.id))
+    for i, pr in enumerate(profiles):
+        for t in tests_by_profile[pr["key"]]:
+            t.safety_skip = safety.skip.get(t.test_key, "")
+            t.no_retry = t.test_key in safety.no_retry
+            if i and not t.safety_skip and t.test_key in safety.no_retry:
+                t.safety_skip = (f"Runs in one browser and screen size only ({profiles[0]['label']}): it submits a form, "
+                                 "so other profiles do not repeat it")
+    tests = [t for pr in profiles for t in tests_by_profile[pr["key"]]]
     run.config = {**run.config, "safety": policy.as_dict() | safety.summary() | {"skipped_tests": safety.skip}}
     for t in db.scalars(select(TestCase).where(TestCase.id.in_([t.test_case_id for t in tests]))):
         t.status = "executing"
@@ -461,7 +490,7 @@ def handle_execution(db: Session, job: Job) -> dict:
 
     cfg = run.config
     es = ExecutionSettings(
-        browser=cfg.get("browser", "chromium"), viewport=tuple(cfg.get("viewport_tuple", [env.viewport_width, env.viewport_height])),
+        browser=profiles[0]["browser"], viewport=tuple(profiles[0]["viewport"]),
         workers=cfg.get("workers", 2), retries=cfg.get("retries", 1), retry_on=cfg.get("retry_on", ["Timeout", "Environment"]),
         step_timeout_ms=cfg.get("step_timeout_ms", 10000), test_timeout_ms=cfg.get("test_timeout_ms", 120000),
         navigation_timeout_ms=cfg.get("navigation_timeout_ms", 30000), screenshot_every_step=cfg.get("screenshot_every_step", False),
@@ -492,12 +521,14 @@ def handle_execution(db: Session, job: Job) -> dict:
     def _store_result(test: ExecutableTest, raw: dict) -> None:
         with SessionLocal() as s:
             existing = s.scalars(select(TestResult).where(TestResult.run_id == run.id, TestResult.test_case_id == test.test_case_id,
+                                                          TestResult.profile == raw.get("profile", ""),
                                                           TestResult.attempt == raw["attempt"])).first()
             if existing:  # redelivered job: never duplicate or overwrite a recorded fact
                 return
             tr = TestResult(
                 run_id=run.id, test_case_id=test.test_case_id, test_case_version_id=test.version_id, test_key=test.test_key,
-                test_version=test.version, attempt=raw["attempt"], is_final=raw.get("is_final", True), status=raw["status"],
+                test_version=test.version, attempt=raw["attempt"], profile=raw.get("profile", ""),
+                is_final=raw.get("is_final", True), status=raw["status"],
                 duration_ms=raw.get("duration_ms", 0), failed_step=raw.get("failed_step", ""),
                 failed_step_index=raw.get("failed_step_index"), expected=raw.get("expected", ""), actual=raw.get("actual", ""),
                 error_type=raw.get("error_type", ""), error_message=raw.get("error_message", ""), severity=raw.get("severity", ""),
@@ -550,12 +581,16 @@ def handle_execution(db: Session, job: Job) -> dict:
             jobsvc.update_progress(job.id, pct, msg)
         await asyncio.to_thread(_p)
 
-    ctx = ExecutionContext(run_id=run.id, run_key=run.run_key, base_url=env.base_url, scope=scope, settings=es,
-                           evidence_sink=evidence_sink, result_sink=result_sink, is_cancelled=cancelled, auth=auth,
-                           auth_storage_state=storage_state, auth_error=auth_error,
-                           env_vars=env.variables or {}, progress=progress)
     try:
-        asyncio.run(get_adapter(cfg.get("adapter", "playwright")).execute(tests, ctx))
+        for pr in profiles:  # every selected browser x screen size; results are kept per profile
+            if not tests_by_profile[pr["key"]] or cancelled():
+                continue
+            es_p = dataclasses.replace(es, browser=pr["browser"], viewport=tuple(pr["viewport"]))
+            ctx = ExecutionContext(run_id=run.id, run_key=run.run_key, base_url=env.base_url, scope=scope, settings=es_p,
+                                   evidence_sink=evidence_sink, result_sink=result_sink, is_cancelled=cancelled, auth=auth,
+                                   auth_storage_state=storage_state, auth_error=auth_error,
+                                   env_vars=env.variables or {}, progress=progress, profile=pr["key"])
+            asyncio.run(get_adapter(cfg.get("adapter", "playwright")).execute(tests_by_profile[pr["key"]], ctx))
     finally:
         if auth:
             secret_registry.unregister(*auth.secret_values())
@@ -577,18 +612,21 @@ def handle_normalization(db: Session, job: Job) -> dict:
     run.status = "normalizing"
     db.commit()
     planned = run.config.get("tests", [])
-    finals = {r.test_case_id: r for r in db.scalars(select(TestResult).where(TestResult.run_id == run.id,
-                                                                            TestResult.is_final.is_(True)))}
-    missing = [p for p in planned if p["test_case_id"] not in finals]
-    for p in missing:
+    profiles = [pr["key"] for pr in run_profiles(run.config)]
+    finals = {(r.test_case_id, r.profile): r for r in db.scalars(select(TestResult).where(TestResult.run_id == run.id,
+                                                                                         TestResult.is_final.is_(True)))}
+    missing = [(p, pr) for pr in profiles for p in planned if (p["test_case_id"], pr) not in finals]
+    for p, profile in missing:
         status = "SKIPPED" if run.cancel_requested else "BLOCKED"
         msg = "Run was cancelled before this test executed" if run.cancel_requested else \
             "No result recorded: execution did not complete for this test (engine or infrastructure failure)"
         v = db.get(TestCaseVersion, p["version_id"])
         prev_attempts = db.scalar(select(func.max(TestResult.attempt)).where(TestResult.run_id == run.id,
-                                                                             TestResult.test_case_id == p["test_case_id"])) or 0
+                                                                             TestResult.test_case_id == p["test_case_id"],
+                                                                             TestResult.profile == profile)) or 0
         tr = TestResult(run_id=run.id, test_case_id=p["test_case_id"], test_case_version_id=p["version_id"],
                         test_key=v.snapshot["test_id"], test_version=v.version, attempt=prev_attempts + 1, is_final=True,
+                        profile=profile,
                         status=status, expected=v.snapshot.get("expected_result", ""), error_message=msg,
                         error_type="" if status == "SKIPPED" else "Environment",
                         severity="" if status == "SKIPPED" else "Medium", confidence=0.9,
@@ -597,14 +635,14 @@ def handle_normalization(db: Session, job: Job) -> dict:
                         checks_not_run=sum(1 for st in v.snapshot.get("steps", []) if str(st.get("action", "")).startswith(("assert_", "audit_"))),
                         environment={"base_url": run.config.get("base_url")}, started_at=_now(), finished_at=_now(), finalized=True)
         db.add(tr)
-        finals[p["test_case_id"]] = tr
+        finals[(p["test_case_id"], profile)] = tr
         tc = db.get(TestCase, p["test_case_id"])
         tc.status = status.lower()
         tc.last_result_status = status
     db.flush()
     results = list(finals.values())
     counts = {s: sum(1 for r in results if r.status == s) for s in ("PASSED", "FAILED", "BLOCKED", "SKIPPED", "ENVIRONMENT")}
-    run.total = len(planned)
+    run.total = len(planned) * len(profiles)
     run.completed = len(results)
     run.passed, run.failed, run.blocked, run.skipped = counts["PASSED"], counts["FAILED"], counts["BLOCKED"], counts["SKIPPED"]
     run.environment = counts["ENVIRONMENT"]

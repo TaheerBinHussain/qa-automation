@@ -802,3 +802,47 @@ def test_ai_cannot_confirm_a_defect_in_an_ai_written_test_without_independent_ev
         assert own_only.details["developer_actions"] == []
         assert with_http.details["bucket"] == "application_defect"  # a first-party 500 is evidence of its own
         db.rollback()
+
+
+
+def test_a_run_over_two_browsers_keeps_results_per_profile_and_counts_a_defect_once(client, app_map):
+    from app.db.session import SessionLocal
+    from app.models import Project, TestResult, TestRun
+    from app.models.enums import JobType
+    from app.services import jobs
+    from app.services.reports.builder import build_report_data
+    from app.workers.handlers import handle_normalization
+
+    h, pid, target, env, dr_id, org_id = _seed_project_with_map(client, app_map)
+    r = client.patch(f"/api/v1/projects/{pid}", headers=h, json={"settings": {"coverage": {"browsers": ["chromium", "firefox"]}}})
+    assert r.status_code == 200, r.text
+    ids = []
+    for title in ("Home loads", "Cart loads"):
+        r = client.post(f"/api/v1/projects/{pid}/tests", headers=h, json={
+            "title": title, "expected_result": "Things work", "steps": [{"action": "goto", "value": "/"}, {"action": "assert_http_ok"}]})
+        ids.append(r.json()["id"])
+        assert client.post(f"/api/v1/tests/{ids[-1]}/approve", headers=h).status_code == 200
+    run_id = client.post(f"/api/v1/projects/{pid}/runs", headers=h, json={}).json()["id"]
+    now = datetime.now(timezone.utc)
+    with SessionLocal() as db:
+        run = db.get(TestRun, run_id)
+        assert run.total == 4 and [p["browser"] for p in run.config["profiles"]] == ["chromium", "firefox"]
+        planned = run.config["tests"]
+        for prof in run.config["profiles"]:  # the same server error seen in both browsers; the second test never ran
+            p = planned[0]
+            db.add(TestResult(run_id=run.id, test_case_id=p["test_case_id"], test_case_version_id=p["version_id"],
+                              test_key=p["test_key"], test_version=1, profile=prof["key"], status="FAILED",
+                              error_type="Application", error_message="HTTP error observed: GET http://localhost:8088/api/cart -> 500",
+                              expected="ok", actual="500", started_at=now, finished_at=now, finalized=True))
+        db.commit()
+        job = jobs.create_job(db, JobType.RESULT_NORMALIZATION, org_id=org_id, project_id=pid, run_id=run.id)
+        db.commit()
+        out = handle_normalization(db, job)
+        db.commit()
+        assert out["missing_filled"] == 2  # the second test in both browsers
+        db.refresh(run)
+        data = build_report_data(db, run)
+    ids_in_report = [t["test_id"] for t in data["test_inventory"]]
+    assert len(ids_in_report) == 4 and any("[firefox-" in i for i in ids_in_report)
+    assert data["headline"]["distinct_defect_causes"] <= 1  # one cause, whatever the number of browsers
+    assert any("2 browser and screen-size combination(s)" in n for n in data["not_tested"])

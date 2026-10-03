@@ -44,7 +44,7 @@ class TestResult(IdMixin, TimestampMixin, Base):
     """Observed execution fact. Once `finalized`, a DB trigger forbids modification (AI cannot overwrite)."""
 
     __tablename__ = "test_results"
-    __table_args__ = (UniqueConstraint("run_id", "test_case_id", "attempt", name="uq_result_attempt"),)
+    __table_args__ = (UniqueConstraint("run_id", "test_case_id", "profile", "attempt", name="uq_result_attempt"),)
     __test__ = False
 
     run_id: Mapped[str] = mapped_column(ForeignKey("test_runs.id", ondelete="CASCADE"), index=True, nullable=False)
@@ -53,6 +53,8 @@ class TestResult(IdMixin, TimestampMixin, Base):
     test_key: Mapped[str] = mapped_column(String(20), nullable=False)
     test_version: Mapped[int] = mapped_column(Integer, nullable=False)
     attempt: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    # Browser/viewport profile ("firefox-375x812"); '' for the run's single default profile.
+    profile: Mapped[str] = mapped_column(String(60), default="", server_default="", nullable=False)
     is_final: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     status: Mapped[str] = mapped_column(String(16), nullable=False)
     duration_ms: Mapped[int] = mapped_column(Integer, default=0, nullable=False)

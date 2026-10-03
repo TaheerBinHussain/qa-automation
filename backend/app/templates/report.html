@@ -436,7 +436,8 @@
       {% set sf = r.safety %}{% if sf %}<tr><td>Environment type / safe mode</td><td>{{ sf.environment_type }}{% if sf.safe_mode %} · safe mode on:
         at most {{ sf.max_form_submissions }} form submission(s) per run ({{ sf.form_submissions_allowed }} used);
         login attempts {{ 'allowed' if sf.allow_login_attempts else 'off' }}, security probes {{ 'allowed' if sf.allow_security_probes else 'off' }},
-        data creation {{ 'allowed' if sf.allow_data_creation else 'off' }}; test email {{ 'configured' if sf.test_email_configured else 'not configured' }}{% else %} · safe mode off{% endif %}</td></tr>{% endif %}
+        data creation {{ 'allowed' if sf.allow_data_creation else 'off' }}, purchases {{ 'allowed (non-production)' if sf.allow_purchases else 'never' }}; test email {{ 'configured' if sf.test_email_configured else 'not configured' }}{% else %} · safe mode off{% endif %}</td></tr>{% endif %}
+      {% set az = r.authorization %}{% if az %}<tr><td>Authorisation to test</td><td>{% if az.confirmed %}Confirmed{% if az.by %} by {{ az.by }}{% endif %}{% if az.at %} on {{ az.at | dt }}{% endif %}{% if az.statement %}: “{{ az.statement }}”{% endif %}{% else %}<span class="bad">Not confirmed</span>{% endif %}</td></tr>{% endif %}
       <tr><td>Started / finished</td><td>{{ es.started_at | dt }} → {{ es.finished_at | dt }}</td></tr>
       <tr><td>Evidence stored</td><td>{{ r.artifacts | length }} artifact(s) — screenshots, traces, console/network logs, DOM snapshots</td></tr>
       <tr><td>Retried attempts</td><td>{% if rs.retried_attempts %}{{ rs.retried_attempts }} (original attempts are preserved){% else %}None{% endif %}</td></tr>

@@ -1,0 +1,86 @@
+"""Part 3: login steps a test account cannot complete are detected and named, never worked around."""
+import asyncio
+
+import pytest
+
+from tests.sites.harness import serve
+from tests.sites import webapp
+
+pytestmark = pytest.mark.browser
+
+
+@pytest.fixture(scope="module")
+def base():
+    with serve(webapp.app) as url:
+        yield url
+
+
+def _login(base, path):
+    from playwright.async_api import async_playwright
+
+    from app.services.execution.browser import AuthConfig, launch_browser, new_isolated_context, perform_form_login
+    from app.services.scope import Scope
+
+    async def go():
+        async with async_playwright() as pw:
+            browser = await launch_browser(pw, "chromium")
+            try:
+                ctx = await new_isolated_context(browser, Scope(["127.0.0.1", "localhost"], allow_private=True))
+                page = await ctx.new_page()
+                return await perform_form_login(page, AuthConfig(auth_type="form_login", username=webapp.USER,
+                                                                 password=webapp.PASSWORD, login_url=base + path))
+            finally:
+                await browser.close()
+    return asyncio.run(go())
+
+
+@pytest.mark.parametrize("path,expected", [
+    ("/mfa/login", "one-time code"),
+    ("/sso/login", "single sign-on"),
+    ("/captcha/login", "CAPTCHA"),
+    ("/magic/login", "emailed link"),
+])
+def test_obstacles_are_named(base, path, expected):
+    ok, msg = _login(base, path)
+    assert not ok and expected in msg and webapp.PASSWORD not in msg
+
+
+def test_a_normal_login_still_works(base):
+    ok, msg = _login(base, "/login")
+    assert ok, msg
+
+
+def test_blocked_reason_reaches_the_verdict():
+    from app.services.analysis.rules import FailureFacts, classify
+
+    v = classify(FailureFacts(test_key="TC-1", status="BLOCKED", error_type="Authentication",
+                              error_message="Authentication precondition failed: Login requires a one-time code "
+                                            "(two-step verification), which automated tests cannot provide"))
+    assert v.bucket == "blocked" and "one-time code" in v.reason
+
+
+def test_saved_sessions_are_checked_before_use():
+    from datetime import datetime, timezone
+
+    from app.services.credentials import saved_session_problem
+
+    now = datetime(2026, 10, 3, tzinfo=timezone.utc)
+    assert "empty" in saved_session_problem({})
+    old = {"cookies": [{"name": "s", "value": "x", "expires": now.timestamp() - 86400}]}
+    assert "expired on 2026-10-02" in saved_session_problem(old, now)
+    fresh = {"cookies": [{"name": "s", "value": "x", "expires": now.timestamp() + 86400}]}
+    session_only = {"cookies": [{"name": "s", "value": "x", "expires": -1}]}
+    assert saved_session_problem(fresh, now) == "" and saved_session_problem(session_only, now) == ""
+
+
+def test_walls_from_headers_and_the_verdict_names_them():
+    from app.services.execution.access import wall_from_response
+    from app.services.reports.insights import access_verdict
+
+    assert "Cloudflare" in wall_from_response(403, {"cf-mitigated": "challenge"})
+    assert "DataDome" in wall_from_response(403, {"X-DataDome": "protected"})
+    assert "429" in wall_from_response(429, {})
+    assert wall_from_response(403, {"server": "nginx"}) == ""  # a site's own 403 is not bot protection
+    v = access_verdict({"access": {"blocked": True, "reason": "Cloudflare challenge (HTTP 403)"}}, {"level": "ready"})
+    assert v["level"] == "unknown" and "Cloudflare challenge" in v["reason"] and "does not try to get past" in v["reason"]
+    assert access_verdict({"access": {"blocked": False}}, {"level": "ready"}) == {"level": "ready"}

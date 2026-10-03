@@ -21,6 +21,7 @@ from playwright.async_api import Page, expect
 from app.schemas.domain import AUDIT_ACTIONS, Locator, TestStep
 from app.services.execution import audits
 from app.services.execution.browser import AuthConfig, PageTelemetry, rate_limit_reason, wait_for_stable
+from app.services.execution.access import detect_wall
 from app.services.execution.overlays import OverlayPolicy, handle_overlays
 from app.services.scope import Scope, ScopeViolation
 
@@ -238,9 +239,15 @@ async def execute_step(ctx: StepContext, step: TestStep) -> dict:
             raise StepFailure(f"Navigation to {url} failed: {msg.splitlines()[0]}", kind=kind) from exc
         meta["status"] = resp.status if resp else None
         refused = rate_limit_reason(resp.status, resp.headers) if resp else ""
+        if not refused:
+            refused = await detect_wall(page, resp.status if resp else None, resp.headers if resp else None)
         if refused:
             # Rate limiting / bot protection says nothing about the page itself: the test cannot be evaluated.
             raise StepFailure(f"Site refused the automated session: {refused}", kind="environment", actual=refused)
+        if step.expect_status is not None and resp is not None and resp.status != step.expect_status:
+            raise StepFailure(f"Expected HTTP {step.expect_status} for {url}, got {resp.status}"
+                              + (" (a 'not found' page answered as a normal page: soft 404)" if step.expect_status == 404 else ""),
+                              kind="assertion", actual=f"HTTP {resp.status}")
         await ctx.telemetry.wait_for_quiet(page, timeout_ms=5000)
         await wait_for_stable(page, 300, 4000)  # content a single-page app renders after load
         found = await handle_overlays(page, ctx.overlays)  # same handling as discovery: consistent page state

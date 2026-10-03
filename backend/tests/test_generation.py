@@ -94,9 +94,9 @@ def test_rule_based_suite_keeps_every_condition_before_dedupe(app_map, monkeypat
     captured = {}
     real = generator.generate_heuristic
 
-    def spy(m, *, has_credentials, max_tests):
+    def spy(m, *, has_credentials, max_tests, coverage=None):
         captured["max"] = max_tests
-        return real(m, has_credentials=has_credentials, max_tests=max_tests)
+        return real(m, has_credentials=has_credentials, max_tests=max_tests, coverage=coverage)
 
     monkeypatch.setattr(generator, "generate_heuristic", spy)
     monkeypatch.setattr(generator, "heuristic_record", lambda *a, **k: type("G", (), {"id": "g"})())

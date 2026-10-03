@@ -434,6 +434,12 @@ async def perform_form_login(page: Page, auth: AuthConfig, timeout_ms: int = 200
     if not auth.login_url:
         return False, "Form login requires a login URL"
     await page.goto(auth.login_url, wait_until="domcontentloaded", timeout=timeout_ms)
+    from app.services.execution.access import login_obstacle
+
+    await wait_for_stable(page, 300, 4000)
+    kind, why = await login_obstacle(page, auth.login_url, after_submit=False)
+    if kind:
+        return False, why  # never attempted: the platform does not try to get past these
     user_sel = auth.username_selector or (
         "input[type=email], input[name*=user i], input[name*=email i], input[id*=user i], input[id*=email i], "
         "input[autocomplete=username], input[type=text]")
@@ -453,6 +459,10 @@ async def perform_form_login(page: Page, auth: AuthConfig, timeout_ms: int = 200
             await page.wait_for_load_state("networkidle", timeout=min(timeout_ms, 10000))
         except Exception:
             pass
+        await wait_for_stable(page, 300, 4000)
+        kind, why = await login_obstacle(page, auth.login_url, after_submit=True)
+        if kind:
+            return False, why
         if auth.success_selector:
             await page.locator(auth.success_selector).first.wait_for(state="visible", timeout=timeout_ms)
         elif auth.success_url_contains:

@@ -250,6 +250,28 @@ EXTRACT_JS = r"""
     meta_description: clean((document.querySelector('meta[name=description]') || {}).content || '', 300),
     canonical: (document.querySelector('link[rel=canonical]') || {}).href || '',
     frames: Array.from(document.querySelectorAll('iframe[src]')).slice(0, 20).map(f => ({src: f.src, title: clean(f.title || '', 80)})),
+    // Language-independent signals of what kind of site this is (sitekind.py).
+    signals: (() => {
+      const types = [];
+      for (const sc of document.querySelectorAll('script[type="application/ld+json"]')) {
+        try { const walk = (o) => { if (!o || typeof o !== 'object') return; if (Array.isArray(o)) return o.forEach(walk);
+          const t = o['@type']; if (t) types.push(...[].concat(t)); if (o['@graph']) walk(o['@graph']); };
+          walk(JSON.parse(sc.textContent)); } catch (e) {}
+      }
+      for (const el of document.querySelectorAll('[itemtype]')) types.push((el.getAttribute('itemtype') || '').split('/').pop());
+      const og = (document.querySelector('meta[property="og:type"]') || {}).content || '';
+      const qty = document.querySelectorAll('input[type=number][name*=qty i], input[type=number][name*=quantity i], input[name=quantity]').length;
+      const priceRx = /[$€£¥₹₩₽]\s?\d|\d[.,]\d{2}\s?(€|zł|kr|₺|د\.إ|ر\.س|EUR|USD|GBP|SAR|AED)/;
+      const prices = Array.from(document.querySelectorAll('[class*=price i], [itemprop=price], [data-price]')).length +
+        (priceRx.test((document.body && document.body.innerText || '').slice(0, 20000)) ? 1 : 0);
+      return {jsonld_types: Array.from(new Set(types)).slice(0, 20), og_type: og,
+              articles: document.querySelectorAll('article').length, times: document.querySelectorAll('time[datetime]').length,
+              code_blocks: document.querySelectorAll('pre code, pre').length, prices, qty_inputs: qty,
+              password_fields: document.querySelectorAll('input[type=password]').length,
+              rss: !!document.querySelector('link[type="application/rss+xml"], link[type="application/atom+xml"]'),
+              lang: document.documentElement.lang || '', dir: document.documentElement.dir || getComputedStyle(document.documentElement).direction || 'ltr',
+              nav_links: document.querySelectorAll('nav a, aside a').length};
+    })(),
     fragment_targets: Array.from(new Set(Array.from(document.querySelectorAll('a[href*="#"]'))
       .filter(a => a.pathname === location.pathname && a.hash.length > 1).map(a => decodeURIComponent(a.hash.slice(1)))))
       .filter(id => document.getElementById(id)),

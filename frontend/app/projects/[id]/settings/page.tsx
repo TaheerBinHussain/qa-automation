@@ -21,7 +21,13 @@ export default function ProjectSettings() {
   // Safe by default: projects created before safe mode existed are treated as production.
   const [env, setEnv] = useState<string>(project.settings?.environment_type ?? "production");
   const [sm, setSm] = useState<Record<string, any>>({ max_form_submissions: 5, test_email: "", allow_login_attempts: false,
-    allow_security_probes: false, allow_data_creation: false, ...(project.settings?.safe_mode ?? {}) });
+    allow_security_probes: false, allow_data_creation: false, allow_purchases: false, ...(project.settings?.safe_mode ?? {}) });
+  const AUDITS: [string, string][] = [["accessibility", "Accessibility (WCAG)"], ["performance", "Performance budget"], ["seo", "SEO & metadata"],
+    ["security", "Security headers"], ["links", "Broken links"], ["images", "Images"], ["responsive", "Layout on phone/tablet/wide"], ["keyboard", "Keyboard access"]];
+  const SIZES = [{ name: "desktop", width: 1366, height: 768 }, { name: "phone", width: 375, height: 812 }, { name: "tablet", width: 768, height: 1024 }];
+  const [cov, setCov] = useState<Record<string, any>>({ browsers: ["chromium"], viewports: [SIZES[0]], accessibility_scope: "per_template",
+    ...(project.settings?.coverage ?? {}), audits: { ...Object.fromEntries(AUDITS.map(([k]) => [k, true])), ...(project.settings?.coverage?.audits ?? {}) } });
+  const toggle = (list: any[], item: any, eq = (a: any, b: any) => a === b) => list.some((x) => eq(x, item)) ? list.filter((x) => !eq(x, item)) : [...list, item];
   return (
     <div className="space-y-4">
       <Card title="General & execution settings" actions={editable && <Button variant="primary" busy={busy === "s"} onClick={() => run("s", async () => {
@@ -79,7 +85,27 @@ export default function ProjectSettings() {
             <Check label="Allow login attempts on production" checked={sm.allow_login_attempts} onChange={(v) => setSm({ ...sm, allow_login_attempts: v })} />
             <Check label="Allow security probes (e.g. script injection) on production" checked={sm.allow_security_probes} onChange={(v) => setSm({ ...sm, allow_security_probes: v })} />
             <Check label="Allow tests that create data on production" checked={sm.allow_data_creation} onChange={(v) => setSm({ ...sm, allow_data_creation: v })} />
+            <Check label="Allow completing purchases or payments (never on production)" hint="Only for a test or staging environment with test payment details. Ignored when the environment type is production." checked={sm.allow_purchases} onChange={(v) => setSm({ ...sm, allow_purchases: v })} />
           </div>
+        </div>
+      </Card>
+      <Card title="Coverage" actions={editable && <Button variant="primary" busy={busy === "cov"} onClick={() => run("cov", async () => {
+        await api(`/projects/${project.id}`, { method: "PATCH", body: { settings: { coverage: cov } } });
+        reload();
+      }, "Coverage saved")}>Save</Button>}>
+        <p className="mb-3 text-sm text-ink-muted">Every test runs once per selected browser and screen size (a form is only submitted once per run).
+          Whatever is not selected is listed under "Not tested" in the report.</p>
+        <div className="grid gap-3 md:grid-cols-3">
+          <div className="space-y-1"><div className="text-sm font-medium">Browsers</div>
+            {[["chromium", "Chromium (Chrome, Edge)"], ["firefox", "Firefox"], ["webkit", "WebKit (Safari engine)"]].map(([k, l]) =>
+              <Check key={k} label={l} checked={cov.browsers.includes(k)} onChange={() => setCov({ ...cov, browsers: toggle(cov.browsers, k).length ? toggle(cov.browsers, k) : cov.browsers })} />)}</div>
+          <div className="space-y-1"><div className="text-sm font-medium">Screen sizes for whole runs</div>
+            {SIZES.map((v) => <Check key={v.name} label={`${v.name} ${v.width}×${v.height}`} checked={cov.viewports.some((x: any) => x.width === v.width)}
+              onChange={() => { const next = toggle(cov.viewports, v, (a, b) => a.width === b.width); setCov({ ...cov, viewports: next.length ? next : cov.viewports }); }} />)}</div>
+          <div className="space-y-1"><div className="text-sm font-medium">Audits</div>
+            {AUDITS.map(([k, l]) => <Check key={k} label={l} checked={cov.audits[k] !== false} onChange={(v) => setCov({ ...cov, audits: { ...cov.audits, [k]: v } })} />)}
+            <Field label="Accessibility scan"><Select value={cov.accessibility_scope} onChange={(e) => setCov({ ...cov, accessibility_scope: e.target.value })}>
+              <option value="per_template">One page per page template</option><option value="key_pages">Key pages only</option></Select></Field></div>
         </div>
       </Card>
       <Card title="Project access (overrides organization role for this project)">

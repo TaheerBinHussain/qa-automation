@@ -521,6 +521,7 @@ def ends_session(test: ExecutableTest, steps: list[TestStep]) -> bool:
 def _base_raw(test: ExecutableTest, attempt: int, ctx: ExecutionContext) -> dict[str, Any]:
     return {
         "run_id": ctx.run_id, "test_id": test.test_key, "test_version": test.version, "attempt": attempt,
+        "profile": ctx.profile,
         "status": ResultStatus.SKIPPED.value, "duration_ms": 0, "failed_step": "", "failed_step_index": None,
         "expected": test.expected_result, "actual": "", "error_type": "", "error_message": "", "failure_kind": "",
         "severity": "", "confidence": 1.0, "url": "", "steps": [], "evidence": [], "console_errors": [],

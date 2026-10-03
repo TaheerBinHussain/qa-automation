@@ -98,8 +98,9 @@ def _valid_value(el: dict, *, login: bool = False, search_term: str = "test") ->
 
 
 class _Builder:
-    def __init__(self, app_map: dict, has_credentials: bool) -> None:
+    def __init__(self, app_map: dict, has_credentials: bool, coverage: dict | None = None) -> None:
         self.map = app_map
+        self.coverage = coverage or {}
         self.pages = app_map.get("pages", [])
         self.has_credentials = has_credentials
         self.tests: list[dict] = []
@@ -109,10 +110,16 @@ class _Builder:
         seen_tpl: set[str] = set()
         self.representative: list[dict] = []
         for p in self.pages:
+            if p.get("soft_404"):
+                continue  # the site's not-found page reached through a broken link: not a page to test
             tpl = route_template(p["route"])
             if tpl not in seen_tpl:
                 seen_tpl.add(tpl)
                 self.representative.append(p)
+
+    def _soft404_value(self) -> str | None:
+        s404 = self.map.get("soft_404") or {}
+        return f"soft404:{s404['title']}" if s404.get("soft") and s404.get("title") else None
 
     def add(self, **t: Any) -> None:
         t.setdefault("preconditions", [])
@@ -398,7 +405,7 @@ class _Builder:
                             _step("fill", "Enter the configured username", user, "{{credential.username}}"),
                             _step("fill", "Enter the configured password", pwd, "{{credential.password}}"),
                             _step("click", "Submit login", submit),
-                            _step("assert_not_text", "No login error shown", value="/invalid|incorrect|wrong password/"),
+                            # Structural, any language: signed in means the password form is gone.
                             _step("assert_hidden", "Login form is no longer displayed", pwd)],
                      source=src, target_url=route, expected_result="The user is signed in and leaves the login form.",
                      risk="Users cannot sign in.", confidence=0.85, preconditions=["A valid test account is configured"])
@@ -421,18 +428,25 @@ class _Builder:
         such as a closed age gate, TC-0083 searched for 'Confirm')."""
         stop = {"welcome", "about", "products", "product", "search", "contact", "login", "home", "dashboard", "your",
                 "with", "cart", "regular", "price", "sale", "view", "shop", "count"}
+        def words(text: str) -> list[str]:
+            # Words in any script; a run of CJK characters (no spaces between words) gives a 2-character term.
+            out = [w for w in re.findall(r"[^\W\d_]{4,}", text or "") if w.lower() not in stop]
+            cjk = re.findall(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]{2,}", text or "")
+            return out or [c[:2] for c in cjk]
+
         for p in self.pages:
             for e in p.get("elements", []):
-                if e.get("element_type") == "link" and "/products/" in (e.get("href") or "") and e.get("visible", True):
-                    words = [w for w in re.findall(r"[A-Za-z]{4,}", _name(e)) if w.lower() not in stop]
-                    if words:
-                        return words[0]
+                href = e.get("href") or ""
+                if e.get("element_type") == "link" and re.search(r"/(products?|items?|p)/", href) and e.get("visible", True):
+                    found = words(_name(e))
+                    if found:
+                        return found[0]
         for p in self.pages:
-            if "catalog" in p["page_kinds"] and p["route"] != "/":
+            if ({"catalog", "content"} & set(p["page_kinds"])) and p["route"] != "/":
                 for h in p.get("headings", []):
-                    words = [w for w in re.findall(r"[A-Za-z]{4,}", h["text"]) if w.lower() not in stop]
-                    if words:
-                        return words[0]
+                    found = words(h["text"])
+                    if found:
+                        return found[0]
         return "test"
 
     def _search_tests(self, p, fields, submit, src, term) -> None:
@@ -507,8 +521,10 @@ class _Builder:
     def error_handling(self) -> None:
         if not self.pages:
             return
+        missing = _step("goto", "Open a non-existent route (expect HTTP 404)", value="/qa-nonexistent-page-404")
+        missing["expect_status"] = 404  # a 'not found' page answered with 200 hides broken links (soft 404)
         self.add(title="Unknown URL shows a friendly not-found page without leaking internals", category="error_handling", priority="P3",
-                 steps=[_step("goto", "Open a non-existent route", value="/qa-nonexistent-page-404"),
+                 steps=[missing,
                         _step("assert_not_text", "No stack trace / exception details", value="/traceback|exception|stack trace|at [a-z]+\\.java/")],
                  source={"type": "inferred", "page_refs": []}, target_url="/qa-nonexistent-page-404",
                  expected_result="A not-found page is shown without technical error details.",
@@ -544,21 +560,49 @@ class _Builder:
                  confidence=0.7)
 
     # ------------------------------------------------------------------------------ quality audits
+    def _a11y_pages(self) -> list[dict]:
+        """Pages that get an accessibility scan: the first key pages (default), or one page per page template when
+        the project selects coverage.accessibility_scope = per_template (bounded)."""
+        if self.coverage.get("accessibility_scope") != "per_template":
+            return self.representative[:8]
+        from app.services.discovery.crawlcontrol import url_template
+
+        seen, out = set(), []
+        for p in self.pages:
+            if p.get("soft_404") or p.get("embedded"):
+                continue
+            tpl = url_template(p.get("url") or p["route"])
+            if tpl not in seen:
+                seen.add(tpl)
+                out.append(p)
+        return out[:30]
+
+    def _a11y_scan(self, p: dict, idx: int) -> None:
+        name = re.split(r"\s[|\-–—]\s", p.get("title") or "")[0].strip() or p["route"]
+        self.add(title=f"Accessibility (WCAG 2.1 AA) scan: {name}", category="accessibility", priority="P1" if idx == 0 else "P2",
+                 steps=[_step("goto", f"Open {p['route']}", value=p["route"]),
+                        _step("audit_accessibility", "No serious or critical WCAG 2.1 A/AA violations (axe-core)", value="serious")],
+                 requires_auth=p.get("requires_auth", False),
+                 source={"type": "discovered", "page_refs": [p["page_key"]], "notes": "Standard quality audit"},
+                 target_url=p["route"], confidence=0.95, tags=["audit", "a11y"],
+                 expected_result="No accessibility violations of serious or critical impact (contrast, labels, names, ARIA, landmarks).",
+                 risk="Visitors who rely on screen readers, keyboards or clear contrast may find parts of the page "
+                      "hard to use; each rule's impact is stated with the finding (WCAG 2.1 AA).")
+
     def quality_audits(self) -> None:
         """Industry-standard checks every web release should pass: accessibility, performance, SEO, security,
         links, images, keyboard access and layout on common device widths."""
         home = next((p for p in self.pages if "home" in p["page_kinds"]), self.pages[0] if self.pages else None)
+        a11y_pages = self._a11y_pages()
+        for idx, p in enumerate(p for p in a11y_pages if p not in self.representative[:8]):
+            self._a11y_scan(p, idx + 8)
         for idx, p in enumerate(self.representative[:8]):
             name = re.split(r"\s[|\-–—]\s", p.get("title") or "")[0].strip() or p["route"]
             auth = p.get("requires_auth", False)
             src = {"type": "discovered", "page_refs": [p["page_key"]], "notes": "Standard quality audit"}
             go = _step("goto", f"Open {p['route']}", value=p["route"])
-            self.add(title=f"Accessibility (WCAG 2.1 AA) scan: {name}", category="accessibility", priority="P1" if idx == 0 else "P2",
-                     steps=[go, _step("audit_accessibility", "No serious or critical WCAG 2.1 A/AA violations (axe-core)", value="serious")],
-                     requires_auth=auth, source=src, target_url=p["route"], confidence=0.95, tags=["audit", "a11y"],
-                     expected_result="No accessibility violations of serious or critical impact (contrast, labels, names, ARIA, landmarks).",
-                     risk="Visitors who rely on screen readers, keyboards or clear contrast may find parts of the page "
-                          "hard to use; each rule's impact is stated with the finding (WCAG 2.1 AA).")
+            if p in a11y_pages:
+                self._a11y_scan(p, idx)
             self.add(title=f"Performance budget: {name}", category="performance", priority="P2",
                      steps=[go, _step("audit_performance", "Load time, LCP, page weight and request count within budget")],
                      requires_auth=auth, source=src, target_url=p["route"], confidence=0.9, tags=["audit", "performance"],
@@ -571,7 +615,8 @@ class _Builder:
                          requires_auth=auth, source=src, target_url=p["route"], confidence=0.95, tags=["audit", "seo"],
                          expected_result="Essential metadata is present and well-formed.", risk="Poor search visibility and link previews.")
             self.add(title=f"No broken links: {name}", category="links", priority="P2",
-                     steps=[go, _step("audit_links", "Every in-scope link responds, tel:/mailto: links are valid, #anchors exist")],
+                     steps=[go, _step("audit_links", "Every in-scope link responds, tel:/mailto: links are valid, #anchors exist",
+                                      value=self._soft404_value())],
                      requires_auth=auth, source=src, target_url=p["route"], confidence=0.95, tags=["audit", "links"],
                      expected_result="All links work; no 4xx/5xx responses, malformed contact links or missing anchor targets.",
                      risk="Dead ends frustrate users and hurt credibility and SEO.")
@@ -788,8 +833,25 @@ def _finalize(t: dict) -> dict:
     return t
 
 
-def generate_heuristic(app_map: dict, *, has_credentials: bool, max_tests: int = 200) -> list[dict]:
-    tests = [_finalize(t) for t in _Builder(app_map, has_credentials).build()]
+# Which project coverage switch (settings.coverage.audits) each audit step belongs to.
+AUDIT_OF_ACTION = {"audit_accessibility": "accessibility", "audit_performance": "performance", "audit_seo": "seo",
+                   "audit_security": "security", "audit_links": "links", "audit_images": "images",
+                   "assert_no_horizontal_scroll": "responsive", "audit_keyboard": "keyboard"}
+
+
+def audit_kind(test: dict) -> str:
+    for st in test.get("steps", []):
+        kind = AUDIT_OF_ACTION.get(st.get("action", ""))
+        if kind:
+            return kind
+    return "responsive" if test.get("category") == "responsive" else ""
+
+
+def generate_heuristic(app_map: dict, *, has_credentials: bool, max_tests: int = 200, coverage: dict | None = None) -> list[dict]:
+    builder = _Builder(app_map, has_credentials, coverage)
+    tests = [_finalize(t) for t in builder.build()]
+    selected = {k: v for k, v in ((coverage or {}).get("audits") or {}).items()}
+    tests = [t for t in tests if selected.get(audit_kind(t), True)]  # audits the project did not select are not generated
     order = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
     tests.sort(key=lambda t: order.get(t["priority"], 2))
     return tests[:max_tests]

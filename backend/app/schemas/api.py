@@ -118,8 +118,39 @@ class SafeModeIn(BaseModel):
     # e.g. "qa@yourstore.com" (plus-addressed per execution) or "qa+{unique}@yourstore.com"
     test_email: str = Field(default="", max_length=200, pattern=r"^$|^[^\s@]+@[^\s@]+\.[A-Za-z]{2,}$")
     allow_login_attempts: bool = False
+    # Completing purchases/payments: ignored on production targets; elsewhere an explicit admin decision.
+    allow_purchases: bool = False
     allow_security_probes: bool = False
     allow_data_creation: bool = False
+
+
+class ViewportIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(default="", max_length=40)
+    width: int = Field(ge=240, le=3840)
+    height: int = Field(ge=240, le=2400)
+
+
+class AuditsIn(BaseModel):
+    """Which standard audits test generation adds (all on by default)."""
+    model_config = ConfigDict(extra="forbid")
+    accessibility: bool = True
+    performance: bool = True
+    seo: bool = True
+    security: bool = True
+    links: bool = True
+    images: bool = True
+    responsive: bool = True
+    keyboard: bool = True
+
+
+class CoverageIn(BaseModel):
+    """What a run covers (Part 6). Anything not selected is listed under 'Not tested' in the report."""
+    model_config = ConfigDict(extra="forbid")
+    browsers: list[Literal["chromium", "firefox", "webkit"]] = Field(default_factory=lambda: ["chromium"], min_length=1)
+    viewports: list[ViewportIn] = Field(default_factory=list, max_length=4)
+    audits: AuditsIn = Field(default_factory=AuditsIn)
+    accessibility_scope: Literal["key_pages", "per_template"] = "per_template"
 
 
 class OverlaysIn(BaseModel):
@@ -149,6 +180,7 @@ class ProjectSettings(BaseModel):
     max_ai_tests_per_run: int | None = Field(default=None, ge=0, le=300)
     report_title: str | None = Field(default=None, max_length=120)
     overlays: OverlaysIn | None = None
+    coverage: CoverageIn | None = None
     samples_per_template: int | None = Field(default=None, ge=1, le=50)
     discovery_max_seconds: int | None = Field(default=None, ge=60, le=7200)  # client-facing title; empty = project name
     auto_analyze: bool | None = None
@@ -300,6 +332,8 @@ class CredentialIn(BaseModel):
     submit_selector: str | None = Field(default=None, max_length=500)
     success_url_contains: str | None = Field(default=None, max_length=500)
     success_selector: str | None = Field(default=None, max_length=500)
+    # A page only signed-in users can see; a saved session is checked against it before tests use it.
+    check_url: str | None = Field(default=None, max_length=2000)
     header_name: str | None = Field(default=None, max_length=100)
     environment_id: str | None = None  # attach to environment on creation
 

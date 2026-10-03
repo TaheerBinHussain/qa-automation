@@ -52,7 +52,7 @@ Test data placeholders resolved at execution time (never invent real credentials
 TEST_GENERATION = PromptTemplate(
     name="test_generation",
     schema=GeneratedSuite,
-    version="tg-1.9",
+    version="tg-2.0",
     system=f"""You are a senior QA automation engineer. You design structured, executable web test cases.
 You receive an Application Map (observed pages, elements, forms, validations, journeys) and optional client
 requirements. Output ONLY a JSON object:
@@ -114,7 +114,18 @@ Rules (mandatory):
     only on the page where it is listed, at most once per scenario.
 16. A title must describe exactly what the steps do: if it says "as a signed-in user" the test must log in with
     {{credential.username}}/{{credential.password}} (only when authentication_configured is true); if it names pages,
-    the steps must open them.""",
+    the steps must open them.
+17. application.site names the kind of site (store, content, docs, webapp, marketing) and the features discovery saw.
+    Write cart, checkout, product or order tests ONLY when features include "products" or "cart". Choose conditions
+    that fit the kind: content sites - navigation, reading pages, search, feeds, comments; docs - navigation, search,
+    in-page anchors, code samples; web apps - sign-in, the signed-in flows in the map, permissions; marketing sites -
+    calls to action, contact and signup forms, navigation.
+18. The site may be in any language and may be right-to-left (application.site.language / direction). Write titles and
+    descriptions in English, but copy every expected text in a step value exactly from the map, in the site's own
+    language and script. Never rely on English words such as "required", "invalid" or "success": check validation with
+    assert_validation_message and NO value (the browser's validity state and aria-invalid decide), and check other
+    outcomes structurally (URL, visibility, element counts, the absence of errors) when the message was not observed.
+19. Pages marked "soft_404" are the site's not-found page reached through a broken link, not content to test.""",
 )
 
 DISCOVERY_ANALYSIS = PromptTemplate(

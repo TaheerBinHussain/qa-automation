@@ -16,8 +16,9 @@ from fastapi.responses import HTMLResponse, PlainTextResponse, Response
 CSS = """
 body{font-family:Arial,sans-serif;margin:0;color:#1a1a1a;background:#fff;line-height:1.5}
 header,footer{background:#f2f2f2;padding:12px 20px} main{padding:20px;max-width:900px}
-nav a{margin-right:14px;color:#0645ad} a{color:#0645ad} .skip{position:absolute;left:-9999px}
-.skip:focus{left:8px;top:8px;background:#fff} label{display:block;margin-top:8px} input,textarea,select{font-size:16px}
+nav a{margin-inline-end:14px;color:#0645ad} a{color:#0645ad}
+.skip{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+.skip:focus{width:auto;height:auto;clip:auto;background:#fff} label{display:block;margin-top:8px} input,textarea,select{font-size:16px}
 button{font-size:16px;background:#0645ad;color:#fff;border:0;padding:6px 12px} .grid{display:flex;flex-wrap:wrap;gap:16px}
 .card{border:1px solid #ccc;padding:10px;width:200px} img{max-width:100%;height:auto}
 """

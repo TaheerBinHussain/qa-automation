@@ -32,7 +32,9 @@ from playwright.async_api import Page, async_playwright
 from app.core.redaction import redact_text
 from app.schemas.domain import APP_MAP_SCHEMA_VERSION
 from app.services.discovery.extract import EXTRACT_JS, PROBE_VALIDATION_JS
+from app.services.discovery.sitekind import site_profile
 from app.services.discovery.crawlcontrol import TrapGuard, canonical_url, parse_sitemap, sitemap_urls_from_robots
+from app.services.execution.access import detect_wall
 from app.services.execution.baseline import console_signature, learn as learn_baseline, request_signature, \
     signatures as baseline_signatures
 from app.services.execution.browser import (
@@ -331,6 +333,7 @@ class Crawler:
         self._sitemap_pending: list[str] = []
         self.overlay_policy = OverlayPolicy.from_settings(config.overlays)
         self.frame_srcs: set[str] = set()
+        self.walls: list[dict] = []
         self.overlays_seen: dict[str, dict] = {}
         self._guard_on = False
         self._guard_trigger = ""
@@ -385,6 +388,22 @@ class Crawler:
             return False, "robots_disallowed"
         return True, ""
 
+    def _probe_missing_page(self) -> dict:
+        """Request one made-up address. A site that answers 200 for it hides broken links behind normal pages."""
+        p = urlparse(self.cfg.start_url)
+        url = f"{p.scheme}://{p.netloc}/qa-missing-page-{hashlib.sha1(self.cfg.start_url.encode()).hexdigest()[:8]}"
+        if not self.scope.is_url_allowed(url):
+            return {}
+        try:
+            r = httpx.get(url, timeout=15, follow_redirects=True)
+        except Exception as exc:
+            return {"error": str(exc)[:200]}
+        m = re.search(r"<title[^>]*>(.*?)</title>", r.text[:20000], re.I | re.S)
+        title = re.sub(r"\s+", " ", m.group(1)).strip() if m else ""
+        soft = r.status_code < 400 and "html" in r.headers.get("content-type", "")
+        return {"status": r.status_code, "soft": soft, "title": title[:200],
+                "redirected_to": route_of(str(r.url)) if str(r.url) != url else ""}
+
     async def _mutation_guard(self, route, request) -> None:
         """While discovery clicks controls, any request that would change data (POST/PUT/PATCH/DELETE, except a
         read-only GraphQL query) is blocked and the control is marked as data-changing. This protects any site,
@@ -435,6 +454,7 @@ class Crawler:
         skipped: dict[str, int] = {}
         recorded: dict[str, str] = {}  # normalized url -> page_key
         auth_status = "not_required"
+        auth_reason = ""
         auth = self.cfg.auth if self.cfg.auth and self.cfg.auth.auth_type != "none" else None
 
         # Two phases when auth is configured: public (anonymous) pages first, then the authenticated area.
@@ -466,6 +486,7 @@ class Crawler:
                             await self._report(3, "Authenticating")
                             ok, msg = await perform_form_login(page, phase_auth, self.cfg.page_timeout_ms)
                             auth_status = "authenticated" if ok else "failed"
+                            auth_reason = "" if ok else msg
                             if not ok:
                                 self.errors.append({"stage": "authentication", "error": msg})
                                 break
@@ -480,6 +501,11 @@ class Crawler:
             finally:
                 await browser.close()
 
+        soft_404 = await asyncio.to_thread(self._probe_missing_page) if pages else {}
+        if soft_404.get("soft"):
+            for p in pages:  # pages that are really the not-found page (reached through broken links)
+                if p.get("title", "").strip().lower() == soft_404.get("title", "").strip().lower() and p["route"] != "/":
+                    p["soft_404"] = True
         navigation = [dict(t) for t in {tuple(sorted(e.items())) for e in navigation if e.get("from") and e.get("to")}]
 
         journeys = derive_journeys(pages)
@@ -501,7 +527,8 @@ class Crawler:
             "target": {"start_url": self.cfg.start_url, "allowed_domains": self.cfg.allowed_domains,
                        "excluded_paths": self.cfg.excluded_paths, "max_pages": self.cfg.max_pages,
                        "max_depth": self.cfg.max_depth, "respect_robots": self.cfg.respect_robots},
-            "authentication": {"status": auth_status, "type": self.cfg.auth.auth_type if self.cfg.auth else "none"},
+            "authentication": {"status": auth_status, "type": self.cfg.auth.auth_type if self.cfg.auth else "none",
+                               "reason": auth_reason},
             "pages": pages,
             "navigation": navigation,
             "journeys": journeys,
@@ -517,8 +544,14 @@ class Crawler:
             "non_html_resources": self.non_html[:100],
             # State-changing requests discovery's clicks would have sent; all were blocked.
             "blocked_state_changes": self.blocked_mutations[:100],
+            # Bot protection or CAPTCHA walls in front of pages: the site (or those pages) could not be evaluated.
+            "access": {"blocked": bool(self.walls) and not pages, "pages_blocked": len(self.walls),
+                       "reason": self.walls[0]["reason"] if self.walls else "", "examples": self.walls[:5]},
             # Cookie banners, popups, age gates, country selectors, chat widgets: where, and how they were handled.
             "overlays": list(self.overlays_seen.values()),
+            "site": site_profile(pages),
+            # What the site answers for a page that does not exist: a real 404, or a normal 200 page ("soft 404").
+            "soft_404": soft_404,
             "crawl": {**self.traps.summary(), "sitemap_urls": len(self.sitemap_seeds),
                       "time_budget_s": self.cfg.max_seconds, "time_budget_reached": self.time_budget_reached},
             "stats": {
@@ -559,6 +592,7 @@ class Crawler:
         queue: deque[tuple[str, int, str | None]] = deque(seeds)
         visited: set[str] = set()
         visits = 0
+        walled_streak = 0
         max_visits = self.cfg.max_pages * 3
         while (queue or self._sitemap_pending) and len(pages) < min(budget, self.cfg.max_pages) and visits < max_visits:
             if not queue:
@@ -584,9 +618,18 @@ class Crawler:
             visits += 1
             await self._report(5 + int(85 * len(pages) / max(self.cfg.max_pages, 1)),
                                f"Mapping ({phase}) page {len(pages) + 1}/{self.cfg.max_pages}: {route_of(url)}")
+            walls_before = len(self.walls)
             info = await self._visit(page, url, depth, len(pages) + 1)
             if info is None:
+                if len(self.walls) > walls_before:
+                    walled_streak += 1
+                    # The front door is blocked, or three pages in a row are: the site blocks automated browsers.
+                    if not pages or walled_streak >= 3:
+                        self.errors.append({"stage": "crawl", "error": "stopped: the site blocks automated browsers ("
+                                                                       f"{self.walls[-1]['reason']})"})
+                        return
                 continue
+            walled_streak = 0
             self.traps.visited(url)
             if url in self.frame_srcs:
                 info["embedded"] = True  # reached as another page's iframe, not as a page of its own
@@ -650,6 +693,11 @@ class Crawler:
             except Exception:
                 pass
             await wait_for_stable(page)  # content rendered after load (single-page apps)
+            wall = await detect_wall(page, status, (resp.headers if resp else {}))
+            if wall:
+                # Bot protection / CAPTCHA wall: recorded, never worked around (Part 3).
+                self.walls.append({"url": redact_text(url, extra_secrets=self.secrets), "reason": wall})
+                return None
             overlays = await handle_overlays(page, self.overlay_policy)
             for o in overlays:
                 rec = self.overlays_seen.setdefault(o["type"], {"type": o["type"], "action": o["action"], "pages": []})
@@ -725,6 +773,7 @@ class Crawler:
             "url": redact_text(final_url, extra_secrets=self.secrets),
             "canonical": normalize_url(urljoin(final_url, extracted["canonical"])) if extracted.get("canonical") else "",
             "lazy_loading": lazy,
+            "signals": extracted.get("signals") or {},
             # Embedded frames: same-site ones are crawled as pages of their own; others are third-party content.
             "frames": [{**f, "same_site": self.scope.is_url_allowed(f["src"]) and self.origins.is_first_party_host(
                 urlparse(f["src"]).hostname or "", f["src"])} for f in extracted.get("frames", [])],

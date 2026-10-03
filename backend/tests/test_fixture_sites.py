@@ -8,14 +8,19 @@ import pytest
 
 from tests.sites.harness import check, load_site, run_site, serve
 
-FULL = ["store", "blog", "spa", "overlays"]
+FULL = ["store", "blog", "spa", "overlays", "webapp", "intl", "botwall"]
 FAST = ["store"]
+
+
+def _run_args(mod, base):
+    r = getattr(mod, "RUN", {})
+    return r(base) if callable(r) else r
 
 
 def _run(name):
     mod = load_site(name)
     with serve(mod.app) as base:
-        run = run_site(base, before_execution=getattr(mod, "arm", None), **getattr(mod, "RUN", {}))
+        run = run_site(base, before_execution=getattr(mod, "arm", None), **_run_args(mod, base))
     problems = check(run, mod.EXPECT)
     extra = getattr(mod, "extra_checks", None)
     if extra:

@@ -85,6 +85,7 @@ class ExecutionContext:
     auth_error: str = ""
     env_vars: dict[str, Any] = field(default_factory=dict)
     progress: Callable[[str], Awaitable[None]] | None = None
+    profile: str = ""  # browser x screen-size profile of this pass ('' = the run's single default profile)
 
 
 class ExecutionAdapter(ABC):

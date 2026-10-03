@@ -1,0 +1,91 @@
+"""Part 5: safe mode for any site - generic data-changing and payment classification."""
+from dataclasses import dataclass, field
+
+from app.services.execution.safety import (
+    CREATES_DATA,
+    PAYMENT,
+    SUBMITS_FORM,
+    SafetyPolicy,
+    classify_test,
+    element_facts,
+    plan_run,
+)
+
+
+def el(key, etype, name, **kw):
+    return {"element_key": key, "element_type": etype, "accessible_name": name, "label": name, **kw}
+
+
+APP_MAP = {"pages": [
+    {"page_key": "P1", "route": "/kontakt", "page_kinds": ["contact"], "elements": [
+        el("E1", "input", "Ihr Name", field_name="name"), el("E2", "textarea", "Nachricht", field_name="msg"),
+        el("E3", "button", "Absenden"), el("E9", "button", "Kopieren", changes_data=True)],
+     "forms": [{"form_key": "F1", "method": "post", "purpose": "contact", "fields": ["E1", "E2"], "submit_element_key": "E3"}]},
+    {"page_key": "P2", "route": "/suche", "page_kinds": ["content"], "elements": [
+        el("E4", "input", "Suchbegriff", field_name="q"), el("E5", "button", "Los")],
+     "forms": [{"form_key": "F2", "method": "get", "purpose": "search", "fields": ["E4"], "submit_element_key": "E5"}]},
+    {"page_key": "P3", "route": "/kasse", "page_kinds": ["checkout"], "elements": [
+        el("E6", "input", "Kartennummer", field_name="cardnumber"), el("E7", "button", "Weiter")],
+     "forms": [{"form_key": "F3", "method": "post", "purpose": "other", "fields": ["E6"], "submit_element_key": "E7"}]},
+]}
+FACTS = element_facts(APP_MAP)
+
+
+def step(action, ref=None, value=None, name=""):
+    s = {"action": action, "description": name}
+    if ref:
+        s["locator"] = {"strategy": "role", "role": "button", "value": name, "element_ref": ref}
+    if value is not None:
+        s["value"] = value
+    return s
+
+
+def test_a_german_contact_form_is_a_data_changing_submission_without_english_words():
+    steps = [step("goto", value="/kontakt"), step("fill", "E1", "QA"), step("fill", "E2", "Hallo"), step("click", "E3", name="Absenden")]
+    assert classify_test(steps, facts=FACTS) == {SUBMITS_FORM, CREATES_DATA}
+    empty = [step("goto", value="/kontakt"), step("click", "E3", name="Absenden")]
+    assert classify_test(empty, facts=FACTS) == {SUBMITS_FORM}  # validation only: nothing entered
+
+
+def test_a_get_search_form_changes_nothing_and_enter_in_a_post_form_submits():
+    assert classify_test([step("fill", "E4", "Kaffee"), step("click", "E5", name="Los")], facts=FACTS) == set()
+    press = [step("fill", "E1", "QA"), {"action": "press", "value": "Enter",
+                                        "locator": {"strategy": "label", "value": "Ihr Name", "element_ref": "E1"}}]
+    assert SUBMITS_FORM in classify_test(press, facts=FACTS)
+
+
+def test_controls_discovery_saw_change_data_are_data_changing():
+    assert classify_test([step("click", "E9", name="Kopieren")], facts=FACTS) == {SUBMITS_FORM, CREATES_DATA}
+
+
+def test_payments_are_recognised_by_fields_forms_providers_and_words():
+    assert PAYMENT in classify_test([step("fill", "E6", "4242424242424242")], facts=FACTS)
+    assert PAYMENT in classify_test([step("click", "E7", name="Weiter")], facts=FACTS)  # submit of a checkout form
+    assert PAYMENT in classify_test([step("goto", value="https://checkout.stripe.com/pay/cs_test")])
+    assert PAYMENT in classify_test([step("click", name="Jetzt bezahlen")])
+    assert PAYMENT not in classify_test([step("click", name="Add to cart")])
+
+
+@dataclass
+class T:
+    test_key: str
+    steps: list
+    priority: str = "P1"
+    category: str = "functional"
+    tags: list = field(default_factory=list)
+
+
+def test_purchases_never_run_unless_a_non_production_project_allows_them():
+    pay = T("TC-1", [step("goto", value="/kasse"), step("fill", "E6", "4242424242424242"), step("click", "E7", name="Weiter")])
+    for env in ("production", "staging", "development"):
+        plan = plan_run([pay], SafetyPolicy.from_settings(env, {}), app_map=APP_MAP)
+        assert "purchase or payment" in plan.skip["TC-1"] and "TC-1" in plan.no_retry
+    assert not SafetyPolicy.from_settings("production", {"allow_purchases": True}).allow_purchases  # ignored on production
+    plan = plan_run([pay], SafetyPolicy.from_settings("staging", {"allow_purchases": True}), app_map=APP_MAP)
+    assert "TC-1" not in plan.skip
+
+
+def test_allowing_purchases_is_an_admin_decision():
+    from app.api.routes.projects import _loosens_safety
+
+    assert _loosens_safety({"environment_type": "staging"}, {"safe_mode": {"allow_purchases": True}})

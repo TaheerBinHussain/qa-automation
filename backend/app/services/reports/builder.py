@@ -38,6 +38,7 @@ from app.services.llm.budget import SKIPPED
 from app.services.reports.comparison import compare_runs, previous_run, run_trend
 from app.services.reports.insights import (
     AREAS,
+    access_verdict,
     PLAIN_ERROR,
     area_of,
     build_insights,
@@ -110,6 +111,11 @@ def developer_recommendations(findings: list[dict], recs: list[Recommendation], 
     return out + _group_recs(rest, "developer")
 
 
+def row_key(r) -> str:
+    """A result's id in the report: the test key, plus its browser x screen-size profile when a run covers several."""
+    return r.test_key + (f" [{r.profile}]" if getattr(r, "profile", "") else "")
+
+
 def build_report_data(db: Session, run: TestRun) -> dict:
     project = db.get(Project, run.project_id)
     env = db.get(EnvModel, run.environment_id) if run.environment_id else None
@@ -175,7 +181,8 @@ def build_report_data(db: Session, run: TestRun) -> dict:
             "checks_not_run": r.checks_not_run, "check_failures": [c | {"error": clip(c.get("error"), 300)} for c in r.check_failures],
             "step_log": step_log, "test_data": {k: humanize(v, test_data) for k, v in test_data.items()},
             "preconditions": snap.get("preconditions") or [],
-            "test_id": r.test_key, "title": t.title if t else r.test_key, "category": t.category if t else "functional",
+            "test_id": row_key(r), "title": t.title if t else r.test_key, "category": t.category if t else "functional",
+            "profile": r.profile,
             "priority": t.priority if t else "P2", "origin": t.origin if t else "", "status": r.status, "severity": r.severity,
             "error_type": r.error_type, "error_message": r.error_message, "url": r.url, "target_url": t.target_url if t else "",
             "risk": t.risk if t else "", "signature": r.failure_signature, "duration_ms": r.duration_ms, "audit": audit_of(r),
@@ -195,6 +202,7 @@ def build_report_data(db: Session, run: TestRun) -> dict:
     headline = headline_counts(human_rows)
     pages_discovered = len(app_map.get("pages", []))
     insights = build_insights(human_rows, counts=headline, pages_discovered=pages_discovered)
+    insights["verdict"] = access_verdict(app_map, insights["verdict"])
     rows_by_key = {h["test_id"]: h for h in human_rows}
     log_index: dict[str, str] = {}
 
@@ -209,11 +217,11 @@ def build_report_data(db: Session, run: TestRun) -> dict:
     for r in finals:
         # Full cards only where a person needs the detail: confirmed defects and open questions. Test issues, blocked
         # and environment outcomes are listed compactly in their own section.
-        if rows_by_key[r.test_key]["bucket"] not in (DEFECT, NEEDS_REVIEW):
+        if rows_by_key[row_key(r)]["bucket"] not in (DEFECT, NEEDS_REVIEW):
             continue
         t = tests.get(r.test_case_id)
         evs = ev_by_result.get(r.id, [])
-        h = rows_by_key[r.test_key]
+        h = rows_by_key[row_key(r)]
         failures.append({
             "test_condition": h["test_condition"], "checks_total": h["checks_total"], "checks_passed": h["checks_passed"],
             "checks_failed": h["checks_failed"], "checks_not_run": h["checks_not_run"], "check_failures": h["check_failures"],
@@ -228,7 +236,7 @@ def build_report_data(db: Session, run: TestRun) -> dict:
                            (h["ai"] or {}).get("developer_actions") or (h["ai"] or {}).get("test_actions")
                            or fix_guidance(h["audit"], h["category"], r.error_type)),
             "ai": h["ai"], "origin": h["origin"],
-            "test_id": r.test_key, "test_version": r.test_version, "title": t.title if t else r.test_key,
+            "test_id": row_key(r), "test_version": r.test_version, "title": t.title if t else r.test_key,
             "status": r.status, "url": r.url, "target_url": t.target_url if t else "", "failed_step": humanize(r.failed_step),
             "expected": r.expected, "actual": h["actual"], "error_type": r.error_type, "error_message": clip(r.error_message, 400),
             "severity": h["severity"], "bucket": h["bucket"], "attempts": len([x for x in all_attempts if x.test_case_id == r.test_case_id]),
@@ -262,12 +270,12 @@ def build_report_data(db: Session, run: TestRun) -> dict:
     for r in finals:
         a = per_failure.get(r.id)
         if a and a.cluster_key and a.cluster_key in seen_clusters:
-            seen_clusters[a.cluster_key]["tests"].append(r.test_key)  # one conclusion per cluster, listed once
+            seen_clusters[a.cluster_key]["tests"].append(row_key(r))  # one conclusion per cluster, listed once
             continue
         if a:
             root_causes.append({
-                "tests": [r.test_key], "bucket": (a.details or {}).get("bucket", ""),
-                "test_id": r.test_key, "classification": a.classification, "summary": a.summary,
+                "tests": [row_key(r)], "bucket": (a.details or {}).get("bucket", ""),
+                "test_id": row_key(r), "classification": a.classification, "summary": a.summary,
                 "expected_vs_actual": a.expected_vs_actual, "hypothesis": a.root_cause_hypothesis,
                 "evidence_refs": evidence_lines(r, a), "confidence": a.confidence, "uncertain": a.is_uncertain,
                 "uncertainty_reason": (a.details or {}).get("uncertainty_reason", ""),
@@ -343,6 +351,7 @@ def build_report_data(db: Session, run: TestRun) -> dict:
         "not_tested": not_tested(insights["areas"], run, human_rows, pages_discovered, app_map),
         "pages": page_coverage(human_rows, app_map),
         "safety": run.config.get("safety") or {},
+        "authorization": authorization_record(db, run),
         "overview": {"quality_score": insights["score"], "verdict": insights["verdict"], "areas": insights["areas"],
                      "test_maintenance": insights["test_maintenance"], "needs_review": insights["needs_review"],
                      "not_evaluated": insights["not_evaluated"],
@@ -468,9 +477,69 @@ _OVERLAY_LABELS = {"cookie_consent": "a cookie-consent banner", "newsletter_popu
                    "modal": "a pop-up dialog", "configured": "a project-configured overlay"}
 
 
+def authorization_record(db: Session, run: TestRun) -> dict:
+    """Who confirmed they are authorised to test this site, and when (required before any discovery or run)."""
+    from app.models import Target, User
+
+    t = db.get(Target, run.target_id) if run.target_id else None
+    if t is None:
+        return {}
+    who = db.get(User, t.authorization_confirmed_by) if t.authorization_confirmed_by else None
+    return {"confirmed": bool(t.authorization_confirmed), "by": who.email if who else "",
+            "at": t.authorization_confirmed_at.isoformat() if t.authorization_confirmed_at else None,
+            "statement": t.authorization_statement or "", "target": t.url}
+
+
+_AUDIT_LABELS = {"accessibility": "Accessibility scan (WCAG)", "performance": "Performance budget", "seo": "SEO and metadata",
+                 "security": "Security headers and HTTPS", "links": "Broken-link check", "images": "Image loading check",
+                 "responsive": "Layout on phone, tablet and wide screens", "keyboard": "Keyboard access"}
+
+
+def coverage_notes(config: dict, rows: list[dict]) -> list[str]:
+    """Browsers, screen sizes and audits this run did and did not cover (Part 6)."""
+    out = []
+    profiles = config.get("profiles") or []
+    if profiles:
+        browsers = sorted({p["browser"] for p in profiles})
+        sizes = sorted({f"{p['viewport'][0]}x{p['viewport'][1]}" for p in profiles})
+        out.append(f"Every test ran in {len(profiles)} browser and screen-size combination(s): "
+                   + ", ".join(p["label"] for p in profiles) + ".")
+    else:
+        browsers = [config.get("browser", "chromium")]
+        sizes = [config.get("viewport", "")]
+        layout = sorted({r["title"].split("(")[-1].split(")")[0] for r in rows if r["title"].startswith("Layout fits")
+                         and "(" in r["title"]})
+        out.append(f"Browsers: only {browsers[0]} was used; every test ran at one screen size ({sizes[0]})"
+                   + (f", plus layout checks at {', '.join(layout)}" if layout else "") + ".")
+    missing = [b.capitalize() if b != "webkit" else "WebKit (Safari engine)" for b in ("chromium", "firefox", "webkit")
+               if b not in browsers]
+    if missing:
+        out.append(f"Not selected for this project: {', '.join(missing)}.")
+    if not any(int(s.split("x")[0]) <= 480 for s in sizes if "x" in s):
+        out.append("Phone screen size: not selected for whole runs (only the layout checks used phone widths).")
+    audits = (config.get("coverage") or {}).get("audits") or {}
+    off = [_AUDIT_LABELS[k] for k, v in audits.items() if v is False and k in _AUDIT_LABELS]
+    if off:
+        out.append(f"Not selected for this project: {', '.join(off)}.")
+    scope = (config.get("coverage") or {}).get("accessibility_scope")
+    if scope != "per_template" and audits.get("accessibility", True):
+        out.append("Accessibility: scanned on key pages only, not one page per page template.")
+    return out
+
+
 def discovery_notes(app_map: dict) -> list[str]:
     """What discovery covered on a large or unusual site: sampling per template, overlays, budgets, blocked actions."""
     out = []
+    access = app_map.get("access") or {}
+    if access.get("blocked"):
+        out.append(f"The site blocked automated browsers ({access.get('reason')}), so nothing on it could be evaluated. "
+                   "The platform does not try to get past bot protection; ask the site owner to allow the test traffic.")
+    elif access.get("pages_blocked"):
+        out.append(f"{access['pages_blocked']} page(s) were behind bot protection or a CAPTCHA and could not be evaluated "
+                   f"({access.get('reason')}).")
+    auth = app_map.get("authentication") or {}
+    if auth.get("status") == "failed":
+        out.append(f"Protected area: not tested. {auth.get('reason') or 'Signing in with the test account failed.'}")
     crawl = app_map.get("crawl") or {}
     if crawl.get("pages_found"):
         sampled = crawl.get("pages_sampled", 0)
@@ -516,11 +585,7 @@ def page_coverage(rows: list[dict], app_map: dict) -> dict:
 def not_tested(areas: list[dict], run, rows: list[dict], pages_discovered: int, app_map: dict | None = None) -> list[str]:
     """Plain statements of what this run did not cover, so area descriptions never over-claim (audit item 23)."""
     out: list[str] = []
-    browser = run.config.get("browser", "chromium")
-    viewports = sorted({r["title"].split("(")[-1].split(")")[0] for r in rows if r["title"].startswith("Layout fits")
-                        and "(" in r["title"]})
-    out.append(f"Browsers: only {browser} was used" + (f"; layouts were checked at {', '.join(viewports)}" if viewports else
-                                                       f"; only one screen size ({run.config.get('viewport', '')}) was used") + ".")
+    out += coverage_notes(run.config, rows)
     for a in areas:
         for label in a.get("not_tested", []):
             out.append(f"{a['name']}: {label} not tested in this run.")

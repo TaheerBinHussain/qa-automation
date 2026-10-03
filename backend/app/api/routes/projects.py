@@ -124,7 +124,8 @@ def _loosens_safety(current: dict, new: dict) -> bool:
             current.get("environment_type", "production") == "production":
         return True
     old_sm, new_sm = current.get("safe_mode") or {}, new.get("safe_mode") or {}
-    if any(new_sm.get(k) and not old_sm.get(k) for k in ("allow_login_attempts", "allow_security_probes", "allow_data_creation")):
+    if any(new_sm.get(k) and not old_sm.get(k) for k in ("allow_login_attempts", "allow_security_probes", "allow_data_creation",
+                                                         "allow_purchases")):
         return True
     return "max_form_submissions" in new_sm and new_sm["max_form_submissions"] > old_sm.get("max_form_submissions", 5)
 
@@ -423,7 +424,7 @@ def _secret_payload(body: CredentialIn) -> dict:
 
 
 def _config(body: CredentialIn) -> dict:
-    keys = ("login_url", "username_selector", "password_selector", "submit_selector", "success_url_contains",
+    keys = ("login_url", "username_selector", "password_selector", "submit_selector", "success_url_contains", "check_url",
             "success_selector", "header_name")
     return {k: getattr(body, k) for k in keys if getattr(body, k)}
 

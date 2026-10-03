@@ -141,6 +141,13 @@ def _classify(f: FailureFacts) -> Verdict:
                            "The test needs a signed-in user, but no test credentials are configured.", [clip(msg, 200)],
                            test_actions=["Configure a test account for this environment, or remove login-dependent tests."])
         if re.search(r"Authentication precondition failed", msg, re.I):
+            obstacle = re.search(r"(Login (requires|goes through|works by)[^.;]*|The login page is behind bot protection[^;]*|"
+                                 r"The saved signed-in session[^.;]*)", msg)
+            if obstacle:
+                return Verdict(FC.AUTHENTICATION_ISSUE.value, BUCKET_BLOCKED, 0.95,
+                               f"The test could not sign in automatically: {obstacle.group(1)}.", [clip(msg, 200)],
+                               test_actions=["Provide a saved signed-in session for a test account, or a test account "
+                                             "without this step, so the protected area can be tested."])
             return Verdict(FC.AUTHENTICATION_ISSUE.value, BUCKET_BLOCKED, 0.8,
                            "Signing in with the configured test account failed, so the test could not start.", [clip(msg, 200)],
                            test_actions=["Check the configured test account and login settings."])

@@ -166,6 +166,17 @@ def _describe_causes(rows: list[dict], severity: str) -> str:
     return f"{what}, affecting {len(pages)} page{'s' if len(pages) != 1 else ''},"
 
 
+def access_verdict(app_map: dict | None, verdict_: dict) -> dict:
+    """When the site blocked automated browsers, the verdict says so instead of counting zero tests."""
+    access = (app_map or {}).get("access") or {}
+    if access.get("blocked"):
+        return {"level": "unknown", "label": "No verdict",
+                "reason": f"The site blocked automated browsers ({access.get('reason')}), so nothing could be evaluated. "
+                          "The platform does not try to get past bot protection; ask the site owner to allow the test "
+                          "traffic (for example by an allowlisted IP or a test environment), then re-run."}
+    return verdict_
+
+
 def reproduce_steps(snapshot: dict, failed_index: int | None) -> list[str]:
     out = []
     for i, st in enumerate(snapshot.get("steps", []), start=1):

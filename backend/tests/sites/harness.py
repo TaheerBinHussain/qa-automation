@@ -71,6 +71,7 @@ class SiteRun:
     insights: dict
     headline: dict
     duration_s: float
+    plan_flags: dict = field(default_factory=dict)  # test key -> what safe mode saw it do
 
     @property
     def verdict(self) -> str:
@@ -94,7 +95,8 @@ class SiteRun:
 # ---------------------------------------------------------------------------------------------------- pipeline
 def run_site(base_url: str, *, environment_type: str = "staging", safe_mode: dict | None = None, max_pages: int = 25,
              workers: int = 4, auth=None, has_credentials: bool = False, origin_rules: dict | None = None,
-             crawl_overrides: dict | None = None, exec_overrides: dict | None = None, before_execution=None) -> SiteRun:
+             crawl_overrides: dict | None = None, exec_overrides: dict | None = None, before_execution=None,
+             coverage: dict | None = None) -> SiteRun:
     from app.services.discovery.crawler import Crawler, DiscoveryConfig
     from app.services.execution.adapter import ExecutableTest, ExecutionContext, ExecutionSettings
     from app.services.execution.playwright_adapter import PlaywrightAdapter
@@ -116,7 +118,7 @@ def run_site(base_url: str, *, environment_type: str = "staging", safe_mode: dic
 
     scope = Scope([host, "localhost"], allow_private=True)
     idx = build_index(app_map)
-    raw = generate_heuristic(app_map, has_credentials=has_credentials, max_tests=300)
+    raw = generate_heuristic(app_map, has_credentials=has_credentials, max_tests=300, coverage=coverage)
     validated = []
     for i, spec in enumerate(raw):
         spec, rep = validate_test(spec, app_map, scope, base_url, indexes=idx, has_credentials=has_credentials)
@@ -146,7 +148,7 @@ def run_site(base_url: str, *, environment_type: str = "staging", safe_mode: dic
                                     target_url=spec.get("target_url", ""), requires_auth=bool(spec.get("requires_auth")),
                                     is_destructive=bool(rep.is_destructive), tags=list(spec.get("tags") or [])))
     policy = SafetyPolicy.from_settings(environment_type, safe_mode or {})
-    plan = plan_run(tests, policy)
+    plan = plan_run(tests, policy, app_map=app_map)
     for t in tests:
         t.safety_skip = plan.skip.get(t.test_key, "")
         t.no_retry = t.test_key in plan.no_retry
@@ -168,14 +170,29 @@ def run_site(base_url: str, *, environment_type: str = "staging", safe_mode: dic
                                     | (exec_overrides or {})))
     if before_execution:
         before_execution()
-    ctx = ExecutionContext("r", "RUN-FIXTURE", base_url, scope, settings, ev, rs, lambda: False, auth=auth)
+    storage_state, auth_error = None, ""
+    if auth is not None and auth.auth_type in ("form_login", "storage_state"):
+        # As the execution handler does (credentials.get_session_state): sign in once, share the session.
+        from app.services.credentials import _login_storage_state
+
+        if auth.auth_type == "storage_state":
+            storage_state = auth.storage_state
+        else:
+            storage_state, auth_error = asyncio.run(_login_storage_state(auth, scope))
+            auth_error = "" if storage_state else auth_error
+    ctx = ExecutionContext("r", "RUN-FIXTURE", base_url, scope, settings, ev, rs, lambda: False, auth=auth,
+                           auth_storage_state=storage_state, auth_error=auth_error)
     asyncio.run(PlaywrightAdapter().execute(tests, ctx))
 
     rows = [_row(spec, results.get(spec["test_id"])) for spec in specs]
     annotate(rows)
     headline = headline_counts(rows)
     insights = build_insights(rows, counts=headline, pages_discovered=len(app_map.get("pages", [])))
-    return SiteRun(base_url, app_map, specs, refused, results, rows, insights, headline, time.monotonic() - started)
+    from app.services.reports.insights import access_verdict
+
+    insights["verdict"] = access_verdict(app_map, insights["verdict"])
+    return SiteRun(base_url, app_map, specs, refused, results, rows, insights, headline, time.monotonic() - started,
+                   plan_flags=plan.flags)
 
 
 def _row(spec: dict, raw: dict | None) -> dict:
