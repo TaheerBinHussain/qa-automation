@@ -13,3 +13,6 @@ __pycache__/
 node_modules/
 .next/
 *.tsbuildinfo
+
+# Client reports (generated output, may contain client data)
+qa-report-*.pdf
