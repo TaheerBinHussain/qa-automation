@@ -18,6 +18,10 @@ export default function ProjectSettings() {
   const { busy, run } = useAction();
   const editable = can("editor");
   const num = (k: string) => (e: any) => setF({ ...f, [k]: e.target.value === "" ? "" : +e.target.value });
+  // Safe by default: projects created before safe mode existed are treated as production.
+  const [env, setEnv] = useState<string>(project.settings?.environment_type ?? "production");
+  const [sm, setSm] = useState<Record<string, any>>({ max_form_submissions: 5, test_email: "", allow_login_attempts: false,
+    allow_security_probes: false, allow_data_creation: false, ...(project.settings?.safe_mode ?? {}) });
   return (
     <div className="space-y-4">
       <Card title="General & execution settings" actions={editable && <Button variant="primary" busy={busy === "s"} onClick={() => run("s", async () => {
@@ -49,6 +53,26 @@ export default function ProjectSettings() {
             <Check label="Analyze failures automatically" checked={f.auto_analyze} onChange={(v) => setF({ ...f, auto_analyze: v })} />
             <Check label="Generate report automatically" checked={f.auto_report} onChange={(v) => setF({ ...f, auto_report: v })} />
             {can("admin") && <Check label="Allow destructive tests in runs" hint="Admins only. Destructive tests remain disabled individually until enabled." checked={f.allow_destructive} onChange={(v) => setF({ ...f, allow_destructive: v })} />}
+          </div>
+        </div>
+      </Card>
+      <Card title="Live-site safety" actions={editable && <Button variant="primary" busy={busy === "safe"} onClick={() => run("safe", async () => {
+        await api(`/projects/${project.id}`, { method: "PATCH", body: { settings: { environment_type: env, safe_mode: sm } } });
+        reload();
+      }, "Safety settings saved")}>Save</Button>}>
+        <p className="mb-3 text-sm text-ink-muted">On a production site, tests that log in, send security probes or create data (subscriptions,
+          messages, accounts) are skipped unless you opt in, and form submissions per run are capped. Loosening these needs an admin.</p>
+        <div className="grid gap-3 md:grid-cols-3">
+          <Field label="Environment type"><Select disabled={!editable} value={env} onChange={(e) => setEnv(e.target.value)}>
+            {["production", "staging", "development"].map((x) => <option key={x}>{x}</option>)}</Select></Field>
+          <Field label="Form submissions per run" hint="Production only"><Input type="number" min={0} max={200} value={sm.max_form_submissions}
+            onChange={(e) => setSm({ ...sm, max_form_submissions: e.target.value === "" ? 0 : +e.target.value })} /></Field>
+          <Field label="Test email address" hint="Used for every email a test enters, e.g. qa@yourstore.com (made unique with +tags)"><Input value={sm.test_email}
+            onChange={(e) => setSm({ ...sm, test_email: e.target.value })} /></Field>
+          <div className="space-y-2 md:col-span-3">
+            <Check label="Allow login attempts on production" checked={sm.allow_login_attempts} onChange={(v) => setSm({ ...sm, allow_login_attempts: v })} />
+            <Check label="Allow security probes (e.g. script injection) on production" checked={sm.allow_security_probes} onChange={(v) => setSm({ ...sm, allow_security_probes: v })} />
+            <Check label="Allow tests that create data on production" checked={sm.allow_data_creation} onChange={(v) => setSm({ ...sm, allow_data_creation: v })} />
           </div>
         </div>
       </Card>
