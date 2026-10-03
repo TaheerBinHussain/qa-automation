@@ -36,6 +36,7 @@ from app.services.execution.browser import (
     perform_form_login,
 )
 from app.services.execution.normalizer import normalize
+from app.services.execution.origin import OriginClassifier, OriginRules
 from app.services.scope import Scope
 
 logger = logging.getLogger(__name__)
@@ -52,6 +53,7 @@ class PlaywrightAdapter(ExecutionAdapter):
         self._browser: Browser | None = None
         self._browser_lock = asyncio.Lock()
         self._pw = None
+        self._origins: OriginClassifier | None = None
 
     async def _get_browser(self, browser_name: str) -> Browser:
         async with self._browser_lock:
@@ -64,6 +66,8 @@ class PlaywrightAdapter(ExecutionAdapter):
     async def execute(self, tests: list[ExecutableTest], ctx: ExecutionContext) -> None:
         async with async_playwright() as pw:
             self._pw = pw
+            # One classifier per run: once a test reveals the platform (e.g. Shopify), every test uses its profile.
+            self._origins = OriginClassifier(ctx.base_url, OriginRules.from_settings(ctx.settings.origin_rules))
             sem = asyncio.Semaphore(max(1, ctx.settings.workers))
             done = 0
             total = len(tests)
@@ -185,7 +189,7 @@ class PlaywrightAdapter(ExecutionAdapter):
                 tracing = True
             except Exception as exc:
                 logger.warning("tracing unavailable: %s", exc)
-        telemetry = PageTelemetry(secrets=secrets)
+        telemetry = PageTelemetry(secrets=secrets, classifier=self._origins)
         telemetry.attach(page)
         data = DataContext(run_key=ctx.run_key, test_key=test.test_key, attempt=attempt, base_url=ctx.base_url,
                            auth=ctx.auth, test_data=test.test_data or {}, env_vars=ctx.env_vars)
@@ -281,8 +285,12 @@ class PlaywrightAdapter(ExecutionAdapter):
               "kind": failure.kind}] if stop_i is not None and is_check(steps[stop_i])
             and all(c["step_index"] != stop_i + 1 for c in check_failures) else [])
         raw["url"] = redact_text(page.url, extra_secrets=secrets)[:2000]
-        raw["console_errors"] = telemetry.console[:100]
+        # Only first-party problems are failures; everything else (telemetry, platform, third parties) is an observation.
+        raw["console_errors"] = telemetry.console_errors()[:100]
         raw["network_failures"] = telemetry.network_failures[:100]
+        raw["observations"] = telemetry.observations()
+        raw["environment"]["platform"] = self._origins.platform if self._origins else ""
+        raw["environment"]["noise"] = telemetry.noise_summary()
         raw["blocked_requests"] = scope.blocked[:100]
         unavailable: list[str] = []
 
@@ -323,12 +331,14 @@ class PlaywrightAdapter(ExecutionAdapter):
                                                                "application/json", None, {}))
             except Exception:
                 unavailable.append("dom_snapshot: page content not readable")
+            # Evidence keeps everything that was recorded, each entry labelled with its origin.
+            all_console = telemetry.classified_console()
             raw["evidence"].append(await ctx.evidence_sink(
-                test.test_key, attempt, "console_log", json.dumps(raw["console_errors"], indent=1).encode(),
-                "application/json", None, {"count": len(raw["console_errors"])}))
+                test.test_key, attempt, "console_log", json.dumps(all_console, indent=1).encode(),
+                "application/json", None, {"count": len(all_console), "counted": len(raw["console_errors"])}))
             raw["evidence"].append(await ctx.evidence_sink(
                 test.test_key, attempt, "network_log",
-                json.dumps({"failures": raw["network_failures"], "api_calls": telemetry.api_calls[:200],
+                json.dumps({"failures": telemetry.classified_requests(), "api_calls": telemetry.api_calls[:200],
                             "blocked_by_scope": raw["blocked_requests"]}, indent=1).encode(),
                 "application/json", None, {"failures": len(raw["network_failures"])}))
             if tracing:
@@ -399,7 +409,7 @@ def _base_raw(test: ExecutableTest, attempt: int, ctx: ExecutionContext) -> dict
         "status": ResultStatus.SKIPPED.value, "duration_ms": 0, "failed_step": "", "failed_step_index": None,
         "expected": test.expected_result, "actual": "", "error_type": "", "error_message": "", "failure_kind": "",
         "severity": "", "confidence": 1.0, "url": "", "steps": [], "evidence": [], "console_errors": [],
-        "network_failures": [], "blocked_requests": [], "evidence_unavailable_reason": "", "started_at": _now(),
+        "network_failures": [], "observations": [], "blocked_requests": [], "evidence_unavailable_reason": "", "started_at": _now(),
         "checks_total": sum(1 for st in test.steps if str(st.get("action", "")).startswith(("assert_", "audit_"))),
         "checks_passed": 0, "checks_failed": 0, "check_failures": [],
         "finished_at": _now(),

@@ -14,6 +14,7 @@ Platform profiles hold the known endpoints of a hosting platform; projects can e
 """
 from __future__ import annotations
 
+import ipaddress
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -75,7 +76,13 @@ PLATFORM_PROFILES: dict[str, PlatformProfile] = {"shopify": SHOPIFY}
 
 def registrable_domain(host: str) -> str:
     """Best-effort eTLD+1 without a public-suffix list: example.com, example.co.uk."""
-    labels = normalize_host(host).split(".")
+    host = normalize_host(host)
+    try:
+        ipaddress.ip_address(host)
+        return host  # an IP address has no parent domain
+    except ValueError:
+        pass
+    labels = host.split(".")
     if len(labels) >= 3 and len(labels[-1]) == 2 and labels[-2] in ("co", "com", "org", "net", "ac", "gov", "edu", "ne", "or"):
         return ".".join(labels[-3:])
     return ".".join(labels[-2:])

@@ -67,6 +67,8 @@ class TestResult(IdMixin, TimestampMixin, Base):
     environment: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
     console_errors: Mapped[list] = mapped_column(JSONB, default=list, nullable=False)
     network_failures: Mapped[list] = mapped_column(JSONB, default=list, nullable=False)
+    # Recorded but not counted: telemetry, platform and third-party failures, console messages (see execution/origin.py).
+    observations: Mapped[list] = mapped_column(JSONB, default=list, nullable=False)
     blocked_requests: Mapped[list] = mapped_column(JSONB, default=list, nullable=False)
     evidence_unavailable_reason: Mapped[str] = mapped_column(Text, default="", nullable=False)
     failure_signature: Mapped[str] = mapped_column(String(64), default="", nullable=False)

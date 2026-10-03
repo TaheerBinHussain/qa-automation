@@ -137,6 +137,7 @@ def handle_discovery(db: Session, job: Job) -> dict:
         allow_form_probing=target.allow_form_probing, allow_destructive=target.allow_destructive_discovery,
         browser=env.browser if env else "chromium", viewport=(env.viewport_width, env.viewport_height) if env else (1366, 768),
         auth=auth, allow_private=settings.allow_private_network_targets,
+        origin_rules=(project.settings or {}).get("origin_rules") or {},
     )
     try:
         app_map = asyncio.run(discover(cfg, progress=lambda p, m: jobsvc.update_progress(job.id, p, m),
@@ -405,7 +406,7 @@ def handle_execution(db: Session, job: Job) -> dict:
         step_timeout_ms=cfg.get("step_timeout_ms", 10000), test_timeout_ms=cfg.get("test_timeout_ms", 120000),
         navigation_timeout_ms=cfg.get("navigation_timeout_ms", 30000), screenshot_every_step=cfg.get("screenshot_every_step", False),
         trace_on_failure=cfg.get("trace_on_failure", True), video_enabled=cfg.get("video_enabled", False),
-        allow_destructive=cfg.get("allow_destructive", False))
+        allow_destructive=cfg.get("allow_destructive", False), origin_rules=cfg.get("origin_rules") or {})
     storage = get_storage()
     pending_evidence: dict[tuple[str, int], list[str]] = {}
     cancelled = _Throttled(job.id, run.id)
@@ -439,7 +440,7 @@ def handle_execution(db: Session, job: Job) -> dict:
                 error_type=raw.get("error_type", ""), error_message=raw.get("error_message", ""), severity=raw.get("severity", ""),
                 confidence=raw.get("confidence", 1.0), url=raw.get("url", ""), environment=raw.get("environment", {}),
                 console_errors=raw.get("console_errors", []), network_failures=raw.get("network_failures", []),
-                blocked_requests=raw.get("blocked_requests", []),
+                observations=raw.get("observations", []), blocked_requests=raw.get("blocked_requests", []),
                 evidence_unavailable_reason=raw.get("evidence_unavailable_reason", "") or (
                     "No evidence captured for this outcome" if raw["status"] in ("FAILED", "BLOCKED") and not raw.get("evidence") else ""),
                 failure_signature=raw.get("failure_signature", ""),

@@ -46,6 +46,7 @@ class ExecutionSettings:
     trace_on_failure: bool = True
     video_enabled: bool = False
     allow_destructive: bool = False
+    origin_rules: dict = field(default_factory=dict)  # project.settings["origin_rules"], see execution/origin.py
 
 
 # Evidence sink: (test_key, attempt, kind, data, content_type, step_index, meta) -> {"artifact_id", "kind", "object_key"}

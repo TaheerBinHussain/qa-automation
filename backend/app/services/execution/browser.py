@@ -12,7 +12,8 @@ from playwright.async_api import Browser, BrowserContext, Page, Playwright, Requ
 
 from app.core.config import settings
 from app.core.redaction import redact_text
-from app.services.scope import TRACKING_HOST, Scope
+from app.services.execution.origin import FIRST_PARTY, UNKNOWN, OriginClassifier
+from app.services.scope import Scope
 
 logger = logging.getLogger(__name__)
 
@@ -134,30 +135,43 @@ def _normalize_cookie(c: dict, scope: Scope) -> dict:
     return cookie
 
 
-# Analytics / telemetry beacons: their failures are invisible to users (often they reject automated browsers),
-# so they are kept out of the site's HTTP-error and console-error checks.
-TELEMETRY_URL = re.compile(r"/monorail/|/\.well-known/shopify/|/(g|j|api)/collect\b|/collect\?|/v1/(traces|metrics|logs)\b|/otlp|"
-                           r"/web-pixels|/wpm/|/_vercel/(insights|speed-insights)|/cdn-cgi/rum|/beacon\b|/api/ingest|/rum\?", re.I)
-CONSOLE_NOISE = re.compile(r"Suppressed error while exporting metrics|Provider's accounts list is empty|\bFedCM\b|\[GSI_LOGGER\]", re.I)
+# A bare "Failed to fetch" rejection with no failed first-party fetch/XHR came from a beacon or a request we blocked.
 FETCH_FAILED = re.compile(r"^(Uncaught \(in promise\) )?(TypeError: )?Failed to fetch\b", re.I)
+# Requests the browser cancelled (navigation away, keepalive beacons on unload). Not a failure of the resource.
+ABORTED = re.compile(r"ERR_ABORTED|NS_BINDING_ABORTED|\bcancell?ed\b", re.I)
+# First-party resources a page needs to work. Images, fonts and media are covered by the image/link audits instead.
+REQUIRED_RESOURCE_TYPES = {"script", "stylesheet"}
+_MAX_ENTRIES = 1000
 
 
-def is_telemetry(url: str, resource_type: str = "") -> bool:
-    if resource_type in ("beacon", "ping"):
-        return True
-    host = urlparse(url).hostname or ""
-    return bool(TELEMETRY_URL.search(url) or TRACKING_HOST.search(host))
+def rate_limit_reason(status: int | None, headers: dict[str, str] | None) -> str:
+    """Why a response looks like rate limiting / bot protection rather than an application error ('' if it does not)."""
+    h = {k.lower(): v for k, v in (headers or {}).items()}
+    if status == 429:
+        return "HTTP 429 Too Many Requests (rate limited)"
+    if h.get("cf-mitigated"):
+        return f"HTTP {status} bot challenge (cf-mitigated: {h['cf-mitigated']})"
+    if status in (403, 503) and "retry-after" in h:
+        return f"HTTP {status} with Retry-After: {h['retry-after']} (temporarily refused)"
+    return ""
 
 
 @dataclass
 class PageTelemetry:
-    """Collects console errors/warnings, page errors, failed requests and API calls for one page/context."""
+    """Records every console message, uncaught exception and failed request of one page/context, labelled by origin.
+
+    Only first-party problems are exposed as failures (`network_failures`, `console_errors()`); everything else is
+    available as `observations()` so noisy third parties and platform telemetry are visible but never fail a test.
+    """
 
     console: list[dict] = field(default_factory=list)
-    network_failures: list[dict] = field(default_factory=list)
+    requests_failed: list[dict] = field(default_factory=list)
     api_calls: list[dict] = field(default_factory=list)
     last_document_status: int | None = None
+    last_document_url: str = ""
+    last_document_headers: dict[str, str] = field(default_factory=dict)
     secrets: list[str] = field(default_factory=list)
+    classifier: OriginClassifier | None = None
     _t0: float = field(default_factory=time.monotonic)
 
     def _ts(self) -> int:
@@ -176,6 +190,8 @@ class PageTelemetry:
     _last_activity: float = field(default_factory=time.monotonic)
 
     def _on_request(self, req) -> None:
+        if self.classifier is not None:
+            self.classifier.observe_url(req.url)
         if req.resource_type in ("xhr", "fetch", "document", "script", "eventsource") or req.method != "GET":
             self._inflight.add(req)
             self._last_activity = time.monotonic()
@@ -199,17 +215,19 @@ class PageTelemetry:
         return redact_text(text, extra_secrets=self.secrets)[:2000]
 
     def _on_console(self, msg) -> None:
-        # Resources we blocked ourselves (outside the testing scope) are not application errors.
+        # Resources we blocked ourselves (outside the testing scope) are recorded as scope blocks instead.
         if "ERR_BLOCKED_BY_CLIENT" in (msg.text or ""):
             return
-        if msg.type in ("error", "warning") and len(self.console) < 300:
+        if msg.type in ("error", "warning") and len(self.console) < _MAX_ENTRIES:
             loc = msg.location or {}
             self.console.append({"type": msg.type, "text": self._clean(msg.text), "url": self._clean(loc.get("url", "")),
                                  "t_ms": self._ts()})
 
     def _on_pageerror(self, err) -> None:
-        if len(self.console) < 300:
-            self.console.append({"type": "pageerror", "text": self._clean(str(err)), "t_ms": self._ts()})
+        if len(self.console) < _MAX_ENTRIES:
+            stack = getattr(err, "stack", "") or ""
+            self.console.append({"type": "pageerror", "text": self._clean(str(err)), "stack": self._clean(stack)[:1500],
+                                 "t_ms": self._ts()})
 
     def _on_response(self, response) -> None:
         req = response.request
@@ -217,36 +235,110 @@ class PageTelemetry:
         try:
             if req.is_navigation_request() and req.frame.parent_frame is None:
                 self.last_document_status = status
+                self.last_document_url = response.url
+                self.last_document_headers = {k.lower(): v for k, v in (response.headers or {}).items()}
+                if self.classifier is None:
+                    self.classifier = OriginClassifier(response.url)
+                self.classifier.observe_headers(self.last_document_headers)
         except Exception:
             pass
         entry = {"method": req.method, "url": self._clean(_strip_query_secrets(response.url)), "status": status,
                  "resource_type": req.resource_type, "t_ms": self._ts()}
         if req.resource_type in ("xhr", "fetch") and len(self.api_calls) < 300:
             self.api_calls.append(entry)
-        if status >= 400 and len(self.network_failures) < 300 and not is_telemetry(response.url, req.resource_type):
-            self.network_failures.append(entry)
+        if status >= 400 and len(self.requests_failed) < _MAX_ENTRIES:
+            if status in (429, 503) and response.headers.get("retry-after"):
+                entry["retry_after"] = response.headers.get("retry-after")
+            self.requests_failed.append(entry)
 
     def _on_requestfailed(self, req) -> None:
         self._on_request_done(req)
         failure = req.failure or ""
         if "blockedbyclient" in str(failure).lower() or "ERR_BLOCKED_BY_CLIENT" in str(failure):
             return  # recorded separately as scope blocks
-        if len(self.network_failures) < 300 and not is_telemetry(req.url, req.resource_type):
-            self.network_failures.append({"method": req.method, "url": self._clean(_strip_query_secrets(req.url)),
-                                          "status": None, "error": self._clean(str(failure)),
-                                          "resource_type": req.resource_type, "t_ms": self._ts()})
+        if len(self.requests_failed) < _MAX_ENTRIES:
+            self.requests_failed.append({"method": req.method, "url": self._clean(_strip_query_secrets(req.url)),
+                                         "status": None, "error": self._clean(str(failure)),
+                                         "resource_type": req.resource_type, "t_ms": self._ts()})
+
+    def record_api_failure(self, entry: dict) -> None:
+        """A failed request the test made itself (api_request step); always first party."""
+        self.requests_failed.append({**entry, "origin": FIRST_PARTY, "explicit": True})
+
+    # ---- classification (lazy, so platform detection later in the page still applies to earlier entries) ----
+    def _request_origin(self, e: dict) -> str:
+        if e.get("explicit"):
+            return FIRST_PARTY
+        return self.classifier.classify_url(e.get("url", ""), e.get("resource_type", "")) if self.classifier else FIRST_PARTY
+
+    def _console_origin(self, c: dict) -> str:
+        return self.classifier.classify_console(c) if self.classifier else UNKNOWN
+
+    def classified_requests(self) -> list[dict]:
+        return [{**e, "origin": self._request_origin(e)} for e in self.requests_failed]
+
+    def classified_console(self) -> list[dict]:
+        return [{**c, "origin": self._console_origin(c)} for c in self.console]
+
+    @property
+    def network_failures(self) -> list[dict]:
+        """First-party failed requests (excluding requests the browser cancelled). Only these can fail a test."""
+        return [e for e in self.classified_requests()
+                if e["origin"] == FIRST_PARTY and not ABORTED.search(e.get("error") or "")]
 
     def console_errors(self) -> list[dict]:
-        """Script errors only. 'Failed to load resource' messages are network failures (missing image, favicon...),
-        reported once by the image/link audits and network logs instead of failing every test on the page."""
-        # A bare "Failed to fetch" with no failed first-party fetch/XHR was a request we blocked or an analytics beacon.
+        """Uncaught exceptions from first-party scripts. Console messages and other origins are observations."""
         real_fetch_failure = any(n.get("resource_type") in ("fetch", "xhr") for n in self.network_failures)
-        return [c for c in self.console if c["type"] in ("error", "pageerror")
-                and not c.get("text", "").startswith("Failed to load resource")
-                and not CONSOLE_NOISE.search(c.get("text", ""))
-                and (real_fetch_failure or not FETCH_FAILED.search(c.get("text", "")))
-                # The platform blocks service workers (they could bypass scope routing); the resulting error is ours.
-                and not ("serviceWorker" in c.get("text", "") and "sandboxed" in c.get("text", ""))]
+        return [c for c in self.classified_console() if c["type"] == "pageerror" and c["origin"] == FIRST_PARTY
+                and (real_fetch_failure or not FETCH_FAILED.search(c.get("text", "")))]
+
+    def observations(self, limit: int = 200) -> list[dict]:
+        """Everything recorded that does not count against the site, labelled with its origin."""
+        counted_con = {(c["t_ms"], c["text"]) for c in self.console_errors()}
+        out: list[dict] = []
+        for e in self.classified_requests():
+            if e["origin"] != FIRST_PARTY or ABORTED.search(e.get("error") or ""):
+                out.append({"kind": "request", "origin": e["origin"], "method": e.get("method"), "url": e.get("url", ""),
+                            "status": e.get("status"), "error": e.get("error", ""), "resource_type": e.get("resource_type")})
+        for c in self.classified_console():
+            if (c["t_ms"], c["text"]) in counted_con:
+                continue
+            if c["type"] == "warning" and c["origin"] != FIRST_PARTY:
+                continue  # third-party warnings carry no signal at all
+            out.append({"kind": "console", "origin": c["origin"], "type": c["type"], "text": c.get("text", "")[:500],
+                        "url": c.get("url", "")})
+        return out[:limit]
+
+    def noise_summary(self) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for o in self.observations(limit=10_000):
+            key = f"{o['kind']}:{o['origin']}"
+            counts[key] = counts.get(key, 0) + 1
+        return counts
+
+    def page_load_problems(self) -> tuple[str, list[str]]:
+        """(rate-limit reason, first-party problems) for the 'page loaded / no HTTP errors' check.
+
+        Counts: the main document's status, first-party scripts/stylesheets that failed to load, and first-party
+        API calls answered with 5xx. Rate limiting (429, bot challenges) is reported separately as an environment issue.
+        """
+        problems: list[str] = []
+        doc = self.last_document_status
+        reason = rate_limit_reason(doc, self.last_document_headers) if doc else ""
+        if doc and doc >= 400 and not reason:
+            problems.append(f"main document returned HTTP {doc}")
+        for n in self.network_failures:
+            st, rt = n.get("status"), n.get("resource_type")
+            if n.get("explicit"):
+                continue  # api_request steps assert their own status
+            if st == 429:
+                reason = reason or f"HTTP 429 on {n.get('method')} {n.get('url')} (rate limited)"
+                continue
+            if rt in REQUIRED_RESOURCE_TYPES and (st is None or st >= 400):
+                problems.append(f"required {rt} failed: {n.get('method')} {n.get('url')} -> {st or n.get('error', '')}")
+            elif rt != "document" and st is not None and st >= 500:
+                problems.append(f"{n.get('method')} {n.get('url')} -> {st}")
+        return reason, problems
 
 
 def _strip_query_secrets(url: str) -> str:

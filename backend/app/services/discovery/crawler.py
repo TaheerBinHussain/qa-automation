@@ -36,6 +36,7 @@ from app.services.execution.browser import (
     new_isolated_context,
     perform_form_login,
 )
+from app.services.execution.origin import OriginClassifier, OriginRules
 from app.services.scope import Scope, summarize_blocked
 
 logger = logging.getLogger(__name__)
@@ -63,6 +64,7 @@ class DiscoveryConfig:
     allow_private: bool = True
     explore_interactions: bool = True
     max_interactions: int = 24  # safe clicks per page to reveal dynamic UI (menus, modals, carts, tabs)
+    origin_rules: dict = field(default_factory=dict)  # project.settings["origin_rules"], see execution/origin.py
 
 
 ProgressCb = Callable[[int, str], Awaitable[None] | None]
@@ -214,6 +216,7 @@ class Crawler:
         self.element_counter = 0
         self.form_counter = 0
         self.secrets = config.auth.secret_values() if config.auth else []
+        self.origins = OriginClassifier(config.start_url, OriginRules.from_settings(config.origin_rules))
 
     async def _report(self, pct: int, msg: str) -> None:
         if self.progress:
@@ -337,6 +340,7 @@ class Crawler:
             "blocked_hosts": summarize_blocked(self.scope.blocked),
             "skipped_links": skipped,
             "errors": self.errors,
+            "platform": self.origins.platform,
             "stats": {
                 "pages": len(pages),
                 "elements": sum(len(p["elements"]) for p in pages),
@@ -417,7 +421,7 @@ class Crawler:
                             queue.append((nxt, depth + 1, recorded.get(final)))
 
     async def _visit(self, page: Page, url: str, depth: int, index: int) -> dict | None:
-        telemetry = PageTelemetry(secrets=self.secrets)
+        telemetry = PageTelemetry(secrets=self.secrets, classifier=self.origins)
         telemetry.attach(page)
         status = None
         try:
@@ -499,8 +503,10 @@ class Crawler:
             "forms": forms_out,
             "elements": elements,
             "links": links[:300],
-            "console_errors": telemetry.console[:50],
+            # First-party problems only: generation must not build tests around third-party or telemetry noise.
+            "console_errors": telemetry.console_errors()[:50],
             "network_errors": telemetry.network_failures[:50],
+            "noise": telemetry.noise_summary(),
             "api_calls": telemetry.api_calls[:100],
             "screenshot_key": screenshot_key,
             "has_logout": any(e["is_logout"] for e in elements),

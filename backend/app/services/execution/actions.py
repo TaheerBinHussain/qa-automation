@@ -20,7 +20,7 @@ from playwright.async_api import Page, expect
 
 from app.schemas.domain import AUDIT_ACTIONS, Locator, TestStep
 from app.services.execution import audits
-from app.services.execution.browser import AuthConfig, PageTelemetry
+from app.services.execution.browser import AuthConfig, PageTelemetry, rate_limit_reason
 from app.services.scope import Scope, ScopeViolation
 
 TESTID_ATTRS = ["data-testid", "data-test-id", "data-test", "data-qa", "data-cy", "data-automation-id"]
@@ -196,6 +196,10 @@ async def execute_step(ctx: StepContext, step: TestStep) -> dict:
             kind = "timeout" if "Timeout" in msg else "navigation"
             raise StepFailure(f"Navigation to {url} failed: {msg.splitlines()[0]}", kind=kind) from exc
         meta["status"] = resp.status if resp else None
+        refused = rate_limit_reason(resp.status, resp.headers) if resp else ""
+        if refused:
+            # Rate limiting / bot protection says nothing about the page itself: the test cannot be evaluated.
+            raise StepFailure(f"Site refused the automated session: {refused}", kind="environment", actual=refused)
         await ctx.telemetry.wait_for_quiet(page, timeout_ms=5000)
         return meta
 
@@ -274,17 +278,17 @@ async def execute_step(ctx: StepContext, step: TestStep) -> dict:
         errs = [e for e in ctx.telemetry.console_errors()
                 if not any(h in e.get("text", "") or h in e.get("url", "") for h in blocked_hosts)]
         if errs:
-            raise StepFailure(f"{len(errs)} console error(s): {errs[0]['text'][:200]}", kind="application",
-                              actual="; ".join(e["text"][:120] for e in errs[:3]))
+            raise StepFailure(f"{len(errs)} uncaught first-party script error(s): {errs[0]['text'][:200]}",
+                              kind="application", actual="; ".join(e["text"][:120] for e in errs[:3]))
         return meta
     if a == "assert_http_ok":
         await ctx.telemetry.wait_for_quiet(page)
-        status = ctx.telemetry.last_document_status
-        server_errors = [n for n in ctx.telemetry.network_failures if (n.get("status") or 0) >= 500]
-        if (status and status >= 400) or server_errors:
-            detail = f"document status {status}" if status and status >= 400 else \
-                f"{server_errors[0]['method']} {server_errors[0]['url']} -> {server_errors[0]['status']}"
-            raise StepFailure(f"HTTP error observed: {detail}", kind="application", actual=detail)
+        rate_limited, problems = ctx.telemetry.page_load_problems()
+        if problems:
+            raise StepFailure(f"HTTP error observed: {problems[0]}", kind="application", actual="; ".join(problems[:3]))
+        if rate_limited:
+            raise StepFailure(f"Site refused the automated session: {rate_limited}", kind="environment",
+                              actual=rate_limited)
         return meta
     if a == "api_request":
         return await _api_request(ctx, step, value or "", timeout)
@@ -481,7 +485,7 @@ async def _api_request(ctx: StepContext, step: TestStep, url: str, timeout: int)
     entry = {"method": method, "url": target, "status": resp.status, "resource_type": "api_test"}
     ctx.telemetry.api_calls.append(entry)
     if resp.status >= 400:
-        ctx.telemetry.network_failures.append(entry)
+        ctx.telemetry.record_api_failure(entry)
     meta = {"api": {"method": method, "url": target, "status": resp.status}}
     if step.expect_status is not None and resp.status != step.expect_status:
         kind = "application" if resp.status >= 500 else ("auth" if resp.status in (401, 403) else "assertion")

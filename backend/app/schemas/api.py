@@ -1,6 +1,7 @@
 """HTTP API request/response models. Secret material is write-only: it never appears in any response model."""
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from typing import Any, Literal
 
@@ -86,6 +87,28 @@ class ApiKeyIn(BaseModel):
 
 
 # ---------------- Projects ----------------
+class OriginRulesIn(BaseModel):
+    """Which requests and console messages belong to the site under test (see services/execution/origin.py)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    platform: Literal["auto", "shopify", "none"] = "auto"
+    first_party_hosts: list[str] = Field(default_factory=list, max_length=50)
+    third_party_hosts: list[str] = Field(default_factory=list, max_length=200)
+    telemetry_patterns: list[str] = Field(default_factory=list, max_length=100)
+    ignore_console_patterns: list[str] = Field(default_factory=list, max_length=100)
+
+    @field_validator("telemetry_patterns", "ignore_console_patterns")
+    @classmethod
+    def _valid_regexes(cls, v: list[str]) -> list[str]:
+        for p in v:
+            try:
+                re.compile(p)
+            except re.error as exc:
+                raise ValueError(f"invalid regular expression {p!r}: {exc}") from exc
+        return v
+
+
 class ProjectSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -102,6 +125,7 @@ class ProjectSettings(BaseModel):
     max_tests_per_generation: int | None = Field(default=None, ge=1, le=300)
     auto_analyze: bool | None = None
     auto_report: bool | None = None
+    origin_rules: OriginRulesIn | None = None
 
 
 class ProjectIn(BaseModel):

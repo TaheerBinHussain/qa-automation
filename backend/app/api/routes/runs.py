@@ -87,6 +87,7 @@ def _create_run(db: Session, project: Project, p: Principal, tests: list[TestCas
                 "screenshot_every_step": s.get("screenshot_every_step", False), "trace_on_failure": s.get("trace_on_failure", True),
                 "video_enabled": s.get("video_enabled", False), "allow_destructive": s.get("allow_destructive", False),
                 "auto_analyze": s.get("auto_analyze", True), "auto_report": s.get("auto_report", True),
+                "origin_rules": s.get("origin_rules") or {},
                 "adapter": "playwright", "parent_run_key": parent.run_key if parent else None},
     )
     db.add(run)

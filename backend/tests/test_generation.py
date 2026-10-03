@@ -85,16 +85,3 @@ def test_access_control_claims_rejected_without_observed_login_pages(scope):
     assert not validate_test(json.loads(json.dumps(spec)), guarded, scope, "http://localhost:8088")[1].blocking
     ok = {"title": "Login rejected with wrong password", "steps": steps}
     assert not validate_test(ok, public, scope, "http://localhost:8088")[1].blocking
-
-
-def test_analytics_noise_is_not_a_site_error():
-    from app.services.execution.browser import PageTelemetry, is_telemetry
-
-    assert is_telemetry("https://shop.example/.well-known/shopify/monorail/unstable/produce_batch")
-    assert is_telemetry("https://x.example/p", "beacon") and not is_telemetry("https://shop.example/cart/add.js", "fetch")
-    t = PageTelemetry()
-    t.console = [{"type": "error", "text": "Suppressed error while exporting metrics: TypeError: Failed to fetch"},
-                 {"type": "error", "text": "TypeError: Failed to fetch"}, {"type": "pageerror", "text": "ReferenceError: x"}]
-    assert [c["text"] for c in t.console_errors()] == ["ReferenceError: x"]
-    t.network_failures = [{"resource_type": "fetch", "status": None}]  # a real failed first-party fetch keeps the error
-    assert len(t.console_errors()) == 2
