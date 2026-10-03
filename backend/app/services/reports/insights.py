@@ -246,6 +246,7 @@ def build_insights(results: list[dict], *, counts: dict | None = None, pages_dis
         ENVIRONMENT,
         NEEDS_REVIEW,
         PASSED,
+        SKIPPED,
         TEST_ISSUE,
         annotate,
         headline_counts,
@@ -311,7 +312,7 @@ def build_insights(results: list[dict], *, counts: dict | None = None, pages_dis
     maintenance = [{"test_id": r["test_id"], "title": r["title"], "reason": _why(r), "action": _action(r),
                     "origin": r.get("origin", "")} for r in rows if r["bucket"] == TEST_ISSUE]
     not_evaluated = [{"test_id": r["test_id"], "title": r["title"], "bucket": r["bucket"], "reason": _why(r)}
-                     for r in rows if r["bucket"] in (BLOCKED, ENVIRONMENT)]
+                     for r in rows if r["bucket"] in (BLOCKED, ENVIRONMENT, SKIPPED)]
     return {"score": score, "verdict": v, "areas": areas, "key_findings": findings[:15], "needs_review": review,
             "test_maintenance": maintenance, "not_evaluated": not_evaluated, "plain_error_types": PLAIN_ERROR}
 

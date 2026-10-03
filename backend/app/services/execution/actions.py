@@ -49,6 +49,7 @@ class DataContext:
     test_data: dict[str, Any] = field(default_factory=dict)
     env_vars: dict[str, str] = field(default_factory=dict)
     used_credentials: bool = False
+    test_email: str = ""
     _unique: str = field(default_factory=lambda: uuid.uuid4().hex[:10])
 
     def resolve(self, value: str | None) -> str | None:
@@ -76,6 +77,10 @@ class DataContext:
             if key == "unique.id":
                 return f"{self.test_key.lower()}-{self._unique}"
             if key == "unique.email":
+                if self.test_email:
+                    from app.services.execution.safety import resolve_test_email
+
+                    return resolve_test_email(self.test_email, f"{self.test_key.lower()}-{self._unique}")
                 return f"qa+{self.test_key.lower()}-{self._unique}@example.com"
             if key == "unique.username":
                 return f"qa_{self.test_key.lower().replace('-', '')}_{self._unique}"

@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import random
 import re
 import time
 from collections import deque
@@ -66,6 +67,8 @@ class DiscoveryConfig:
     explore_interactions: bool = True
     max_interactions: int = 24  # safe clicks per page to reveal dynamic UI (menus, modals, carts, tabs)
     origin_rules: dict = field(default_factory=dict)  # project.settings["origin_rules"], see execution/origin.py
+    # Pause before every page load and exploration reload (production targets: see execution/safety.py).
+    page_delay_ms: int = 0
 
 
 ProgressCb = Callable[[int, str], Awaitable[None] | None]
@@ -505,10 +508,15 @@ class Crawler:
                         if nxt not in visited:
                             queue.append((nxt, depth + 1, recorded.get(final)))
 
+    async def _pace(self) -> None:
+        if self.cfg.page_delay_ms > 0:
+            await asyncio.sleep(self.cfg.page_delay_ms / 1000 * random.uniform(0.8, 1.2))
+
     async def _visit(self, page: Page, url: str, depth: int, index: int) -> dict | None:
         telemetry = PageTelemetry(secrets=self.secrets, classifier=self.origins)
         telemetry.attach(page)
         status = None
+        await self._pace()
         try:
             resp = await page.goto(url, wait_until="domcontentloaded", timeout=self.cfg.page_timeout_ms)
             status = resp.status if resp else None
@@ -666,6 +674,7 @@ class Crawler:
         consecutive_failures = 0
 
         async def fresh() -> None:
+            await self._pace()
             await page.goto(url, wait_until="domcontentloaded", timeout=self.cfg.page_timeout_ms)
             try:
                 await page.wait_for_load_state("networkidle", timeout=4000)

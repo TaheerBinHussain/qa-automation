@@ -46,6 +46,8 @@ cd backend && .venv/bin/python scripts/llm_smoke_test.py   # key + billing, JSON
 - **No silent fallback:** there is no backup provider. A failed call is recorded and listed in the report; affected conclusions are marked "needs review".
 - **Screenshots:** `LLM_VISION_MODEL=gpt-4o-mini` lets failure analysis look at the failure screenshot.
 
+**Safe mode for live sites.** Every project has an environment type (Settings → Live-site safety; `production` by default). On production, tests that log in, send security probes or create data (subscriptions, messages, accounts) are skipped unless an admin opts in; form submissions are capped per run (5 by default); `{{unique.email}}` uses the configured test email (plus-addressed per execution); tests that submit a form are never retried; discovery is paced (1.5 s between page loads, 8 exploratory clicks per page). Skipped tests and their reasons are listed in the report.
+
 **Without a key the platform still works end-to-end.** A deterministic rule-based generator and analyzer take over, and everything they produce is labelled `heuristic / rule-engine`, so nobody mistakes it for LLM output.
 
 ---

@@ -117,6 +117,18 @@ def project_overview(project_id: str, p: Principal = Depends(get_principal), db:
     }
 
 
+def _loosens_safety(current: dict, new: dict) -> bool:
+    """Treating a target as non-production, raising the submission limit or opting in to logins, probes or data
+    creation on a live site is an admin decision (audit item 32)."""
+    if "environment_type" in new and new["environment_type"] != "production" and \
+            current.get("environment_type", "production") == "production":
+        return True
+    old_sm, new_sm = current.get("safe_mode") or {}, new.get("safe_mode") or {}
+    if any(new_sm.get(k) and not old_sm.get(k) for k in ("allow_login_attempts", "allow_security_probes", "allow_data_creation")):
+        return True
+    return "max_form_submissions" in new_sm and new_sm["max_form_submissions"] > old_sm.get("max_form_submissions", 5)
+
+
 @router.patch("/projects/{project_id}", response_model=ProjectOut)
 def update_project(project_id: str, body: ProjectUpdate, p: Principal = Depends(get_principal), db: Session = Depends(get_db)):
     project = load_project(db, project_id, p, Role.EDITOR)
@@ -127,6 +139,8 @@ def update_project(project_id: str, body: ProjectUpdate, p: Principal = Depends(
         s = body.settings.model_dump(exclude_none=True)
         if s.get("allow_destructive") and not load_project(db, project_id, p, Role.ADMIN):
             raise HTTPException(403, "Only admins can allow destructive tests")
+        if _loosens_safety(project.settings or {}, s):
+            load_project(db, project_id, p, Role.ADMIN)  # raises 403 for non-admins; the audit log records who
         if "workers" in s:
             org = db.get(Organization, p.org_id)
             s["workers"] = min(s["workers"], plan_limits(org)["max_workers"])

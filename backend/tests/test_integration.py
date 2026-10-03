@@ -669,3 +669,19 @@ def test_llm_layer_validates_caches_logs_cost_and_reports_failures(client, app_m
     assert data["ai_usage"]["failed_calls"] == 1 and data["headline"]["by_bucket"]["needs_review"] == 1
     html = render_html(data, include_images=False)
     assert "Failed AI calls" in html and "Nothing fell back silently" in html
+
+
+def test_safe_mode_settings_reach_the_run(client, app_map):
+    h, pid, *_ = _seed_project_with_map(client, app_map)
+    assert client.get(f"/api/v1/projects/{pid}", headers=h).json()["settings"]["environment_type"] == "production"
+    r = client.patch(f"/api/v1/projects/{pid}", headers=h, json={"settings": {"safe_mode": {
+        "max_form_submissions": 3, "test_email": "qa@zahrun.com", "allow_data_creation": True}}})
+    assert r.status_code == 200, r.text  # the owner may opt in
+    assert client.patch(f"/api/v1/projects/{pid}", headers=h, json={"settings": {"safe_mode": {"test_email": "not an email"}}}).status_code == 422
+    t = client.post(f"/api/v1/projects/{pid}/tests", headers=h, json={
+        "title": "Home loads", "expected_result": "Page loads", "steps": [{"action": "goto", "value": "/"}, {"action": "assert_http_ok"}]}).json()
+    assert "id" in t, t
+    client.post(f"/api/v1/tests/{t['id']}/approve", headers=h)
+    run = client.post(f"/api/v1/projects/{pid}/runs", headers=h, json={}).json()
+    assert run["config"]["environment_type"] == "production"
+    assert run["config"]["safe_mode"]["test_email"] == "qa@zahrun.com" and run["config"]["safe_mode"]["max_form_submissions"] == 3

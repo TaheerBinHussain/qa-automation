@@ -109,6 +109,19 @@ class OriginRulesIn(BaseModel):
         return v
 
 
+class SafeModeIn(BaseModel):
+    """Limits for production targets (environment_type=production)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_form_submissions: int = Field(default=5, ge=0, le=200)
+    # e.g. "qa@yourstore.com" (plus-addressed per execution) or "qa+{unique}@yourstore.com"
+    test_email: str = Field(default="", max_length=200, pattern=r"^$|^[^\s@]+@[^\s@]+\.[A-Za-z]{2,}$")
+    allow_login_attempts: bool = False
+    allow_security_probes: bool = False
+    allow_data_creation: bool = False
+
+
 class ProjectSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -127,6 +140,8 @@ class ProjectSettings(BaseModel):
     auto_analyze: bool | None = None
     auto_report: bool | None = None
     origin_rules: OriginRulesIn | None = None
+    environment_type: Literal["production", "staging", "development"] | None = None
+    safe_mode: SafeModeIn | None = None
     session_spacing_ms: int | None = Field(default=None, ge=0, le=60000)
     user_agent_suffix: str | None = Field(default=None, max_length=100, pattern=r"^[\w ./;:()+-]*$")
     locale: str | None = Field(default=None, pattern=r"^[a-z]{2,3}(-[A-Z]{2})?$")

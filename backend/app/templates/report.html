@@ -137,7 +137,8 @@
       <b>{{ hb.application_defect }} found confirmed application defects</b> ({{ hc.critical_defects }} critical, {{ hc.p0_defects }} in P0 tests),
       {{ hb.needs_review }} need review, {{ hb.test_issue }} failed because of the test itself, {{ hb.blocked }} could not run
       {%- if hb.environment %}, {{ hb.environment }} were prevented by the environment (rate limiting or bot protection){% endif %}
-      and {{ hb.skipped }} were skipped.
+      and {{ hb.skipped }} were skipped{% if r.safety.skipped %} ({{ r.safety.skipped }} by safe mode, which protects the live site: see
+      {{ r.sec.coverage }}){% endif %}.
       The overall quality score is <b>{{ qs.score if qs.score is not none else 'n/a' }}/100 (grade {{ qs.grade }})</b>.</p>
     {% if ov.key_findings %}<p>The most important confirmed defects are:</p>
     <ol>{% for f in ov.key_findings[:5] %}<li><b>{{ f.headline }}</b> <span class="pill sev-{{ f.severity }}">{{ f.severity }}</span> — {{ f.what_it_means }}</li>{% endfor %}</ol>
@@ -221,7 +222,7 @@
   {% if ov.test_maintenance %}<table><tr><th style="width:24%">Test case</th><th>What went wrong</th><th style="width:32%">Fix</th></tr>
   {% for m in ov.test_maintenance %}<tr><td><span class="mono">{{ m.test_id }}</span> {{ m.title }}</td><td class="small">{{ m.reason }}</td><td class="small">{{ m.action }}</td></tr>{% endfor %}</table>
   {% else %}<p class="muted">None.</p>{% endif %}
-  <h3>Could not run or prevented by the environment ({{ ov.not_evaluated | length }})</h3>
+  <h3>Could not run, prevented by the environment or skipped by safe mode ({{ ov.not_evaluated | length }})</h3>
   {% if ov.not_evaluated %}<table><tr><th style="width:24%">Test case</th><th style="width:16%">Outcome</th><th>Reason</th></tr>
   {% for m in ov.not_evaluated %}<tr><td><span class="mono">{{ m.test_id }}</span> {{ m.title }}</td><td class="b-{{ m.bucket }}">{{ m.bucket | replace('_', ' ') }}</td><td class="small">{{ m.reason }}</td></tr>{% endfor %}</table>
   {% else %}<p class="muted">None.</p>{% endif %}
@@ -421,6 +422,10 @@
     <table><tr><th style="width:30%">Item</th><th>Value</th></tr>
       <tr><td>Application</td><td class="mono">{{ es.application_tested }}</td></tr>
       <tr><td>Browser / viewport</td><td>{{ es.environment.browser }} · {{ es.environment.viewport }}</td></tr>
+      {% set sf = r.safety %}{% if sf %}<tr><td>Environment type / safe mode</td><td>{{ sf.environment_type }}{% if sf.safe_mode %} · safe mode on:
+        at most {{ sf.max_form_submissions }} form submission(s) per run ({{ sf.form_submissions_allowed }} used);
+        login attempts {{ 'allowed' if sf.allow_login_attempts else 'off' }}, security probes {{ 'allowed' if sf.allow_security_probes else 'off' }},
+        data creation {{ 'allowed' if sf.allow_data_creation else 'off' }}; test email {{ 'configured' if sf.test_email_configured else 'not configured' }}{% else %} · safe mode off{% endif %}</td></tr>{% endif %}
       <tr><td>Started / finished</td><td>{{ es.started_at | dt }} → {{ es.finished_at | dt }}</td></tr>
       <tr><td>Evidence stored</td><td>{{ r.artifacts | length }} artifact(s) — screenshots, traces, console/network logs, DOM snapshots</td></tr>
       <tr><td>Retried attempts</td><td>{{ rs.retried_attempts }} (original attempts are preserved)</td></tr>

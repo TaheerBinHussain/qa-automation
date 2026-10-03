@@ -119,7 +119,9 @@ def test_runner_passes_noisy_page_and_fails_real_first_party_error(shop_like_sit
     assert len(docs) == 3
     assert all("HeadlessChrome" not in ua and "Chrome/" in ua for _, _, ua in docs)
     gaps = [b[0] - a[0] for a, b in zip(docs, docs[1:])]
-    assert min(gaps) >= 0.3, gaps  # 400 ms spacing with 20% jitter
+    # Sessions start >= 320 ms apart (400 ms +/- 20%); request arrival adds browser start-up jitter, so allow slack.
+    # Without pacing the three documents arrive within a few milliseconds of each other.
+    assert min(gaps) >= 0.2, gaps
 
 
 def test_user_agent_drops_headless_marker_only():

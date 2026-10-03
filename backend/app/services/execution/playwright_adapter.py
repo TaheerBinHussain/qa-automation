@@ -116,7 +116,7 @@ class PlaywrightAdapter(ExecutionAdapter):
 
     async def _run_with_retries(self, test: ExecutableTest, ctx: ExecutionContext) -> None:
         attempt = test.start_attempt
-        max_attempts = test.start_attempt + max(0, ctx.settings.retries)
+        max_attempts = test.start_attempt + (0 if test.no_retry else max(0, ctx.settings.retries))
         while True:
             if ctx.is_cancelled():
                 raw = _base_raw(test, attempt, ctx)
@@ -149,6 +149,10 @@ class PlaywrightAdapter(ExecutionAdapter):
         raw = _base_raw(test, attempt, ctx)
         t0 = time.monotonic()
 
+        if test.safety_skip:
+            raw.update(status=ResultStatus.SKIPPED.value, failure_kind="safety", error_message=test.safety_skip,
+                       evidence_unavailable_reason="Not run: safe mode for production targets")
+            return raw
         if test.is_destructive and not s.allow_destructive:
             raw.update(status=ResultStatus.SKIPPED.value,
                        error_message="Destructive test skipped: destructive tests are disabled unless explicitly allowed")
@@ -219,7 +223,8 @@ class PlaywrightAdapter(ExecutionAdapter):
         telemetry = PageTelemetry(secrets=secrets, classifier=self._origins)
         telemetry.attach(page)
         data = DataContext(run_key=ctx.run_key, test_key=test.test_key, attempt=attempt, base_url=ctx.base_url,
-                           auth=ctx.auth, test_data=test.test_data or {}, env_vars=ctx.env_vars)
+                           auth=ctx.auth, test_data=test.test_data or {}, env_vars=ctx.env_vars,
+                           test_email=s.test_email)
         sctx = StepContext(page=page, scope=scope, telemetry=telemetry, data=data,
                            step_timeout_ms=s.step_timeout_ms, nav_timeout_ms=s.navigation_timeout_ms)
         failure: StepFailure | None = None

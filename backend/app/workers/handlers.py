@@ -50,6 +50,7 @@ from app.services.audit import Actor, audit
 from app.services.credentials import build_auth_config, get_session_state
 from app.services.discovery.crawler import DiscoveryConfig, discover
 from app.services.execution.adapter import ExecutableTest, ExecutionContext, ExecutionSettings, get_adapter
+from app.services.execution.safety import SafetyPolicy, plan_run
 from app.services.generation.generator import analyze_discovery, generate_tests
 from app.services.generation.validator import PRIORITY_ORDER, cap_per_condition, dedupe, scenario_key, validate_test
 from app.services.inputs.openapi import generate_api_tests
@@ -111,6 +112,13 @@ def _chain(db: Session, job: Job, job_type: JobType, input: dict, **kw) -> Job:
 # ---------------------------------------------------------------------------------------------------------------------
 # DISCOVERY
 # ---------------------------------------------------------------------------------------------------------------------
+def discovery_pacing(environment_type: str | None) -> dict:
+    """A production site is crawled like a patient visitor: paced page loads and fewer exploratory clicks."""
+    if (environment_type or "production") == "production":
+        return {"page_delay_ms": 1500, "max_interactions": 8}
+    return {}
+
+
 def handle_discovery(db: Session, job: Job) -> dict:
     dr = db.get(DiscoveryRun, job.discovery_run_id)
     target = db.get(Target, dr.target_id)
@@ -138,6 +146,7 @@ def handle_discovery(db: Session, job: Job) -> dict:
         browser=env.browser if env else "chromium", viewport=(env.viewport_width, env.viewport_height) if env else (1366, 768),
         auth=auth, allow_private=settings.allow_private_network_targets,
         origin_rules=(project.settings or {}).get("origin_rules") or {},
+        **discovery_pacing((project.settings or {}).get("environment_type")),
     )
     try:
         app_map = asyncio.run(discover(cfg, progress=lambda p, m: jobsvc.update_progress(job.id, p, m),
@@ -411,7 +420,14 @@ def handle_execution(db: Session, job: Job) -> dict:
             category=snap["category"], priority=snap["priority"], steps=snap["steps"], test_data=snap.get("test_data") or {},
             expected_result=snap["expected_result"], target_url=snap.get("target_url", ""),
             requires_auth=bool(snap.get("requires_auth")), is_destructive=bool(snap.get("is_destructive")),
-            start_attempt=(max_attempt.get(p["test_case_id"]) or 0) + 1))
+            start_attempt=(max_attempt.get(p["test_case_id"]) or 0) + 1, tags=list(snap.get("tags") or [])))
+    # Safe mode: decide before anything runs which tests may touch a production site (audit item 32).
+    policy = SafetyPolicy.from_settings(run.config.get("environment_type"), run.config.get("safe_mode"))
+    safety = plan_run(tests, policy)
+    for t in tests:
+        t.safety_skip = safety.skip.get(t.test_key, "")
+        t.no_retry = t.test_key in safety.no_retry
+    run.config = {**run.config, "safety": policy.as_dict() | safety.summary() | {"skipped_tests": safety.skip}}
     for t in db.scalars(select(TestCase).where(TestCase.id.in_([t.test_case_id for t in tests]))):
         t.status = "executing"
     db.commit()
@@ -425,7 +441,7 @@ def handle_execution(db: Session, job: Job) -> dict:
         trace_on_failure=cfg.get("trace_on_failure", True), video_enabled=cfg.get("video_enabled", False),
         allow_destructive=cfg.get("allow_destructive", False), origin_rules=cfg.get("origin_rules") or {},
         session_spacing_ms=cfg.get("session_spacing_ms", 1500), user_agent_suffix=cfg.get("user_agent_suffix", ""),
-        locale=cfg.get("locale", "en-US"))
+        locale=cfg.get("locale", "en-US"), test_email=policy.test_email)
     storage = get_storage()
     pending_evidence: dict[tuple[str, int], list[str]] = {}
     cancelled = _Throttled(job.id, run.id)

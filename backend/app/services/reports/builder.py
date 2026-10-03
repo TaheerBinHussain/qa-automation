@@ -304,6 +304,7 @@ def build_report_data(db: Session, run: TestRun) -> dict:
         "sec": SECTION_HEADINGS,
         "logs": [{"id": i, "line": line} for line, i in log_index.items()],
         "not_tested": not_tested(insights["areas"], run, human_rows, pages_discovered),
+        "safety": run.config.get("safety") or {},
         "overview": {"quality_score": insights["score"], "verdict": insights["verdict"], "areas": insights["areas"],
                      "test_maintenance": insights["test_maintenance"], "needs_review": insights["needs_review"],
                      "not_evaluated": insights["not_evaluated"],
@@ -425,6 +426,17 @@ def not_tested(areas: list[dict], run, rows: list[dict], pages_discovered: int) 
     touched = {r.get("url") or r.get("target_url") for r in rows}
     if pages_discovered:
         out.append(f"Pages: {len({t for t in touched if t})} page address(es) were tested out of {pages_discovered} discovered.")
+    safety = run.config.get("safety") or {}
+    if safety.get("skipped"):
+        kinds = {"login": "login attempts", "security": "security probes", "this test would create data": "data-creating tests",
+                 "configure a test email": "tests needing a test email address", "form submission limit": "form submissions over the limit"}
+        parts = []
+        for reason in (safety.get("skipped_tests") or {}).values():
+            label = next((v for k, v in kinds.items() if k in reason), "other tests")
+            parts.append(label)
+        counts = Counter(parts)
+        out.append(f"Safe mode ({safety.get('environment_type', 'production')}): {safety['skipped']} test(s) were not run "
+                   f"against the live site - " + ", ".join(f"{n} {k}" for k, n in counts.most_common()) + ".")
     blocked_login = [r for r in rows if r["bucket"] == "blocked" and r.get("category") in ("authentication", "session")]
     if blocked_login:
         out.append(f"Login and account flows: {len(blocked_login)} test(s) could not run (no test credentials or a CAPTCHA).")

@@ -30,6 +30,9 @@ class ExecutableTest:
     requires_auth: bool
     is_destructive: bool
     start_attempt: int = 1  # >1 when resuming a run where earlier attempts are already recorded
+    tags: list[str] = field(default_factory=list)
+    safety_skip: str = ""  # safe mode decided this test must not run on the target (reason)
+    no_retry: bool = False  # submits a form: a retry would submit it again
 
 
 @dataclass
@@ -52,6 +55,7 @@ class ExecutionSettings:
     session_spacing_ms: int = 1500
     user_agent_suffix: str = ""  # optional identifier appended to the user agent, e.g. for allowlisting
     locale: str = "en-US"
+    test_email: str = ""  # safe mode: {{unique.email}} uses this address (plus-addressed per execution)
 
 
 # Evidence sink: (test_key, attempt, kind, data, content_type, step_index, meta) -> {"artifact_id", "kind", "object_key"}

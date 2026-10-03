@@ -409,7 +409,12 @@ def validate_test(spec: dict, app_map: dict, scope: Scope, base_url: str, *, ind
     rep.title_key = title_key(spec.get("title", ""))
     rep.scenario_key = scenario_key(spec, steps, idx)
     spec["steps"] = steps
-    spec["tags"] = list(dict.fromkeys(list(spec.get("tags") or []) + rep.tags))
+    from app.services.execution.safety import classify_test
+
+    # What the test would do on a live site (login, probe, creating data, submitting a form): visible before a run.
+    effects = [f.replace("_", "-") for f in sorted(classify_test(steps, category=spec.get("category", ""),
+                                                                 tags=list(spec.get("tags") or [])))]
+    spec["tags"] = [t for t in dict.fromkeys(list(spec.get("tags") or []) + rep.tags + effects)]
     return spec, rep
 
 

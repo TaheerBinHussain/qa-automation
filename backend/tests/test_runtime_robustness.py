@@ -149,3 +149,41 @@ def test_locator_failures_are_never_application_defects():
     raw = normalize({"status": "FAILED", "failure_kind": "unverified", "error_message": "Unverified expectation",
                      "network_failures": server_error}, priority="P0", category="functional", requires_auth=False)
     assert raw["error_type"] == "Unverified" and raw["severity"] == ""
+
+
+@pytest.mark.browser
+def test_safe_mode_skips_before_touching_the_site_and_never_retries_a_submission(site):
+    import asyncio
+
+    from app.services.execution.adapter import ExecutableTest, ExecutionContext, ExecutionSettings
+    from app.services.execution.playwright_adapter import PlaywrightAdapter
+    from app.services.scope import Scope
+
+    results = []
+
+    async def ev(*a):
+        return {"artifact_id": "x", "kind": a[2]}
+
+    async def sink(t, raw):
+        results.append(raw)
+
+    def test(key, steps, **kw):
+        return ExecutableTest(key, key, key, 1, key, "functional", "P1", steps, {}, "works", "/", False, False, **kw)
+
+    skipped = test("SKIP", [{"action": "goto", "value": "/"}, {"action": "assert_http_ok"}],
+                   safety_skip="Safe mode: this test would create data on the production site")
+    # Fails on a missing element after submitting: with retries=2 it would normally run three times.
+    submit = test("ONCE", [{"action": "goto", "value": "/"}, {"action": "fill", "locator": EMAIL, "value": "x"},
+                           {"action": "click", "locator": SUBSCRIBE},
+                           {"action": "click", "locator": {"strategy": "role", "role": "button", "value": "Missing"}}],
+                  no_retry=True)
+    ctx = ExecutionContext("r", "RUN-T", site, Scope(["127.0.0.1"], allow_private=True),
+                           ExecutionSettings(retries=2, retry_on=["Locator", "Timeout"], session_spacing_ms=0, step_timeout_ms=1500),
+                           ev, sink, lambda: False)
+    asyncio.run(PlaywrightAdapter().execute([skipped, submit], ctx))
+    by_key: dict[str, list] = {}
+    for r in results:
+        by_key.setdefault(r["test_id"], []).append(r)
+    (s,) = by_key["SKIP"]
+    assert s["status"] == "SKIPPED" and "Safe mode" in s["error_message"] and s["duration_ms"] == 0 and s["steps"] == []
+    assert len(by_key["ONCE"]) == 1 and by_key["ONCE"][0]["is_final"]
