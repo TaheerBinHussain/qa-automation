@@ -111,6 +111,8 @@ class MapIndex:
     page_names: list[tuple[str, str]]  # (lower-cased page title, path)
     protected_paths: set[str] = field(default_factory=set)  # observed to need login (incl. login redirects' targets)
     global_of_form: dict[str, str] = field(default_factory=dict)  # form_key -> global_key
+    # (form_key, field name) the browser accepted empty during discovery's validation probe.
+    empty_accepted: set[tuple[str, str]] = field(default_factory=set)
 
     def is_protected(self, path: str) -> bool:
         path = _path(path)
@@ -157,10 +159,14 @@ def build_index(app_map: dict) -> MapIndex:
     names: dict[str, str] = {}
     protected: set[str] = set()
     global_of_form: dict[str, str] = {}
+    empty_accepted: set[tuple[str, str]] = set()
     for p in app_map.get("pages", []):
         for f in p.get("forms", []):
             if f.get("global_key"):
                 global_of_form[f["form_key"]] = f["global_key"]
+            for v in f.get("validation_observed", []):
+                if any(pr.get("input") == "(empty)" and pr.get("valid") is True for pr in v.get("probes", [])):
+                    empty_accepted.add((f["form_key"], v.get("name", "")))
         pages_by_path.setdefault(_path(p.get("route", "")), p)
         if p.get("requires_auth"):
             protected.add(_path(p.get("route", "")))
@@ -191,7 +197,7 @@ def build_index(app_map: dict) -> MapIndex:
     return MapIndex(by_key=by_key, by_locator=by_locator, pages_by_path=pages_by_path,
                     observed_text=_norm_text(" | ".join(t for t in texts if t)), hidden_text=hidden,
                     page_names=sorted(names.items(), key=lambda kv: -len(kv[0])), protected_paths=protected,
-                    global_of_form=global_of_form)
+                    global_of_form=global_of_form, empty_accepted=empty_accepted)
 
 
 # Kept for callers that index once per job.
@@ -338,6 +344,16 @@ def validate_test(spec: dict, app_map: dict, scope: Scope, base_url: str, *, ind
                 rep.is_destructive = True
             if el is not None and action in ELEMENT_ACTIONS:
                 _check_description_matches(s, i, el, rep)
+            _fix_property_assertion(s, i, el, rep)
+            if el is not None and s.get("action") == "assert_validation_message" and not s.get("soft") \
+                    and not (el.get("validation") or {}).get("required") \
+                    and (el.get("form_key"), el.get("field_name")) in idx.empty_accepted \
+                    and _left_empty(steps[:i - 1], el["element_key"]):
+                # TC-0082: discovery saw the browser accept this field empty and it is not marked required, so a
+                # 'required' message is an inference (the site may validate on the server, or behind a CAPTCHA).
+                s["soft"] = True
+                inferred.append(f"Step {i}: discovery observed '{el.get('accessible_name') or el.get('field_name')}' "
+                                "accepted empty with no required marker; the validation message is checked as a soft expectation")
         if str(action).startswith("assert_") and "[REDACTED" in str(value or ""):
             rep.issues.append(f"Step {i}: expected value was redacted for privacy; edit the test to use the real text")
             rep.blocking = True
@@ -428,6 +444,42 @@ def _fix_assertion_shape(s: dict, i: int, rep: ValidationReport) -> None:
         rep.blocking = True
 
 
+def _left_empty(previous: list[dict], element_key: str) -> bool:
+    """True when the earlier steps leave this field empty (never filled, cleared, or filled with nothing)."""
+    for st in reversed(previous):
+        if (st.get("locator") or {}).get("element_ref") != element_key:
+            continue
+        if st.get("action") == "clear":
+            return True
+        if st.get("action") in ("fill", "type"):
+            return not str(st.get("value") or "").strip()
+    return True
+
+
+_FORM_CONTROLS = ("input", "textarea", "dropdown", "combobox", "textbox", "searchbox", "spinbutton", "listbox", "checkbox",
+                  "radio", "switch")
+
+
+def _fix_property_assertion(s: dict, i: int, el: dict | None, rep: ValidationReport) -> None:
+    """A form control's current value/checked state is a property, not an HTML attribute: assert_attribute
+    'value=price-ascending' on a <select> fails on every site, whatever the sort does (TC-0047, TC-0049)."""
+    if s.get("action") != "assert_attribute":
+        return
+    name, _, expected = str(s.get("value") or "").partition("=")
+    name = name.strip().lower()
+    loc = s.get("locator") or {}
+    is_control = (el is not None and el.get("element_type") in _FORM_CONTROLS) or \
+        (loc.get("strategy") == "role" and loc.get("role") in _FORM_CONTROLS) or loc.get("strategy") in ("label", "placeholder")
+    if not is_control:
+        return
+    if name == "value":
+        s.update(action="assert_value", value=expected.strip())
+        rep.issues.append(f"Step {i}: auto-corrected assert_attribute(value=…) to assert_value (the current value is a property)")
+    elif name in ("checked", "selected"):
+        s.update(action="assert_checked", value=None)
+        rep.issues.append(f"Step {i}: auto-corrected assert_attribute({name}) to assert_checked")
+
+
 def _check_locator(s: dict, i: int, loc: dict, current: dict | None, idx: MapIndex, rep: ValidationReport,
                    inferred: list[str]) -> dict | None:
     """Bind the step to an observed element and verify it is usable (audit item 9). Returns the element or None."""
@@ -437,10 +489,13 @@ def _check_locator(s: dict, i: int, loc: dict, current: dict | None, idx: MapInd
     # What the locator matches wins over the element reference: references are only meaningful within the
     # discovery run that produced them, and tests are re-validated against newer maps.
     matches = idx.by_locator.get(_loc_key(loc), [])
-    by_loc = next((c for c in matches if current is not None and c["_page"] == current.get("page_key")), None) or \
-        (matches[0] if matches else None)
-    if by_loc is not None and by_loc["element_key"] != ref:
-        loc["element_ref"] = ref = by_loc["element_key"]
+    on_page = next((c for c in matches if current is not None and c["_page"] == current.get("page_key")), None)
+    if on_page is not None:
+        loc["element_ref"] = ref = on_page["element_key"]
+    elif matches and ref not in {c["element_key"] for c in matches}:
+        # The reference points elsewhere (or nowhere): bind to what the locator matches. A reference the locator does
+        # match is kept, so an unknown current page never rebinds 'Email' to another form's field.
+        loc["element_ref"] = ref = matches[0]["element_key"]
     el = idx.by_key.get(ref) if ref else None
     if "[REDACTED" in str(loc.get("value", "")):
         # Secret redaction hid text from the AI; rebuild the locator from the observed element.

@@ -228,3 +228,43 @@ def test_broken_assertions(shop, scope):
     _, rep = run({"title": "Empty", "steps": [{"action": "goto", "value": "/"}, {"action": "assert_text", "value": "//"}]},
                  shop, scope)
     assert rep.blocking
+
+
+# ---------------- item 13a: checks that could never pass, or expect what discovery saw not happen ----------------
+def test_value_of_a_form_control_is_asserted_as_a_property(shop, scope):
+    spec, _ = run({"title": "Sorting by price", "steps": [
+        {"action": "goto", "value": "/collections/all"},
+        {"action": "assert_attribute", "value": "value=price-ascending",
+         "locator": {"strategy": "role", "role": "combobox", "value": "SORT"}},
+        {"action": "assert_attribute", "value": "href=/cart", "locator": {"strategy": "role", "role": "link", "value": "Catalog"}}]},
+        shop, scope)
+    assert spec["steps"][1]["action"] == "assert_value" and spec["steps"][1]["value"] == "price-ascending"
+    assert spec["steps"][2]["action"] == "assert_attribute"  # a link's href really is an attribute
+
+
+def test_required_message_on_a_field_seen_accepting_empty_is_soft(scope):
+    login = {"page_key": "P-1", "route": "/account/login", "url": BASE + "/account/login", "title": "Login",
+             "visible_text": "Login", "headings": [], "states": [], "status_code": 200, "page_kinds": ["login"],
+             "elements": [{"element_key": "E-1", "element_type": "input", "role": "textbox", "accessible_name": "Email",
+                           "field_name": "customer[email]", "input_type": "email", "form_key": "F-1",
+                           "validation": {"type": "email"}, "visible": True,
+                           "locators": [{"strategy": "role", "role": "textbox", "value": "Email"}]},
+                          {"element_key": "E-2", "element_type": "button", "role": "button", "accessible_name": "Sign in",
+                           "form_key": "F-1", "visible": True, "locators": [{"strategy": "role", "role": "button", "value": "Sign in"}]}],
+             "forms": [{"form_key": "F-1", "validation_observed": [
+                 {"name": "customer[email]", "probes": [{"input": "(empty)", "valid": True, "message": ""}]}]}]}
+    m = {"pages": [login]}
+    spec, rep = validate_test({"title": "Login form requires both fields", "expected_result": "x", "steps": [
+        {"action": "goto", "value": "/account/login"},
+        {"action": "click", "locator": {"strategy": "role", "role": "button", "value": "Sign in"}},
+        {"action": "assert_validation_message", "locator": {"strategy": "role", "role": "textbox", "value": "Email"}}]},
+        m, scope, BASE, indexes=build_index(m))
+    assert spec["steps"][2]["soft"] is True and any("accepted empty" in i for i in rep.inferred_items)
+    # The same field with an invalid value: discovery did see a message for that, so it stays a hard check.
+    spec, _ = validate_test({"title": "Login email format", "expected_result": "x", "steps": [
+        {"action": "goto", "value": "/account/login"},
+        {"action": "fill", "value": "not-an-email", "locator": {"strategy": "role", "role": "textbox", "value": "Email"}},
+        {"action": "click", "locator": {"strategy": "role", "role": "button", "value": "Sign in"}},
+        {"action": "assert_validation_message", "locator": {"strategy": "role", "role": "textbox", "value": "Email"}}]},
+        m, scope, BASE, indexes=build_index(m))
+    assert not spec["steps"][3].get("soft")
