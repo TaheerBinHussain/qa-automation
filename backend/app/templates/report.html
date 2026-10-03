@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8">
-<title>QA Report {{ r.executive_summary.run_id }}</title>
+<title>{{ r.executive_summary.report_title or r.executive_summary.project }} — QA Report {{ r.executive_summary.run_id }}</title>
 <style>
   * { box-sizing: border-box; }
   body { font-family: -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; color: #1c2230; font-size: 10.5px; line-height: 1.5; margin: 0; }
@@ -51,14 +51,15 @@
   .kf .h { font-weight: 700; font-size: 11.5px; }
   .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 16px; }
   .lbl { font-size: 8.5px; text-transform: uppercase; letter-spacing: .05em; color: #5d6678; font-weight: 700; }
-  .card { border: 1px solid #e3e7ef; border-radius: 8px; padding: 10px 12px; margin: 10px 0; page-break-inside: avoid; }
+  .card { border: 1px solid #e3e7ef; border-radius: 8px; padding: 10px 12px; margin: 10px 0; break-inside: auto; }
+  .card-h, .card .grid2 > div, .fix, .aibox, .lbl { break-inside: avoid; } .card-h { break-after: avoid; }
   .card-h { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; border-bottom: 1px solid #edf0f5; padding-bottom: 6px; margin-bottom: 8px; }
   .card-h .t { font-size: 12px; font-weight: 700; }
   ol.steps { margin: 2px 0 0 16px; padding: 0; } ol.steps li { margin: 1px 0; }
   .fail-step { color: #b3261e; font-weight: 700; }
   .fix { background: #eef7f0; border-radius: 6px; padding: 6px 10px; } .fix ul { margin: 2px 0 0 14px; padding: 0; }
   .aibox { border: 1px dashed #b9a6e3; background: #faf8fe; border-radius: 6px; padding: 6px 10px; margin-top: 6px; }
-  .shot { max-width: 100%; max-height: 230px; border: 1px solid #e3e7ef; border-radius: 4px; margin-top: 6px; }
+  .shot { break-inside: avoid; max-width: 100%; max-height: 230px; border: 1px solid #e3e7ef; border-radius: 4px; margin-top: 6px; }
   /* Only short status labels stay on one line; error text always wraps so no column is pushed off the page. */
   td.res, td.st-PASSED, td.st-FAILED, td.st-BLOCKED, td.st-SKIPPED, td.st-ENVIRONMENT { white-space: nowrap; }
   .card, .kf, .aibox, .fix { overflow-wrap: anywhere; }
@@ -74,7 +75,7 @@
   <div class="brand"><span class="logo">QA</span> QA Automation Platform</div>
   <div class="cover-title">
     <div class="kicker">Quality Assurance Report</div>
-    <h1>{{ es.project }}</h1>
+    <h1>{{ es.report_title or es.project }}</h1>
     <div class="cover-meta">
       <div>Application</div><div class="mono" style="font-size:10.5px">{{ es.application_tested }}</div>
       <div>Test run</div><div>{{ es.run_id }} · {{ es.trigger }}{% if es.parent_run %} (re-run of {{ es.parent_run }}){% endif %}</div>
@@ -108,7 +109,7 @@
     <div class="tile"><div class="v">{{ tt.checks_total }}</div><div class="l">Individual checks performed</div></div>
     <div class="tile"><div class="v"><span class="st-PASSED">{{ tt.checks_passed }}</span> / <span class="st-FAILED">{{ tt.checks_failed }}</span></div><div class="l">Checks passed / failed</div></div>
   </div>
-  <div class="cover-foot">Confidential — contains details of the tested application. Generated {{ r.generated_at | dt }} · report schema {{ r.report_schema_version }}.
+  <div class="cover-foot">Confidential — contains details of the tested application. Generated {{ r.generated_at | dt }}{% if not client %} · report schema {{ r.report_schema_version }}{% endif %}.
     Observed results are facts recorded during execution; sections marked <span class="band ai">AI-inferred</span> are interpretations to be verified.</div>
 </div>
 
@@ -116,7 +117,7 @@
 <div class="page">
   <h2>Contents</h2>
   <ul class="toc" style="list-style:none; padding-left:0">
-    {% for sec in r.sections %}<li>{{ sec.heading }}</li>{% endfor %}
+    {% for sec in r.sections if not (client and sec.key == 'audit') %}<li>{{ sec.heading }}</li>{% endfor %}
   </ul>
   <div class="howto" style="margin-top:12px">
     <b>How to read this report.</b> Start with the <b>release verdict</b> and <b>key findings</b> — they are written for everyone.
@@ -132,7 +133,7 @@
     <p><b>{{ ov.verdict.label }}.</b> {{ ov.verdict.reason }}
       We verified <b>{{ r.totals.test_conditions }} test conditions</b> with <b>{{ rs.total }} test cases</b>, which performed
       <b>{{ r.totals.checks_total }} individual checks</b> ({{ r.totals.checks_passed }} passed, {{ r.totals.checks_failed }} failed{% if r.totals.checks_not_run %}, {{ r.totals.checks_not_run }} not reached{% endif %})
-      across {{ ov.areas | length }} quality areas and {{ ov.pages_tested | length }} page address(es).
+      across {{ ov.areas | length }} quality areas on {{ r.pages.tested }} of the {{ r.pages.discovered }} discovered pages.
       Of the {{ hc.total }} test cases, {{ hb.passed }} passed{% if hc.smoke_only_passes %} ({{ hc.smoke_only_passes }} of them only checked that a page loads){% endif %},
       <b>{{ hb.application_defect }} found confirmed application defects</b> ({{ hc.critical_defects }} critical, {{ hc.p0_defects }} in P0 tests),
       {{ hb.needs_review }} need review, {{ hb.test_issue }} failed because of the test itself, {{ hb.blocked }} could not run
@@ -140,13 +141,13 @@
       and {{ hb.skipped }} were skipped{% if r.safety.skipped %} ({{ r.safety.skipped }} by safe mode, which protects the live site: see
       {{ r.sec.coverage }}){% endif %}.
       The overall quality score is <b>{{ qs.score if qs.score is not none else 'n/a' }}/100 (grade {{ qs.grade }})</b>.</p>
-    {% if ov.key_findings %}<p>The most important confirmed defects are:</p>
-    <ol>{% for f in ov.key_findings[:5] %}<li><b>{{ f.headline }}</b> <span class="pill sev-{{ f.severity }}">{{ f.severity }}</span> — {{ f.what_it_means }}</li>{% endfor %}</ol>
+    {% if ov.key_findings %}<p>The {{ ov.key_findings | length }} distinct confirmed cause(s), most severe first:</p>
+    <ol>{% for f in ov.key_findings %}<li><b>{{ f.headline }}</b> <span class="pill sev-{{ f.severity }}">{{ f.severity }}</span> — {{ f.what_it_means }} <span class="muted">({{ f.pages | length }} page(s))</span></li>{% endfor %}</ol>
     {% else %}<p class="ok">✓ No application defects were confirmed in the tested scope.</p>{% endif %}
-    {% if r.ai_usage.budget.reached %}<p class="bad"><b>AI work stopped:</b> {{ r.ai_usage.budget.message }}</p>{% endif %}
-    {% if r.ai_usage.failed_calls %}<p class="warn">{{ r.ai_usage.failed_calls }} AI call(s) failed during this run's analysis or test
+    {% if r.ai_usage.budget.reached and not client %}<p class="bad"><b>AI work stopped:</b> {{ r.ai_usage.budget.message }}</p>{% endif %}
+    {% if r.ai_usage.failed_calls and not client %}<p class="warn">{{ r.ai_usage.failed_calls }} AI call(s) failed during this run's analysis or test
       generation. Nothing fell back silently: affected conclusions are marked “needs review” (see {{ r.sec.audit }}).</p>{% endif %}
-    {% if r.ai_hypotheses.run_assessment %}<div class="aibox">{% if (r.ai_hypotheses.run_assessment_source or {}).provider == 'rules' %}<span class="band fact">Rule-based</span>{% else %}<span class="band ai">AI-inferred</span>{% endif %} {{ r.ai_hypotheses.run_assessment }}</div>{% endif %}
+    {% if ov.assessment %}<div class="aibox"><span class="band fact">Rule-based</span> {{ ov.assessment }}</div>{% endif %}
     {% set nz = r.noise %}{% if nz and nz.total %}
     <h3>Background noise (recorded, not counted)</h3>
     <p class="muted">{{ nz.tests_with_noise }} of {{ nz.tests }} test cases saw {{ nz.total }} failed requests or console messages that do not
@@ -185,7 +186,7 @@
     <h3>{{ c.condition }} — test cases that did not pass</h3>
     <table><tr><th>Test case</th><th>Result</th><th>Checks</th><th>Failed checks</th></tr>
     {% for tc in c.cases %}<tr><td><span class="mono">{{ tc.test_id }}</span> {{ tc.title }}</td><td class="b-{{ tc.bucket }}">{{ tc.bucket | replace('_', ' ') }}</td>
-      <td>{{ tc.checks_passed }}/{{ tc.checks_total }} passed</td><td>{% for f in tc.failed_checks %}<div class="bad">✕ {{ f }}</div>{% else %}<span class="muted">—</span>{% endfor %}</td></tr>{% endfor %}</table>
+      <td>{% if tc.bucket == 'skipped' %}<span class="muted">not run</span>{% else %}{{ tc.checks_passed }}/{{ tc.checks_total }} passed{% endif %}</td><td>{% for f in tc.failed_checks %}<div class="bad">✕ {{ f }}</div>{% else %}<span class="muted">—</span>{% endfor %}</td></tr>{% endfor %}</table>
   {% endfor %}
 </div>
 
@@ -196,22 +197,22 @@
     Severity follows the test's priority (P0 Critical, P1 High, P2 Medium, P3 Low), one step higher for a confirmed security finding.</p>
   {% for f in ov.key_findings %}
   <div class="kf {{ f.severity }}">
-    <div class="h">{{ loop.index }}. {{ f.headline }} <span class="pill sev-{{ f.severity }}">{{ f.severity }}</span> <span class="muted small">· {{ f.area }}</span>
+    <div class="h">{{ loop.index }}. {{ f.headline }} <span class="pill sev-{{ f.severity }}">{{ f.severity }}</span> <span class="muted small">· {{ f.area }}{% if f.rule %} · {{ f.rule }}{% endif %}</span>
       {% if f.security_finding %}<span class="pill sev-Critical">security</span>{% endif %}</div>
     <div class="grid2" style="margin-top:4px">
       <div><div class="lbl">What this means</div>{{ f.what_it_means }}</div>
-      <div><div class="lbl">What happened</div>{{ f.what_happened }}</div>
-      <div><div class="lbl">Where</div><span class="mono">{{ f.where }}</span> · tests {{ f.tests | join(', ') }}</div>
-      <div><div class="lbl">How to fix</div>{% if f.how_to_fix %}{{ f.how_to_fix[0] }}{% else %}See detailed findings.{% endif %}</div>
+      <div><div class="lbl">What we found</div>{{ f.what_happened }}</div>
+      <div><div class="lbl">How to fix</div>{% if f.how_to_fix %}<ul style="margin:0 0 0 14px; padding:0">{% for t in f.how_to_fix %}<li>{{ t }}</li>{% endfor %}</ul>{% else %}See detailed findings.{% endif %}</div>
+      <div><div class="lbl">Affected pages ({{ f.pages | length }})</div>{% for pg in f.pages %}<div class="mono">{{ pg }}</div>{% endfor %}
+        <div class="muted small">Test cases: {{ f.tests | join(', ') }}</div></div>
       {% if f.evidence %}<div><div class="lbl">Evidence</div>{{ f.evidence | join(' · ') }}</div>{% endif %}
-      {% if f.failed_checks %}<div><div class="lbl">Failed checks</div>{% for c in f.failed_checks %}<div>✕ {{ c }}</div>{% endfor %}</div>{% endif %}
     </div>
   </div>
   {% else %}<p class="ok">✓ No application defects were confirmed in the tested scope.</p>{% endfor %}
 </div>
 
 <!-- ================================================================ REVIEW / TEST ISSUES / NOT RUN -->
-<div class="page">
+<div style="margin-top:22px">
   <h2>{{ r.sec.review }} <span class="band fact">Observed</span></h2>
   <p class="muted">None of these count against the site or its score. They are listed so a person can close them.</p>
   <h3>Needs review ({{ ov.needs_review | length }})</h3>
@@ -225,12 +226,12 @@
   {% else %}<p class="muted">None.</p>{% endif %}
   <h3>Could not run, prevented by the environment or skipped by safe mode ({{ ov.not_evaluated | length }})</h3>
   {% if ov.not_evaluated %}<table><tr><th style="width:24%">Test case</th><th style="width:16%">Outcome</th><th>Reason</th></tr>
-  {% for m in ov.not_evaluated %}<tr><td><span class="mono">{{ m.test_id }}</span> {{ m.title }}</td><td class="b-{{ m.bucket }}">{{ m.bucket | replace('_', ' ') }}</td><td class="small">{{ m.reason }}</td></tr>{% endfor %}</table>
+  {% for m in ov.not_evaluated %}<tr><td><span class="mono">{{ m.test_id }}</span> {{ m.title }}</td><td class="b-{{ m.bucket }}">{{ 'not run' if m.bucket == 'skipped' else m.bucket | replace('_', ' ') }}</td><td class="small">{{ m.reason | plain if client else m.reason }}</td></tr>{% endfor %}</table>
   {% else %}<p class="muted">None.</p>{% endif %}
 </div>
 
 <!-- ================================================================ DETAILED FINDINGS -->
-<div class="page">
+<div style="margin-top:22px">
   <h2>{{ r.sec.details }} <span class="band fact">Observed</span></h2>
   <p class="muted">Confirmed defects and results that need review, with reproduction steps and evidence. Log lines are printed once,
     in {{ r.sec.logs }}, and referenced here by their id.</p>
@@ -243,7 +244,7 @@
     <div class="grid2">
       <div><div class="lbl">Test condition</div><b>{{ f.test_condition }}</b></div>
       <div><div class="lbl">Checks in this test case</div>{{ f.checks_total }} performed · <span class="ok">{{ f.checks_passed }} passed</span> · <span class="bad">{{ f.checks_failed }} failed</span>{% if f.checks_not_run %} · {{ f.checks_not_run }} not reached{% endif %}</div>
-      <div><div class="lbl">Area · priority · version</div>{{ f.area }} · {{ f.priority }} · v{{ f.test_version }} ({{ f.origin | replace('_', ' ') }})</div>
+      <div><div class="lbl">Area · priority{% if not client %} · version{% endif %}</div>{{ f.area }} · {{ f.priority }}{% if not client %} · v{{ f.test_version }} ({{ f.origin | replace('_', ' ') }}){% endif %}</div>
       <div><div class="lbl">Page</div><span class="mono">{{ f.url or f.target_url }}</span></div>
       <div><div class="lbl">What we tested</div>{{ f.what_we_tested }}</div>
       <div><div class="lbl">Why it matters</div>{{ f.why_it_matters or '—' }}</div>
@@ -283,14 +284,14 @@
     <div class="small muted" style="margin-top:4px">Evidence: {% for e in f.evidence %}{{ e.kind | replace('_', ' ') }}{% if e.step %} (step {{ e.step }}){% endif %}{% if not loop.last %}, {% endif %}{% else %}none{% endfor %}{% if f.evidence_unavailable_reason %} — {{ f.evidence_unavailable_reason }}{% endif %} · attempts: {{ f.attempts }}</div>
     {% if f.ai %}<div class="aibox">{% if f.ai.rule_based %}<span class="band fact">Rule-based on observed evidence</span>{% else %}<span class="band ai">AI-inferred</span>{% endif %} <b>{{ f.ai.classification | replace('_', ' ') }}</b> · confidence {{ (f.ai.confidence * 100) | round | int }}%{% if f.ai.uncertain %} · needs review{% endif %}<br>{{ f.ai.hypothesis }}
       {% if f.ai.evidence %}<div class="small" style="margin-top:3px"><b>Evidence:</b> {{ f.ai.evidence | join(' · ') }}</div>{% endif %}
-      <span class="muted small">({{ f.ai.provider }} / {{ f.ai.model }}{% if f.ai.ai_status and not f.ai.rule_based %}{% elif f.ai.ai_status %}; AI: {{ f.ai.ai_status }}{% endif %})</span></div>{% endif %}
+      {% if not client %}<span class="muted small">({{ f.ai.provider }} / {{ f.ai.model }}{% if f.ai.ai_status and not f.ai.rule_based %}{% elif f.ai.ai_status %}; AI: {{ f.ai.ai_status }}{% endif %})</span>{% endif %}</div>{% endif %}
   </div>
   {% else %}<p class="ok">✓ No confirmed defects and nothing to review.</p>{% endfor %}
 </div>
 
 <!-- ================================================================ 5 QUALITY METRICS -->
 {% set qm = r.quality_metrics %}
-<div class="page">
+<div style="margin-top:22px">
   <h2>{{ r.sec.metrics }} <span class="band fact">Observed</span></h2>
   <h3>Accessibility (WCAG 2.1 A/AA, axe-core)</h3>
   {% for p in qm.accessibility %}
@@ -346,8 +347,8 @@
     {% for rc in r.ai_hypotheses.root_cause_analysis %}
     <div class="aibox">{% if rc.rule_based %}<span class="band fact">Rule-based</span>{% else %}<span class="band ai">AI-inferred</span>{% endif %}
       <b>{{ rc.tests | join(', ') }}</b> · {{ rc.bucket | replace('_', ' ') }} ({{ rc.classification | replace('_', ' ') }}) · confidence {{ (rc.confidence * 100) | round | int }}%{% if rc.uncertain %} · <em>needs review</em>{% endif %}
-      <div>{{ rc.hypothesis }}</div>{% if rc.evidence_refs %}<div class="mono">Evidence: {{ rc.evidence_refs | join('; ') }}</div>{% endif %}
-      <div class="muted small">{{ rc.source.provider }} / {{ rc.source.model }} · prompt {{ rc.source.prompt_version }}</div></div>
+      <div>{{ rc.hypothesis }}</div>{% if rc.evidence_refs %}<div class="small">Evidence: {{ rc.evidence_refs | join('; ') }}</div>{% endif %}
+      {% if not client %}<div class="muted small">{{ rc.source.provider }} / {{ rc.source.model }} · prompt {{ rc.source.prompt_version }}</div>{% endif %}</div>
     {% else %}<p class="muted">No failures to analyse.</p>{% endfor %}
     {% if r.ai_hypotheses.failure_clusters %}<h3>Failures sharing a likely common cause</h3>
     <table><tr><th>Group</th><th>Tests</th><th>Common cause</th></tr>{% for c in r.ai_hypotheses.failure_clusters %}<tr><td>{{ c.title }}</td><td>{{ c.test_ids | join(', ') }}</td><td>{{ c.common_root_cause }}</td></tr>{% endfor %}</table>{% endif %}
@@ -359,22 +360,29 @@
     <p class="muted">Site fixes are listed only for confirmed application defects, each backed by evidence from its own check.
       Problems in the tests themselves are listed separately: they need test changes, not site changes.</p>
     <div class="grid2">
-      <div><h3>For developers</h3><table><tr><th>Priority</th><th>Action</th></tr>{% for x in r.recommendations.developer %}<tr><td>{{ x.priority }}</td><td>{{ x.title }}{% if x.tests %}<div class="muted small">{{ x.tests | join(', ') }}</div>{% endif %}</td></tr>{% else %}<tr><td colspan="2">None</td></tr>{% endfor %}</table></div>
+      <div style="grid-column: 1 / -1"><h3>For developers</h3><table><tr><th style="width:12%">Priority</th><th>Action</th><th style="width:38%">Affected pages</th></tr>{% for x in r.recommendations.developer %}<tr><td>{{ x.priority }}</td><td>{{ x.title }}{% if x.detail %}<div class="muted small">{{ x.detail }}</div>{% endif %}</td><td class="small">{% for pg in x.pages or [] %}<div class="mono">{{ pg }}</div>{% else %}{{ x.tests | join(', ') }}{% endfor %}</td></tr>{% else %}<tr><td colspan="3">None</td></tr>{% endfor %}</table></div>
       <div><h3>For QA</h3><table><tr><th>Priority</th><th>Action</th></tr>{% for x in r.recommendations.qa %}<tr><td>{{ x.priority }}</td><td>{{ x.title }}{% if x.tests %}<div class="muted small">{{ x.tests | join(', ') }}</div>{% endif %}</td></tr>{% else %}<tr><td colspan="2">None</td></tr>{% endfor %}</table></div>
     </div>
-    <h3>Fix the tests</h3>
-    <table><tr><th>Priority</th><th>Action</th></tr>{% for x in r.recommendations.test %}<tr><td>{{ x.priority }}</td><td>{{ x.title }}{% if x.tests %}<div class="muted small">{{ x.tests | join(', ') }}</div>{% endif %}</td></tr>{% else %}<tr><td colspan="2">None</td></tr>{% endfor %}</table>
+    {% if not client %}<h3>Fix the tests</h3>
+    <table><tr><th>Priority</th><th>Action</th></tr>{% for x in r.recommendations.test %}<tr><td>{{ x.priority }}</td><td>{{ x.title }}{% if x.tests %}<div class="muted small">{{ x.tests | join(', ') }}</div>{% endif %}</td></tr>{% else %}<tr><td colspan="2">None</td></tr>{% endfor %}</table>{% endif %}
   </section>
 
   <!-- ============================================================== 9 -->
   <section>
     <h2>{{ r.sec.regression }} <span class="band fact">Observed</span></h2>
     {% set rh = r.regression_history %}
+    <p class="muted small">Outcomes are counted exactly as in the rest of this report: only confirmed defects count as failures.</p>
+    {% if client %}
+    <p class="muted">This report covers one test run; later runs will be compared with it.</p>
+    {% set trend = rh.trend | selectattr('is_current') | list %}
+    {% else %}
     {% if rh.comparison %}<p>Compared with <b>{{ rh.previous_run }}</b>: {% for k, v in rh.comparison.summary.items() %}{{ k | replace('_', ' ') }} {{ v }}{% if not loop.last %} · {% endif %}{% endfor %}.</p>
-      <p class="small muted">“Passed after failure” is evidence that behaviour changed in this run — not proof that a defect is fixed.</p>
+      <p class="small muted">“Passed after defect” is evidence that behaviour changed in this run — not proof that a defect is fixed.</p>
     {% else %}<p class="muted">This is the first completed run for the project — later runs will be compared with it.</p>{% endif %}
-    <table><tr><th>Run</th><th>Status</th><th>Total</th><th>Passed</th><th>Failed</th><th>Blocked</th><th>Skipped</th></tr>
-    {% for t in rh.trend %}<tr><td>{{ t.run_key }}</td><td>{{ t.status }}</td><td>{{ t.total }}</td><td>{{ t.passed }}</td><td>{{ t.failed }}</td><td>{{ t.blocked }}</td><td>{{ t.skipped }}</td></tr>{% endfor %}</table>
+    {% set trend = rh.trend %}
+    {% endif %}
+    <table><tr><th>Run</th><th>Status</th><th>Total</th><th>Passed</th><th>Confirmed defects</th><th>Needs review</th><th>Test issues</th><th>Not run</th></tr>
+    {% for t in trend %}<tr><td>{{ t.run_key }}{% if t.is_current %} <span class="muted small">(this report)</span>{% endif %}</td><td>{{ t.status }}</td><td>{{ t.total }}</td><td>{{ t.passed }}</td><td>{{ t.defects }}</td><td>{{ t.needs_review }}</td><td>{{ t.test_issues }}</td><td>{{ t.not_run }}</td></tr>{% endfor %}</table>
   </section>
 </div>
 
@@ -382,9 +390,9 @@
 <div class="page">
   <h2>{{ r.sec.inventory }} <span class="band fact">Observed</span></h2>
   <table><tr><th style="width:8%">ID</th><th style="width:26%">Test case</th><th style="width:18%">Test condition</th><th style="width:5%">Prio</th><th style="width:6%">Checks</th><th style="width:15%">Outcome</th><th style="width:8%">Severity</th><th style="width:8%">Origin</th><th style="width:6%">Time</th></tr>
-  {% for t in r.test_inventory %}<tr><td class="mono">{{ t.test_id }}</td><td>{{ t.title }}{% if t.smoke_only %} <span class="muted small">(load-only)</span>{% endif %}</td><td class="small">{{ t.test_condition }}</td><td>{{ t.priority }}</td><td>{{ t.checks }}</td>
+  {% for t in r.test_inventory %}<tr><td class="mono">{{ t.test_id }}</td><td>{{ t.title }}{% if t.smoke_only %} <span class="muted small">(load-only)</span>{% endif %}</td><td class="small">{{ t.test_condition }}</td><td>{{ t.priority }}</td><td>{% if t.bucket == 'skipped' %}<span class="muted">not run</span>{% else %}{{ t.checks }}{% endif %}</td>
     <td class="b-{{ t.bucket }}">{{ t.bucket | replace('_', ' ') }}</td>
-    <td>{% if t.severity %}<span class="pill sev-{{ t.severity }}">{{ t.severity }}</span>{% endif %}</td><td>{{ t.origin | replace('_', ' ') }}</td><td>{{ (t.duration_ms / 1000) | round(1) }} s</td></tr>{% endfor %}</table>
+    <td>{% if t.severity %}<span class="pill sev-{{ t.severity }}">{{ t.severity }}</span>{% endif %}</td><td>{{ t.origin | origin_label }}</td><td>{{ (t.duration_ms / 1000) | round(1) }} s</td></tr>{% endfor %}</table>
 
 </div>
 <div class="page">
@@ -395,9 +403,9 @@
   <div class="card" style="margin:6px 0">
     <div class="card-h"><div class="t">{{ t.test_id }} — {{ t.title }}</div>
       <div><span class="b-{{ t.bucket }}">{{ t.bucket | replace('_', ' ') }}</span>
-        · {{ t.checks_passed }}/{{ t.checks_total }} checks passed{% if t.severity %} <span class="pill sev-{{ t.severity }}">{{ t.severity }}</span>{% endif %}</div></div>
+        · {% if t.bucket == 'skipped' %}not run{% else %}{{ t.checks_passed }}/{{ t.checks_total }} checks passed{% endif %}{% if t.severity %} <span class="pill sev-{{ t.severity }}">{{ t.severity }}</span>{% endif %}</div></div>
     <div class="grid2 small">
-      <div><span class="lbl">Test condition</span> {{ t.test_condition }}</div><div><span class="lbl">Priority</span> {{ t.priority }} · {{ t.origin | replace('_', ' ') }} · {{ (t.duration_ms / 1000) | round(1) }} s</div>
+      <div><span class="lbl">Test condition</span> {{ t.test_condition }}</div><div><span class="lbl">Priority</span> {{ t.priority }} · {{ t.origin | origin_label }} · {{ (t.duration_ms / 1000) | round(1) }} s</div>
       {% if t.test_data %}<div><span class="lbl">Input / test data</span> <span class="mono">{% for k, v in t.test_data.items() %}{{ k }}={{ v }}{% if not loop.last %}; {% endif %}{% endfor %}</span></div>{% endif %}
       <div><span class="lbl">Expected result</span> {{ t.expected }}</div>
     </div>
@@ -431,15 +439,18 @@
         data creation {{ 'allowed' if sf.allow_data_creation else 'off' }}; test email {{ 'configured' if sf.test_email_configured else 'not configured' }}{% else %} · safe mode off{% endif %}</td></tr>{% endif %}
       <tr><td>Started / finished</td><td>{{ es.started_at | dt }} → {{ es.finished_at | dt }}</td></tr>
       <tr><td>Evidence stored</td><td>{{ r.artifacts | length }} artifact(s) — screenshots, traces, console/network logs, DOM snapshots</td></tr>
-      <tr><td>Retried attempts</td><td>{{ rs.retried_attempts }} (original attempts are preserved)</td></tr>
+      <tr><td>Retried attempts</td><td>{% if rs.retried_attempts %}{{ rs.retried_attempts }} (original attempts are preserved){% else %}None{% endif %}</td></tr>
     </table>
   </section>
   <section>
     <h2>{{ r.sec.glossary }}</h2>
     <table>{% for term, meaning in r.glossary %}<tr><td style="width:22%"><b>{{ term }}</b></td><td>{{ meaning }}</td></tr>{% endfor %}</table>
   </section>
-  <section>
+  {% if not client %}<section>
     <h2>{{ r.sec.audit }}</h2>
+    {% if r.ai_hypotheses.run_assessment %}<h3>AI run summary (stored at analysis time)</h3>
+    <div class="aibox">{% if (r.ai_hypotheses.run_assessment_source or {}).provider == 'rules' %}<span class="band fact">Rule-based</span>{% else %}<span class="band ai">AI-inferred</span>{% endif %} {{ r.ai_hypotheses.run_assessment }}</div>
+    <p class="muted small">The executive summary uses the rule-based assessment, worded from the measured severities.</p>{% endif %}
     {% set au = r.ai_usage %}
     <h3>AI usage</h3>
     {% if au.budget.limit_usd is not none %}<p>AI spend limit: <b>${{ '%.2f' | format(au.budget.limit_usd) }} per run</b>{% if au.budget.reached %} —
@@ -460,6 +471,6 @@
     {% for t in r.ai_audit.tests %}<tr><td class="mono">{{ t.test_id }}</td><td>{{ t.version }}</td><td>{{ t.origin | replace('_', ' ') }}</td>
       <td class="small">{% if t.generator %}{{ t.generator.provider }}/{{ t.generator.model }} · {{ t.generator.prompt_version }}{% endif %}</td>
       <td>{{ (t.confidence * 100) | round | int }}%</td><td>{{ t.inferred_items | length }}</td><td class="small">{{ t.approval_mode }} · {{ t.approved_at | dt }}</td></tr>{% endfor %}</table>
-  </section>
+  </section>{% endif %}
 </div>
 </body></html>

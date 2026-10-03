@@ -9,6 +9,8 @@ from collections import Counter, defaultdict
 from typing import Any
 from urllib.parse import urlparse
 
+from app.services.reports.summary import clip
+
 PRIORITY_WEIGHT = {"P0": 4, "P1": 3, "P2": 2, "P3": 1}
 SEVERITY_PENALTY = {"Critical": 12, "High": 6, "Medium": 3, "Low": 1}
 
@@ -156,9 +158,8 @@ def fix_guidance(details: dict | None, category: str, error_type: str) -> list[s
     t = d.get("type")
     tips: list[str] = []
     if t == "accessibility":
-        for v in d.get("violations", [])[:5]:
-            tips.append(f"{v['help']} — {v['count']} element(s), e.g. `{(v.get('samples') or [{}])[0].get('target', '')}` "
-                        f"({', '.join(v.get('tags', [])[:2])}). Guide: {v.get('helpUrl', '')}")
+        for v in d.get("violations", [])[:6]:
+            tips.append(axe_rule(v)[2])
     elif t == "performance":
         m = d.get("metrics", {})
         if (m.get("document_kb") or 0) > 500:
@@ -189,7 +190,9 @@ def fix_guidance(details: dict | None, category: str, error_type: str) -> list[s
             tips.append("Static hosts that cannot set headers (e.g. GitHub Pages) need a CDN/proxy such as Cloudflare to add them.")
     elif t == "seo":
         for i in d.get("required_issues", []) + d.get("recommendations", [])[:3]:
-            tips.append(f"{i} — add it in the page <head>.")
+            tip = seo_fix(i)
+            if tip not in tips:
+                tips.append(tip)
     elif t == "links":
         for b in d.get("broken", [])[:5]:
             tips.append(f"Fix or remove the broken link {b['href']} (status {b['status']}).")
@@ -213,6 +216,98 @@ def fix_guidance(details: dict | None, category: str, error_type: str) -> list[s
                 "Timeout": ["Investigate slow responses at this step; re-run to rule out a transient network issue."],
                 "Environment": ["Verify the environment is reachable and healthy, then re-run."]}.get(error_type, [])
     return tips[:6]
+
+
+# Where each SEO item lives: most metadata is in <head>, but the <h1> is visible page content in <body>.
+SEO_FIXES: list[tuple[str, str, str]] = [
+    # (issue prefix, fix, why it matters)
+    ("No <h1> heading", "Add one visible <h1> heading in the page body, usually the page's main title.",
+     "The main heading tells search engines and screen-reader users what the page is about; without it the page is "
+     "slightly harder to understand and rank."),
+    ("<h1> headings", "Keep a single <h1> in the page body and use <h2>–<h6> for the other headings.",
+     "Several top-level headings blur what the page is mainly about."),
+    ("Missing <title>", "Add a <title> element inside the page <head>.",
+     "The title is the clickable text in search results and the browser tab."),
+    ("Title length", "Make the <title> (in the page <head>) 10–70 characters long.",
+     "Titles outside this range are cut off or uninformative in search results."),
+    ("Missing meta description", "Add a <meta name=\"description\"> tag inside the page <head>.",
+     "Search engines show the description under the title; without it they pick text from the page."),
+    ("Meta description length", "Make the meta description (in the page <head>) 50–160 characters long.",
+     "Descriptions outside this range are cut off or too thin in search results."),
+    ("Missing responsive viewport", "Add <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"> inside the <head>.",
+     "Without it phones show the desktop layout zoomed out."),
+    ("Missing lang attribute", "Add a lang attribute to the <html> element, e.g. <html lang=\"en\">.",
+     "Screen readers and search engines use it to pick the language."),
+    ("Page is marked noindex", "Remove the robots noindex meta tag from the <head> if the page should appear in search.",
+     "The page is excluded from search results."),
+    ("No favicon", "Declare a favicon with <link rel=\"icon\"> inside the <head>.", "Browser tabs and bookmarks show a blank icon."),
+    ("image(s) without alt", "Add an alt attribute to each content image (alt=\"\" for decorative ones).",
+     "Search engines and screen-reader users cannot tell what the images show."),
+    ("Missing ", "Add the missing tag inside the page <head>.", "Link previews and search results have less information."),
+]
+
+
+def _seo_entry(issue: str) -> tuple[str, str]:
+    for prefix, fix, why in SEO_FIXES:
+        if prefix in issue:
+            return fix, why
+    return f"{issue}: correct it in the page markup.", "Search engines get less information about the page."
+
+
+def seo_fix(issue: str) -> str:
+    return _seo_entry(issue)[0]
+
+
+# Plain impact and fix per axe-core rule (item 5: say what each rule means for people, not a blanket claim).
+AXE_RULES: dict[str, tuple[str, str, str]] = {
+    # rule id: (headline, impact, fix with {sample})
+    "color-contrast": ("Low-contrast text",
+                       "Text with too little contrast is hard to read for people with low vision and on bright screens "
+                       "(WCAG 1.4.3).",
+                       "Raise the contrast between text and background to at least 4.5:1 (3:1 for large text) for `{sample}`."),
+    "link-name": ("A link has no readable name",
+                  "Screen-reader users hear a link without a name and cannot tell where it leads (WCAG 2.4.4).",
+                  "Give the link visible text or an aria-label describing its destination: `{sample}`."),
+    "aria-valid-attr-value": ("An ARIA attribute has an invalid value",
+                              "Screen readers may announce the control's state or target incorrectly (WCAG 4.1.2).",
+                              "Correct the ARIA attribute value on `{sample}` (e.g. aria-controls must name an existing id; "
+                              "aria-expanded must be \"true\" or \"false\")."),
+    "list": ("Navigation list structure is invalid",
+             "Screen readers announce the menu's items and their count incorrectly (WCAG 1.3.1).",
+             "Wrap the list items of `{sample}` in a <ul> or <ol>, with no other elements directly inside the list."),
+    "listitem": ("List items outside a list",
+                 "Screen readers announce the menu's items and their count incorrectly (WCAG 1.3.1).",
+                 "Place `{sample}` inside a <ul> or <ol>."),
+    "image-alt": ("An image has no text alternative",
+                  "Screen-reader users get no description of the image (WCAG 1.1.1).",
+                  "Add an alt attribute describing `{sample}` (alt=\"\" if it is purely decorative)."),
+    "label": ("A form field has no label",
+              "Screen-reader users cannot tell what to enter in the field (WCAG 1.3.1, 4.1.2).",
+              "Associate a visible <label> (or aria-label) with `{sample}`."),
+    "button-name": ("A button has no readable name",
+                    "Screen-reader users hear only \"button\" and cannot tell what it does (WCAG 4.1.2).",
+                    "Give `{sample}` visible text or an aria-label."),
+    "html-has-lang": ("The page language is not declared",
+                      "Screen readers may read the page with the wrong pronunciation (WCAG 3.1.1).",
+                      "Add lang=\"en\" (or the right language) to the <html> element."),
+    "document-title": ("The page has no title", "Screen-reader users cannot identify the page or tab (WCAG 2.4.2).",
+                       "Add a descriptive <title> inside the page <head>."),
+    "frame-title": ("An embedded frame has no title", "Screen-reader users cannot tell what the embedded content is (WCAG 4.1.2).",
+                    "Add a title attribute to `{sample}`."),
+    "aria-hidden-focus": ("Hidden content can still receive keyboard focus",
+                          "Keyboard and screen-reader users land on controls they cannot see or hear (WCAG 4.1.2).",
+                          "Remove focusable elements from `{sample}` or remove aria-hidden."),
+}
+
+
+def axe_rule(v: dict) -> tuple[str, str, str]:
+    """(headline, impact, fix) for one axe-core violation."""
+    sample = ((v.get("samples") or [{}])[0] or {}).get("target", "")
+    head, impact, fix = AXE_RULES.get(v.get("id", ""), (
+        v.get("help") or v.get("id", "Accessibility rule"),
+        f"{v.get('help') or v.get('id')} ({v.get('impact') or 'unknown'} impact according to axe-core).",
+        f"{v.get('help') or v.get('id')}: see {v.get('helpUrl', 'the axe-core rule description')} (example `{{sample}}`)."))
+    return head, impact, fix.format(sample=sample) if "{sample}" in fix else fix
 
 
 def plain_headline(f: dict) -> str:
@@ -302,40 +397,18 @@ def build_insights(results: list[dict], *, counts: dict | None = None, pages_dis
                       "needs_review": sum(1 for r in rs if r["bucket"] == NEEDS_REVIEW),
                       "not_evaluated": sum(1 for r in rs if r["bucket"] in (TEST_ISSUE, BLOCKED, ENVIRONMENT)),
                       "worst_severity": worst, "status": status, "tested": tested, "not_tested": not_tested})
-    # Key findings: confirmed defects only, one per cluster (same cause, one conclusion), most severe first.
+    # Key findings: one per distinct cause (the same unit the score and the cover count), most severe first. Each
+    # lists every page and test that shows it, its own impact and its own fix (items 5-8).
     order = {"Critical": 0, "High": 1, "Medium": 2, "Low": 3, "": 4}
-    groups: dict[str, list[dict]] = defaultdict(list)
-    for r in rows:
-        if r["bucket"] == DEFECT:
-            audit_type = (r.get("audit") or {}).get("type")
-            # One finding per audit type (the same header problems on eight pages), otherwise one per analysis cluster.
-            groups[f"audit|{audit_type}" if audit_type else
-                   (r.get("ai") or {}).get("cluster_key") or r.get("signature") or r["test_id"]].append(r)
-    findings = []
-    for rs in groups.values():
-        rs.sort(key=lambda r: order.get(r["severity"], 4))
-        head = rs[0]
-        ai = head.get("ai") or {}
-        findings.append({
-            "headline": plain_headline(head), "severity": head["severity"],
-            "area": dict((a[0], a[1]) for a in AREAS).get(area_of(head["category"]), ""),
-            "tests": [r["test_id"] for r in rs], "where": head.get("url") or head.get("target_url", ""),
-            "test_condition": head.get("test_condition", ""),
-            "failed_checks": [f"{r['test_id']}: {f['check']}" for r in rs for f in r.get("check_failures", [])][:8],
-            "what_it_means": head.get("risk") or PLAIN_ERROR.get(head["error_type"], ""),
-            "what_happened": ai.get("hypothesis") or head.get("error_message", "")[:300],
-            "evidence": ai.get("evidence", [])[:3],
-            "how_to_fix": (ai.get("developer_actions") or fix_guidance(head.get("audit"), head["category"], head["error_type"]))[:3],
-            "security_finding": bool(ai.get("security_finding")),
-        })
-    findings.sort(key=lambda f: order.get(f["severity"], 4))
+    findings = cause_findings(rows)
+    findings.sort(key=lambda f: (order.get(f["severity"], 4), -len(f["pages"]), f["headline"]))
 
     def _why(r: dict) -> str:
         ai = r.get("ai") or {}
-        return (ai.get("hypothesis") or r.get("error_message", ""))[:240]
+        return clip(ai.get("hypothesis") or r.get("error_message", ""), 400)
 
     def _action(r: dict) -> str:
-        return ((r.get("ai") or {}).get("test_actions") or [""])[0][:240]
+        return clip(((r.get("ai") or {}).get("test_actions") or [""])[0], 400)
 
     review = [{"test_id": r["test_id"], "title": r["title"], "why": _why(r), "action": _action(r),
                "evidence": (r.get("ai") or {}).get("evidence", [])[:2]} for r in rows if r["bucket"] == NEEDS_REVIEW]
@@ -343,8 +416,117 @@ def build_insights(results: list[dict], *, counts: dict | None = None, pages_dis
                     "origin": r.get("origin", "")} for r in rows if r["bucket"] == TEST_ISSUE]
     not_evaluated = [{"test_id": r["test_id"], "title": r["title"], "bucket": r["bucket"], "reason": _why(r)}
                      for r in rows if r["bucket"] in (BLOCKED, ENVIRONMENT, SKIPPED)]
-    return {"score": score, "verdict": v, "areas": areas, "key_findings": findings[:15], "needs_review": review,
-            "test_maintenance": maintenance, "not_evaluated": not_evaluated, "plain_error_types": PLAIN_ERROR}
+    return {"score": score, "verdict": v, "areas": areas, "key_findings": findings, "needs_review": review,
+            "test_maintenance": maintenance, "not_evaluated": not_evaluated, "plain_error_types": PLAIN_ERROR,
+            "assessment": run_assessment(hc, findings, score)}
+
+
+def _page(r: dict) -> str:
+    return r.get("url") or r.get("target_url") or ""
+
+
+def cause_findings(rows: list[dict]) -> list[dict]:
+    """One finding per distinct defect cause (see summary.defect_causes), with all affected pages and tests."""
+    from app.services.reports.summary import defect_causes, distinct_causes
+
+    causes = distinct_causes(rows)
+    by_key: dict[str, dict] = {}
+    for r in rows:
+        audit = r.get("audit") or {}
+        for key, label in defect_causes(r):
+            f = by_key.get(key)
+            if f is None:
+                f = by_key[key] = _new_finding(key, label, r, audit, causes[key]["severity"])
+            if r["test_id"] not in f["tests"]:
+                f["tests"].append(r["test_id"])
+            page = _page(r)
+            if page and page not in f["pages"]:
+                f["pages"].append(page)
+            v = next((v for v in audit.get("violations", []) if key.startswith(f"a11y|{v.get('id')}|")), None)
+            if v is not None:
+                f["elements_max"] = max(f.get("elements_max", 0), v.get("count") or 0)
+            f["failed_checks"] += [f"{r['test_id']}: {c['check']}" for c in r.get("check_failures", [])
+                                   if f"{r['test_id']}: {c['check']}" not in f["failed_checks"]]
+    out = list(by_key.values())
+    for f in out:
+        f["where"] = f["pages"][0] if f["pages"] else ""
+        f["failed_checks"] = f["failed_checks"][:12]
+        if f.get("elements_max"):
+            f["what_happened"] = (f"Found on {len(f['pages'])} page(s), up to {f['elements_max']} element(s) per page "
+                                  f"(e.g. `{f['sample']}`).")
+    return out
+
+
+def _new_finding(key: str, label: str, r: dict, audit: dict, severity: str) -> dict:
+    t = audit.get("type")
+    base = {"key": key, "severity": severity, "tests": [], "pages": [], "failed_checks": [], "sample": "", "rule": "",
+            "area": dict((a[0], a[1]) for a in AREAS).get(area_of(r["category"]), ""), "security_finding": False,
+            "test_condition": r.get("test_condition", ""), "evidence": []}
+    if t == "accessibility":
+        v = next((v for v in audit.get("violations", []) if key.startswith(f"a11y|{v.get('id')}|")), {})
+        head, impact, fix = axe_rule(v)
+        sample = ((v.get("samples") or [{}])[0] or {}).get("target", "")
+        return {**base, "headline": head, "rule": f"axe-core rule {v.get('id', '')} ({', '.join(v.get('tags', [])[:3])})",
+                "what_it_means": impact, "what_happened": "", "how_to_fix": [fix] + ([f"Rule guide: {v['helpUrl']}"]
+                                                                                    if v.get("helpUrl") else []),
+                "sample": sample, "guide": v.get("helpUrl", "")}
+    if t == "seo":
+        fix, why = _seo_entry(label)
+        return {**base, "headline": label.replace("No <h1> heading", "Page has no <h1> heading"), "rule": "SEO audit",
+                "what_it_means": why, "what_happened": f"The SEO audit reported: {label}.", "how_to_fix": [fix]}
+    if t in ("performance", "security", "links", "images", "layout"):
+        return {**base, "headline": f"{plain_headline({'audit': audit, 'error_type': r['error_type'], 'title': r['title']})}: {label}",
+                "rule": f"{t} audit", "what_it_means": r.get("risk") or PLAIN_ERROR.get(r["error_type"], ""),
+                "what_happened": clip(r.get("error_message", ""), 400),
+                "how_to_fix": fix_guidance(audit, r["category"], r["error_type"])[:4],
+                "security_finding": t == "security"}
+    ai = r.get("ai") or {}
+    return {**base, "headline": plain_headline(r), "what_it_means": r.get("risk") or PLAIN_ERROR.get(r["error_type"], ""),
+            "what_happened": clip(ai.get("hypothesis") or r.get("error_message", ""), 400),
+            "evidence": ai.get("evidence", [])[:3],
+            "how_to_fix": (ai.get("developer_actions") or fix_guidance(audit, r["category"], r["error_type"]))[:3],
+            "security_finding": bool(ai.get("security_finding"))}
+
+
+_SEVERITY_WORDS = {"Critical": "Critical: blocks release", "High": "High: fix before release",
+                   "Medium": "Medium: fix soon", "Low": "Low: minor"}
+_AREA_WORDS = {"accessibility": "accessibility", "seo": "SEO", "performance": "performance", "security": "security",
+               "navigation": "navigation", "forms": "form", "functionality": "functional", "content": "content",
+               "responsive": "layout"}
+
+
+def run_assessment(hc: dict, findings: list[dict], score: dict) -> str:
+    """Overall assessment worded from the measured severities, never stronger than they are (item 10)."""
+    from app.services.reports.summary import DEFECT, NEEDS_REVIEW, PASSED, SKIPPED, TEST_ISSUE
+
+    b = hc["by_bucket"]
+    parts = [f"{b.get(PASSED, 0)} of {hc['total']} test cases passed."]
+    if findings:
+        area_key = {name: key for key, name, _, _ in AREAS}
+        groups: dict[tuple[str, str], list[dict]] = defaultdict(list)
+        for f in findings:
+            groups[(f["severity"], f["area"])].append(f)
+        order = {"Critical": 0, "High": 1, "Medium": 2, "Low": 3, "": 4}
+        lines = []
+        for (sev, area), fs in sorted(groups.items(), key=lambda kv: (order.get(kv[0][0], 4), kv[0][1])):
+            pages = len({p for f in fs for p in f["pages"]})
+            what = _AREA_WORDS.get(area_key.get(area, ""), "other")
+            lines.append(f"{len(fs)} {what} issue{'s' if len(fs) != 1 else ''} on {pages} page{'s' if pages != 1 else ''} "
+                         f"({_SEVERITY_WORDS.get(sev, sev)})")
+        parts.append(f"{b.get(DEFECT, 0)} test cases found {len(findings)} distinct confirmed "
+                     f"cause{'s' if len(findings) != 1 else ''}: " + "; ".join(lines) + ".")
+    else:
+        parts.append("No application defects were confirmed in the tested scope.")
+    rest = []
+    if b.get(NEEDS_REVIEW):
+        rest.append(f"{b[NEEDS_REVIEW]} result(s) need a person to decide whether the site or the test is wrong")
+    if b.get(TEST_ISSUE):
+        rest.append(f"{b[TEST_ISSUE]} failed because of the test itself")
+    if b.get(SKIPPED):
+        rest.append(f"{b[SKIPPED]} were not run to protect the live site")
+    if rest:
+        parts.append("Not counted against the site: " + "; ".join(rest) + ".")
+    return " ".join(parts)
 
 
 NOISE_ORIGIN_LABELS = {

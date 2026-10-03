@@ -323,6 +323,18 @@ def test_run_normalization_analysis_report_and_immutability(client, app_map, mon
     assert data["ai_hypotheses"]["label"].startswith("AI-inferred") and data["ai_audit"]["tests"]
     assert data["ai_audit"]["approved_individually"] == len(data["ai_audit"]["tests"]) and data["ai_audit"]["approved_in_bulk"] == 0
     assert client.get(f"/api/v1/reports/{rout['report_id']}/download?format=json", headers=h).status_code == 200
+    # Regression history uses the report's own outcome buckets, and the reported run is not shown as 'reporting'.
+    cur = [t for t in data["regression_history"]["trend"] if t["is_current"]]
+    assert cur and cur[0]["status"] != "reporting" and "defects" in cur[0] and "needs_review" in cur[0]
+    assert cur[0]["defects"] == data["headline"]["by_bucket"]["application_defect"]
+    # Client version: plain wording, nothing internal.
+    full, client_html = render_html(data, include_images=False), render_html(data, include_images=False, audience="client")
+    assert "AI usage" in full and "AI usage" not in client_html and "prompt " not in client_html
+    assert "report schema" not in client_html
+    if rep.status == "ready":
+        r = client.get(f"/api/v1/reports/{rout['report_id']}/download?format=pdf&audience=client", headers=h)
+        assert r.status_code == 200 and r.content.startswith(b"%PDF") and "-client.pdf" in r.headers["content-disposition"]
+    assert client.get(f"/api/v1/reports/{rout['report_id']}/download?format=json&audience=client", headers=h).status_code == 400
 
 
 def test_edit_creates_version_and_resets_approval(client, app_map):

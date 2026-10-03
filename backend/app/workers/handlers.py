@@ -709,12 +709,16 @@ def handle_report(db: Session, job: Job) -> dict:
     try:
         pdf = render_pdf(data)
         rep.pdf_key = storage.put(f"{prefix}/report.pdf", pdf, "application/pdf").key
+        # Client version: same results, internal details hidden (setting names, models, AI cost, internal runs).
+        client_key = storage.put(f"{prefix}/report-client.pdf", render_pdf(data, audience="client"), "application/pdf").key
         rep.status = "ready"
     except Exception as exc:  # JSON report is still available
         logger.exception("PDF rendering failed")
         rep.status = "partial"
         rep.error = f"PDF rendering failed: {str(exc)[:300]}"
     rep.summary = {"overall_status": data["executive_summary"]["overall_status"], **data["result_summary"]}
+    if rep.status == "ready":
+        rep.summary["client_pdf_key"] = client_key
     rep.generated_at = _now()
     audit(db, action="report.generated", org_id=project.org_id, project_id=project.id, entity_type="report", entity_id=rep.id,
           details={"run": run.run_key, "version": version, "status": rep.status})

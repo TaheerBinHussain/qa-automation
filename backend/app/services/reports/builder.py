@@ -10,6 +10,7 @@ import asyncio
 import base64
 import json
 import logging
+import re
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
@@ -93,6 +94,20 @@ def _group_recs(recs: list[Recommendation], audience: str) -> list[dict]:
             g["priority"] = r.priority
         g["tests"] = sorted(set(g["tests"]) | set(r.related_test_keys or []))
     return sorted(grouped.values(), key=lambda g: (_PRIO_RANK.get(g["priority"], 2), -len(g["tests"])))
+
+
+_SEV_TO_PRIO = {"Critical": "critical", "High": "high", "Medium": "medium", "Low": "low"}
+
+
+def developer_recommendations(findings: list[dict], recs: list[Recommendation], rows: list[dict]) -> list[dict]:
+    """One recommendation per confirmed cause, listing every affected page, at the cause's severity (item 6).
+    Stored recommendations are kept only for defects that are not audit findings (their own analysis wrote them)."""
+    out = [{"title": f["how_to_fix"][0] if f["how_to_fix"] else f["headline"], "detail": f["headline"],
+            "priority": _SEV_TO_PRIO.get(f["severity"], "medium"), "tests": f["tests"], "pages": f["pages"],
+            "ai_inferred": False} for f in findings if f.get("rule")]
+    audit_tests = {t for f in findings if f.get("rule") for t in f["tests"]}
+    rest = [r for r in recs if r.audience == "developer" and not set(r.related_test_keys or []) <= audit_tests]
+    return out + _group_recs(rest, "developer")
 
 
 def build_report_data(db: Session, run: TestRun) -> dict:
@@ -203,11 +218,14 @@ def build_report_data(db: Session, run: TestRun) -> dict:
             "test_condition": h["test_condition"], "checks_total": h["checks_total"], "checks_passed": h["checks_passed"],
             "checks_failed": h["checks_failed"], "checks_not_run": h["checks_not_run"], "check_failures": h["check_failures"],
             "area": insights_area_name(h["category"]), "category": h["category"], "priority": h["priority"],
-            "what_we_tested": h["expected"] or (t.expected_result if t else ""), "why_it_matters": h["risk"],
+            "what_we_tested": h["expected"] or (t.expected_result if t else ""), "why_it_matters": why_it_matters(h),
             "plain_error": PLAIN_ERROR.get(r.error_type, ""), "reproduce": h["reproduce"], "audit": h["audit"],
             # The finding's own conclusion decides the advice: site fixes only for confirmed defects, otherwise what to
             # change in the test. The generic per-error-type sentence is only a last resort.
-            "how_to_fix": ((h["ai"] or {}).get("developer_actions") or (h["ai"] or {}).get("test_actions")
+            # Audit findings use the current fix guidance (per rule / per issue); stored advice was written at analysis time.
+            "how_to_fix": (fix_guidance(h["audit"], h["category"], r.error_type)
+                           if h["bucket"] == DEFECT and (h["audit"] or {}).get("type") else
+                           (h["ai"] or {}).get("developer_actions") or (h["ai"] or {}).get("test_actions")
                            or fix_guidance(h["audit"], h["category"], r.error_type)),
             "ai": h["ai"], "origin": h["origin"],
             "test_id": r.test_key, "test_version": r.test_version, "title": t.title if t else r.test_key,
@@ -224,6 +242,21 @@ def build_report_data(db: Session, run: TestRun) -> dict:
             "result_confidence": r.confidence,
         })
 
+    from app.services.analysis.analyzer import facts_for
+    from app.services.analysis.rules import classify
+
+    def evidence_lines(r: TestResult, a: AIAnalysis) -> list[str]:
+        """Rule-based evidence is rebuilt from the stored result (no AI) so lines are never cut mid-word; used only
+        when the rules still reach the stored conclusion."""
+        if a.provider != "rules" or r.test_case_id not in tests:
+            return a.evidence_refs or []
+        snap = versions[r.test_case_version_id].snapshot if r.test_case_version_id in versions else None
+        try:
+            v = classify(facts_for(r, tests[r.test_case_id], steps_by_result.get(r.id, []), snap))
+        except Exception:  # never let a display nicety break the report
+            return a.evidence_refs or []
+        return v.evidence if v.classification == a.classification else (a.evidence_refs or [])
+
     root_causes = []
     seen_clusters: dict[str, dict] = {}
     for r in finals:
@@ -236,7 +269,7 @@ def build_report_data(db: Session, run: TestRun) -> dict:
                 "tests": [r.test_key], "bucket": (a.details or {}).get("bucket", ""),
                 "test_id": r.test_key, "classification": a.classification, "summary": a.summary,
                 "expected_vs_actual": a.expected_vs_actual, "hypothesis": a.root_cause_hypothesis,
-                "evidence_refs": a.evidence_refs, "confidence": a.confidence, "uncertain": a.is_uncertain,
+                "evidence_refs": evidence_lines(r, a), "confidence": a.confidence, "uncertain": a.is_uncertain,
                 "uncertainty_reason": (a.details or {}).get("uncertainty_reason", ""),
                 "source": {"provider": a.provider, "model": a.model, "prompt_version": a.prompt_version},
                 "rule_based": a.provider == "rules",
@@ -247,7 +280,10 @@ def build_report_data(db: Session, run: TestRun) -> dict:
     prev = previous_run(db, run)
     regression = {"previous_run": prev.run_key if prev else None,
                   "comparison": compare_runs(db, prev, run) if prev else None,
-                  "trend": run_trend(db, run.project_id)}
+                  "trend": run_trend(db, run.project_id, current=run)}
+    from app.services.analysis.analyzer import missing_coverage
+
+    gaps = missing_coverage(db, run)
 
     gens = {g.id: g for g in db.scalars(select(AIGeneration).where(AIGeneration.project_id == run.project_id))}
     ai_usage = llm_usage(gens.values(), run, executed_tests)
@@ -304,11 +340,13 @@ def build_report_data(db: Session, run: TestRun) -> dict:
         "sections": SECTIONS,
         "sec": SECTION_HEADINGS,
         "logs": [{"id": i, "line": line} for line, i in log_index.items()],
-        "not_tested": not_tested(insights["areas"], run, human_rows, pages_discovered),
+        "not_tested": not_tested(insights["areas"], run, human_rows, pages_discovered, app_map),
+        "pages": page_coverage(human_rows, app_map),
         "safety": run.config.get("safety") or {},
         "overview": {"quality_score": insights["score"], "verdict": insights["verdict"], "areas": insights["areas"],
                      "test_maintenance": insights["test_maintenance"], "needs_review": insights["needs_review"],
                      "not_evaluated": insights["not_evaluated"],
+                     "assessment": insights["assessment"],
                      "key_findings": insights["key_findings"], "pages_tested": sorted({h["url"] or h["target_url"] for h in human_rows
                                                                                        if h["url"] or h["target_url"]})[:30]},
         "quality_metrics": quality_metrics,
@@ -317,12 +355,13 @@ def build_report_data(db: Session, run: TestRun) -> dict:
         "totals": totals,
         "execution_log": execution_log,
         "glossary": GLOSSARY,
-        "methodology": METHODOLOGY,
+        "methodology": methodology(run, human_rows, executed_tests, all_attempts, per_failure, run_analysis),
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "notice": ("Sections under 'observed_facts' are recorded execution results and evidence. Sections under "
                    "'ai_hypotheses' are AI- or rule-inferred interpretations with confidence scores; verify before acting."),
         "executive_summary": {
-            "project": project.name, "application_tested": env.base_url if env else run.config.get("base_url", ""),
+            "project": project.name, "report_title": (project.settings or {}).get("report_title") or project.name,
+            "application_tested": env.base_url if env else run.config.get("base_url", ""),
             "environment": {"name": env.name if env else "", "base_url": env.base_url if env else "",
                             "browser": run.config.get("browser", "chromium"),
                             "viewport": run.config.get("viewport", "")},
@@ -364,10 +403,13 @@ def build_report_data(db: Session, run: TestRun) -> dict:
             "run_assessment_source": {"provider": run_analysis.provider, "model": run_analysis.model,
                                       "prompt_version": run_analysis.prompt_version} if run_analysis else None,
             "failure_clusters": (run_analysis.details or {}).get("clusters", []) if run_analysis else [],
-            "missing_coverage": (run_analysis.details or {}).get("missing_coverage", []) if run_analysis else [],
+            # Recomputed from the stored results at render time (global forms count once, templates once).
+            "missing_coverage": gaps,
+            "missing_coverage_at_analysis": (run_analysis.details or {}).get("missing_coverage", []) if run_analysis else [],
             "uncertain_conclusions": (run_analysis.details or {}).get("uncertain_conclusions", []) if run_analysis else [],
         },
-        "recommendations": {"developer": _group_recs(recs, "developer"), "qa": _group_recs(recs, "qa"),
+        "recommendations": {"developer": developer_recommendations(insights["key_findings"], recs, human_rows),
+                            "qa": _group_recs(recs, "qa"),
                             "test": _group_recs(recs, "test")},
         "regression_history": regression,
         "artifacts": artifacts,
@@ -411,7 +453,35 @@ for _s in SECTIONS:
 SECTION_HEADINGS = {s["key"]: s["heading"] for s in SECTIONS}
 
 
-def not_tested(areas: list[dict], run, rows: list[dict], pages_discovered: int) -> list[str]:
+def why_it_matters(h: dict) -> str:
+    """Impact stated per rule for accessibility findings (not a blanket claim); the test's own risk otherwise."""
+    from app.services.reports.insights import axe_rule
+
+    a = h.get("audit") or {}
+    if a.get("type") == "accessibility" and a.get("violations") and h.get("bucket") == DEFECT:
+        return " ".join(f"{axe_rule(v)[0]}: {axe_rule(v)[1]}" for v in a["violations"])
+    return h.get("risk") or ""
+
+
+def page_coverage(rows: list[dict], app_map: dict) -> dict:
+    """Discovered pages that tests visited, and other addresses tests reached (search results, sorted views)."""
+    from urllib.parse import urlparse
+
+    def path(u: str) -> str:
+        return (urlparse(u or "").path or u or "/").rstrip("/") or "/"
+
+    discovered = {path(p.get("route") or p.get("url", "")) for p in app_map.get("pages", [])}
+    visited = {path(r.get("url") or r.get("target_url") or "") for r in rows if r.get("bucket") != "skipped"} - {""}
+    tested = sorted(discovered & visited)
+    from app.services.analysis.coverage import page_template
+
+    tested_templates = {page_template(p) for p in tested}
+    same_template = [p for p in sorted(discovered - visited) if page_template(p) in tested_templates]
+    return {"discovered": len(discovered), "tested": len(tested), "tested_pages": tested,
+            "untested_same_template": len(same_template), "other_addresses": sorted(visited - discovered)}
+
+
+def not_tested(areas: list[dict], run, rows: list[dict], pages_discovered: int, app_map: dict | None = None) -> list[str]:
     """Plain statements of what this run did not cover, so area descriptions never over-claim (audit item 23)."""
     out: list[str] = []
     browser = run.config.get("browser", "chromium")
@@ -424,20 +494,33 @@ def not_tested(areas: list[dict], run, rows: list[dict], pages_discovered: int) 
             out.append(f"{a['name']}: {label} not tested in this run.")
     for a in [a for a in areas if a["status"] == "smoke"]:
         out.append(f"{a['name']}: the passing tests only checked that pages load without errors.")
-    touched = {r.get("url") or r.get("target_url") for r in rows}
     if pages_discovered:
-        out.append(f"Pages: {len({t for t in touched if t})} page address(es) were tested out of {pages_discovered} discovered.")
+        pc = page_coverage(rows, app_map or {"pages": []})
+        line = f"Pages: {pc['tested']} of the {pc['discovered']} discovered pages were tested."
+        if pc["tested"] < pc["discovered"]:
+            missing = pc["discovered"] - pc["tested"]
+            line = line[:-1] + f"; {missing} were not"
+            if pc["untested_same_template"]:
+                line += (f" ({pc['untested_same_template']} of them are built from the same page template as a tested page, "
+                         "e.g. other product pages)")
+            line += "."
+        if pc["other_addresses"]:
+            line += (f" Tests also reached {len(pc['other_addresses'])} other address(es) that discovery did not list "
+                     "(such as search results or sorted views).")
+        out.append(line)
     safety = run.config.get("safety") or {}
     if safety.get("skipped"):
-        kinds = {"login": "login attempts", "security": "security probes", "this test would create data": "data-creating tests",
-                 "configure a test email": "tests needing a test email address", "form submission limit": "form submissions over the limit"}
+        kinds = {"login": ("login attempt", "login attempts"), "security": ("security probe", "security probes"),
+                 "this test would create data": ("data-creating test", "data-creating tests"),
+                 "configure a test email": ("test needing a test email address", "tests needing a test email address"),
+                 "form submission limit": ("form submission over the limit", "form submissions over the limit")}
         parts = []
         for reason in (safety.get("skipped_tests") or {}).values():
-            label = next((v for k, v in kinds.items() if k in reason), "other tests")
+            label = next((v for k, v in kinds.items() if k in reason), ("other test", "other tests"))
             parts.append(label)
         counts = Counter(parts)
         out.append(f"Safe mode ({safety.get('environment_type', 'production')}): {safety['skipped']} test(s) were not run "
-                   f"against the live site - " + ", ".join(f"{n} {k}" for k, n in counts.most_common()) + ".")
+                   f"against the live site: " + ", ".join(f"{n} {k[0] if n == 1 else k[1]}" for k, n in counts.most_common()) + ".")
     blocked_login = [r for r in rows if r["bucket"] == "blocked" and r.get("category") in ("authentication", "session")]
     if blocked_login:
         out.append(f"Login and account flows: {len(blocked_login)} test(s) could not run (no test credentials or a CAPTCHA).")
@@ -467,7 +550,8 @@ GLOSSARY = [
                             "are recorded but never fail a test."),
     ("Failed", "The test ran and the application did not behave as expected — a defect or a quality issue."),
     ("Blocked", "The test could not run to completion (e.g. login failed, environment unreachable, outside the approved scope)."),
-    ("Skipped", "The test was intentionally not run (cancelled run, or a destructive test that is disabled by default)."),
+    ("Not run (skipped)", "The test was intentionally not run: safe mode protects a live site from logins, security "
+                          "probes and real submissions; also cancelled runs and destructive tests, which are off by default."),
     ("Severity", "Impact of a failure: Critical (release blocker), High (fix before release), Medium (fix soon), Low (minor)."),
     ("Priority (P0–P3)", "Importance of the tested behaviour: P0 business-critical … P3 nice-to-have."),
     ("Quality audit", "An automated industry-standard check (WCAG accessibility via axe-core, performance budget, SEO, "
@@ -476,6 +560,45 @@ GLOSSARY = [
     ("Inferred", "An expectation the AI assumed but could not observe directly; verify against requirements."),
     ("AI-inferred", "Content written by the AI analysis. Observed facts (results, evidence) are always shown separately."),
 ]
+def methodology(run, rows: list[dict], executed_tests, all_attempts, per_failure: dict, run_analysis) -> list[str]:
+    """What this run actually did (item 9): no claims about retries or AI that did not happen."""
+    origins = Counter(t.origin for t in executed_tests)
+    approvals = Counter(t.approval_mode or ("unknown" if t.approved_at else "") for t in executed_tests)
+    retried = len(all_attempts) - len(rows)
+    ai_concl = sum(1 for a in per_failure.values() if a.provider != "rules")
+    rule_concl = sum(1 for a in per_failure.values() if a.provider == "rules")
+    safety = run.config.get("safety") or {}
+    design = (f"Test design: {origins.get('heuristic', 0)} test case(s) were generated by rules from the discovered pages "
+              f"(standard audits and observed behaviour)")
+    if origins.get("ai_generated"):
+        design += f" and {origins['ai_generated']} were written by AI"
+    if origins.get("manual") or origins.get("imported"):
+        design += f", {origins.get('manual', 0) + origins.get('imported', 0)} by people"
+    design += (". Every test was checked against what discovery observed and de-duplicated before it ran; "
+               + (f"{approvals['bulk']} were approved in one bulk action" if approvals.get("bulk") else "")
+               + (" and " if approvals.get("bulk") and approvals.get("individual") else "")
+               + (f"{approvals['individual']} individually" if approvals.get("individual") else "") + ".")
+    execution = ("Execution: every test ran in a fresh, isolated browser session. Failures captured screenshots, page "
+                 "snapshots, console and network logs. ")
+    execution += (f"{retried} failed attempt(s) were retried; every attempt is kept." if retried else
+                  "No test needed a retry in this run.")
+    if safety.get("environment_type") == "production":
+        execution += (f" The site is a live production site, so safe mode limited what tests may do; "
+                      f"{safety.get('skipped', 0)} test(s) were not run for that reason.")
+    if ai_concl and rule_concl:
+        analysis = (f"Analysis: {rule_concl} failure conclusion(s) followed from the recorded evidence by fixed rules and "
+                    f"{ai_concl} were explained by an AI model; AI conclusions are labelled.")
+    elif ai_concl:
+        analysis = f"Analysis: all {ai_concl} failure conclusion(s) were explained by an AI model and are labelled."
+    elif rule_concl:
+        analysis = ("Analysis: every failure conclusion in this report followed from the recorded evidence by fixed rules; "
+                    "no AI interpretation was needed.")
+    else:
+        analysis = "Analysis: there were no failures to analyse."
+    analysis += " Nothing in the analysis changes the recorded results."
+    return [METHODOLOGY[0], design, execution, analysis]
+
+
 METHODOLOGY = [
     "Discovery: an isolated browser crawled the application within the approved domain allowlist, recorded pages, "
     "interactive elements, forms and validation, and safely clicked non-destructive controls to learn dynamic behaviour "
@@ -554,11 +677,38 @@ def _fmt_dt(value: str | None) -> str:
         return str(value)
 
 
-def render_html(data: dict, *, include_images: bool = True) -> str:
+AUDIENCES = ("full", "client")
+_ORIGIN_LABELS = {"heuristic": "rule-based", "ai_generated": "AI-written", "manual": "written by a person",
+                  "imported": "imported", "api_spec": "from the API specification"}
+
+
+def client_reason(reason: str) -> str:
+    """Safe-mode and other internal reasons in plain words, without setting names (client mode)."""
+    r = reason or ""
+    if "allow_login_attempts" in r or "login attempt" in r:
+        return "Not run on the live site: it would try to sign in."
+    if "allow_security_probes" in r or "security probe" in r:
+        return "Not run on the live site: it sends a security test input (script injection) to the site."
+    if "configure a test email" in r or "test email" in r:
+        return "Not run on the live site: it needs a dedicated test email address."
+    if "allow_data_creation" in r or "create data" in r:
+        return "Not run on the live site: it would create real data (a subscription, message or account)."
+    if "limit reached" in r:
+        return "Not run on the live site: the limit on form submissions per run was reached."
+    r = re.sub(r"\s*;?\s*it needs opt-in", "", r)
+    r = re.sub(r"\s*\((?:allow|max)_\w+\)", "", r)
+    return r.replace("Safe mode: ", "Not run on the live site: ")
+
+
+def render_html(data: dict, *, include_images: bool = True, audience: str = "full") -> str:
+    """audience 'client' hides internal details (setting names, models and prompt versions, AI cost, earlier
+    internal runs); 'full' is the complete version for the QA team."""
     env = Environment(loader=FileSystemLoader(str(TEMPLATES)), autoescape=select_autoescape(["html"]))
     env.filters["dt"] = _fmt_dt
+    env.filters["plain"] = client_reason
+    env.filters["origin_label"] = lambda o: _ORIGIN_LABELS.get(o or "", (o or "").replace("_", " "))
     tpl = env.get_template("report.html")
-    return tpl.render(r=data, thumbs=_thumbs(data) if include_images else {}, json=json)
+    return tpl.render(r=data, thumbs=_thumbs(data) if include_images else {}, json=json, client=audience == "client")
 
 
 async def _html_to_pdf(html: str, footer_label: str = "") -> bytes:
@@ -581,12 +731,12 @@ async def _html_to_pdf(html: str, footer_label: str = "") -> bytes:
             await browser.close()
 
 
-def render_pdf(data: dict) -> bytes:
+def render_pdf(data: dict, audience: str = "full") -> bytes:
     import html as _html
 
     es = data.get("executive_summary", {})
-    label = _html.escape(f"{es.get('project', '')} · QA report {es.get('run_id', '')}")
-    return asyncio.run(_html_to_pdf(render_html(data), label))
+    label = _html.escape(f"{es.get('report_title') or es.get('project', '')} · QA report {es.get('run_id', '')}")
+    return asyncio.run(_html_to_pdf(render_html(data, audience=audience), label))
 
 
 def llm_usage(gens, run, executed_tests) -> dict:

@@ -19,6 +19,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from app.models.enums import FailureClassification as FC
+from app.services.reports.summary import clip
 
 BUCKET_DEFECT = "application_defect"
 BUCKET_TEST = "test_issue"
@@ -68,9 +69,9 @@ def independent_evidence(f: FailureFacts) -> list[str]:
     for n in f.network_failures[:3]:
         out.append(f"First-party request failed: {n.get('method', '')} {n.get('url', '')} -> {n.get('status') or n.get('error', '')}")
     for c in f.console_errors[:3]:
-        out.append(f"Uncaught first-party script error: {str(c.get('text', ''))[:200]}")
+        out.append(f"Uncaught first-party script error: {clip(str(c.get('text', '')), 200)}")
     if f.audit or f.failed_action.startswith("audit_"):
-        out.append(f"Audit finding: {f.error_message[:200]}")
+        out.append(f"Audit finding: {clip(f.error_message, 200)}")
     return out
 
 
@@ -120,47 +121,47 @@ def _classify(f: FailureFacts) -> Verdict:
     if f.status == "ENVIRONMENT":
         return Verdict(FC.ENVIRONMENT_ISSUE.value, BUCKET_ENV, 0.9,
                        "The site refused or throttled the automated browser, so the test could not be evaluated.",
-                       [msg[:200]], test_actions=["Re-run later or with fewer parallel sessions; this says nothing about the "
+                       [clip(msg, 200)], test_actions=["Re-run later or with fewer parallel sessions; this says nothing about the "
                                                   "site's behaviour for visitors."])
     if f.status == "BLOCKED":
         if re.search(r"CAPTCHA|bot-protection|human verification", msg, re.I):
             return Verdict(FC.ENVIRONMENT_ISSUE.value, BUCKET_BLOCKED, 0.9,
                            "A CAPTCHA / bot challenge stopped the automated browser before the behaviour could be checked.",
-                           [msg[:200]], test_actions=[
+                           [clip(msg, 200)], test_actions=[
                                f"{f.test_key}: run this flow on a staging store, or with the CAPTCHA disabled for a test "
                                "account; automated browsers cannot pass human verification."])
         if re.search(r"no test credentials", msg, re.I):
             return Verdict(FC.AUTHENTICATION_ISSUE.value, BUCKET_BLOCKED, 0.95,
-                           "The test needs a signed-in user, but no test credentials are configured.", [msg[:200]],
+                           "The test needs a signed-in user, but no test credentials are configured.", [clip(msg, 200)],
                            test_actions=["Configure a test account for this environment, or remove login-dependent tests."])
         if re.search(r"Authentication precondition failed", msg, re.I):
             return Verdict(FC.AUTHENTICATION_ISSUE.value, BUCKET_BLOCKED, 0.8,
-                           "Signing in with the configured test account failed, so the test could not start.", [msg[:200]],
+                           "Signing in with the configured test account failed, so the test could not start.", [clip(msg, 200)],
                            test_actions=["Check the configured test account and login settings."])
         if f.error_type == "Scope":
             return Verdict(FC.TEST_DEFECT.value, BUCKET_TEST, 0.9, "The test tried to leave the authorized testing scope.",
-                           [msg[:200]], test_actions=[f"{f.test_key}: keep the test inside the allowed domains."])
+                           [clip(msg, 200)], test_actions=[f"{f.test_key}: keep the test inside the allowed domains."])
         return Verdict(FC.ENVIRONMENT_ISSUE.value, BUCKET_BLOCKED, 0.6,
                        "The test could not start or complete because of the environment (navigation or engine error).",
-                       [msg[:200]], decisive=False, test_actions=["Re-run once the environment is reachable."])
+                       [clip(msg, 200)], decisive=False, test_actions=["Re-run once the environment is reachable."])
 
     # 2. The test's own premise and expectations.
     if "hypothesis" in f.tags:
         return Verdict(FC.TEST_DEFECT.value, BUCKET_TEST, 0.9,
                        "The test's premise contradicts what discovery observed; the site behaved as observed.",
-                       [*(r[:200] for r in f.review_reasons[:2]), msg[:200]],
+                       [*(clip(r, 200) for r in f.review_reasons[:2]), clip(msg, 200)],
                        test_actions=[f"{f.test_key}: remove the test or rewrite it to match the observed behaviour "
-                                     f"({'; '.join(r[:120] for r in f.review_reasons[:1]) or 'see validation notes'})."])
+                                     f"({'; '.join(clip(r, 120) for r in f.review_reasons[:1]) or 'see validation notes'})."])
     if f.error_type == "Unverified":
         shown = (f.actual or "").strip()
         no_message = not shown or shown == "(no validation message shown)"
-        expected = _quoted(msg) or f.expected[:80]
+        expected = _quoted(msg) or clip(f.expected, 80)
         if f.failed_action == "assert_validation_message" and not no_message:
             return Verdict(FC.TEST_DEFECT.value, BUCKET_TEST, 0.85,
-                           f"The expected message {expected!r} was never observed on the site; the site showed {shown[:120]!r}.",
-                           [f"check: {msg[:160]}", f"shown instead: {shown[:160]}"],
-                           test_actions=[f"{f.test_key} {_step_no(f)}: expect {shown[:80]!r} if that is the intended message."])
-        evidence = [f"check: {msg[:160]}"] + ([f"page text at failure (excerpt): {shown[:200]}"] if shown and not no_message else
+                           f"The expected message {expected!r} was never observed on the site; the site showed {clip(shown, 120)!r}.",
+                           [f"check: {clip(msg, 160)}", f"shown instead: {clip(shown, 160)}"],
+                           test_actions=[f"{f.test_key} {_step_no(f)}: expect {clip(shown, 80)!r} if that is the intended message."])
+        evidence = [f"check: {clip(msg, 160)}"] + ([f"page text at failure (excerpt): {clip(shown, 200)}"] if shown and not no_message else
                                                 ["no message was shown"])
         return Verdict(FC.INCONCLUSIVE.value, BUCKET_REVIEW, 0.5,
                        f"The expected outcome {expected!r} was never observed during discovery and did not appear; whether the "
@@ -176,11 +177,11 @@ def _classify(f: FailureFacts) -> Verdict:
                "not_stable": "it keeps moving (animation)", "wrong_type": "it cannot take this action"}.get(reason, "it could not be used")
         return Verdict(FC.LOCATOR_ISSUE.value, BUCKET_TEST, 0.9,
                        f"The test could not operate its target ({f.failed_locator or 'the element'}): {why}. This is a test "
-                       "problem, not a site defect.", [msg[:200]],
+                       "problem, not a site defect.", [clip(msg, 200)],
                        test_actions=[f"{f.test_key} {_step_no(f)}: {f.failed_locator or 'the locator'} - {why}; target a "
                                      "visible control a visitor would use, or remove the step."])
     if f.error_type == "Scope":
-        return Verdict(FC.TEST_DEFECT.value, BUCKET_TEST, 0.9, "The test tried to leave the authorized testing scope.", [msg[:200]],
+        return Verdict(FC.TEST_DEFECT.value, BUCKET_TEST, 0.9, "The test tried to leave the authorized testing scope.", [clip(msg, 200)],
                        test_actions=[f"{f.test_key}: keep the test inside the allowed domains."])
     if f.error_type == "Quality" or f.audit.get("type"):
         return _quality_verdict(f)
@@ -189,35 +190,35 @@ def _classify(f: FailureFacts) -> Verdict:
     if noise:
         return Verdict(FC.ENVIRONMENT_ISSUE.value, BUCKET_ENV, 0.9,
                        "Only background noise failed (analytics beacons, platform or third-party scripts). Under the current "
-                       "origin rules this is recorded as an observation and does not fail the test.", [noise[:200]],
+                       "origin rules this is recorded as an observation and does not fail the test.", [clip(noise, 200)],
                        test_actions=["Re-run: results recorded before origin classification counted this noise as a failure."])
 
     security = next((c for c in f.check_failures if c.get("kind") == "security"), None)
     if security is not None or (f.failed_action == "assert_no_script_execution"):
         return Verdict(FC.APPLICATION_DEFECT.value, BUCKET_DEFECT, 0.95,
                        "Input entered by the test was executed as script on the page (reflected XSS).",
-                       [f"check: {(security or {}).get('error') or msg}"[:200], f"page: {_path(f.final_url)}"],
+                       [clip(f"check: {(security or {}).get('error') or msg}", 200), f"page: {_path(f.final_url)}"],
                        security_finding=True, developer_actions=_xss_actions(f))
 
     if f.error_type == "Application" and f.failed_action == "assert_http_ok":
         problem = msg.split("HTTP error observed:", 1)[-1].strip()
         return Verdict(FC.APPLICATION_DEFECT.value, BUCKET_DEFECT, 0.85,
-                       f"A request the page needs failed: {problem[:160]}.",
-                       [f"first-party request: {problem[:200]}"] + _network_refs(f, 2),
+                       f"A request the page needs failed: {clip(problem, 160)}.",
+                       [f"first-party request: {clip(problem, 200)}"] + _network_refs(f, 2),
                        developer_actions=_http_actions(f, problem))
     if f.error_type == "Application" and f.failed_action == "assert_no_console_errors":
         err = (f.console_errors or [{}])[0]
         source = _script_source(err)
         return Verdict(FC.APPLICATION_DEFECT.value, BUCKET_DEFECT, 0.85,
-                       f"The site's own script threw an uncaught error: {err.get('text', msg)[:160]}.",
-                       [f"uncaught exception: {err.get('text', msg)[:160]}"] + ([f"script: {source}"] if source else []),
+                       f"The site's own script threw an uncaught error: {clip(err.get('text', msg), 160)}.",
+                       [f"uncaught exception: {clip(err.get('text', msg), 160)}"] + ([f"script: {source}"] if source else []),
                        developer_actions=_script_actions(f, err, source))
     if f.error_type == "Application" and f.failed_action == "api_request":
-        return Verdict(FC.APPLICATION_DEFECT.value, BUCKET_DEFECT, 0.8, f"The API answered with a server error: {msg[:160]}.",
-                       [msg[:200]], developer_actions=[f"{msg[:160]}: check the handler for this request."])
+        return Verdict(FC.APPLICATION_DEFECT.value, BUCKET_DEFECT, 0.8, f"The API answered with a server error: {clip(msg, 160)}.",
+                       [clip(msg, 200)], developer_actions=[f"{clip(msg, 160)}: check the handler for this request."])
     if f.error_type == "Authentication":
         return Verdict(FC.AUTHENTICATION_ISSUE.value, BUCKET_REVIEW, 0.6,
-                       "The session was not signed in when the step ran (login redirect or 401/403).", [msg[:200]],
+                       "The session was not signed in when the step ran (login redirect or 401/403).", [clip(msg, 200)],
                        decisive=False, test_actions=["Verify the test account and whether this page should need login."])
     if f.error_type == "Assertion":
         return _assertion_verdict(f)
@@ -225,8 +226,8 @@ def _classify(f: FailureFacts) -> Verdict:
         return Verdict(FC.ENVIRONMENT_ISSUE.value if f.error_type == "Environment" else FC.INCONCLUSIVE.value,
                        BUCKET_ENV if f.error_type == "Environment" else BUCKET_REVIEW, 0.5,
                        "The step did not complete in time; slowness, a hanging request or the environment may explain it.",
-                       [msg[:200]], decisive=False, test_actions=[f"{f.test_key}: re-run and review the trace."])
-    return Verdict(FC.INCONCLUSIVE.value, BUCKET_REVIEW, 0.3, "The evidence does not determine a cause.", [msg[:200]],
+                       [clip(msg, 200)], decisive=False, test_actions=[f"{f.test_key}: re-run and review the trace."])
+    return Verdict(FC.INCONCLUSIVE.value, BUCKET_REVIEW, 0.3, "The evidence does not determine a cause.", [clip(msg, 200)],
                    decisive=False, test_actions=[f"{f.test_key}: review the screenshot and trace."])
 
 
@@ -256,7 +257,7 @@ def _assertion_verdict(f: FailureFacts) -> Verdict:
     check's own expected/actual as evidence. Logs only add weight."""
     msg = f.error_message
     inferred_here = f.failed_step_index and any(i.startswith(f"Step {f.failed_step_index}:") for i in f.inferred_items)
-    evidence = [f"check: {msg[:160]}", f"actual: {(f.actual or '(none)')[:160]}", f"page: {_path(f.final_url)}"]
+    evidence = [f"check: {clip(msg, 160)}", f"actual: {clip(f.actual or '(none)', 160)}", f"page: {_path(f.final_url)}"]
     if inferred_here:
         return Verdict(FC.INCONCLUSIVE.value, BUCKET_REVIEW, 0.45,
                        "The failing check relies on something discovery did not observe, so the mismatch may be the test's.",
@@ -265,10 +266,10 @@ def _assertion_verdict(f: FailureFacts) -> Verdict:
     server = [n for n in f.network_failures if (n.get("status") or 0) >= 500]
     conf = 0.85 if server else 0.7
     return Verdict(FC.APPLICATION_DEFECT.value, BUCKET_DEFECT, conf,
-                   f"The page did not behave as observed during discovery: {msg[:160]}.", evidence + _network_refs(f, 2),
+                   f"The page did not behave as observed during discovery: {clip(msg, 160)}.", evidence + _network_refs(f, 2),
                    decisive=False,
-                   developer_actions=[f"On {_path(f.final_url) or f.route}: {f.failed_step[:120] or 'the check'} expected "
-                                      f"{_quoted(msg) or f.expected[:80]!r} but the page showed {(f.actual or 'nothing')[:100]!r}. "
+                   developer_actions=[f"On {_path(f.final_url) or f.route}: {clip(f.failed_step, 120) or 'the check'} expected "
+                                      f"{_quoted(msg) or clip(f.expected, 80)!r} but the page showed {clip(f.actual or 'nothing', 100)!r}. "
                                       "Confirm the intended behaviour; if the expectation is right, fix the page."])
 
 
@@ -278,7 +279,7 @@ def _quality_verdict(f: FailureFacts) -> Verdict:
     d = f.audit or {}
     kind = d.get("type") or "quality"
     tips = fix_guidance(d, f.category, "Quality")
-    evidence = [f"{kind} audit: {(d.get('message') or f.error_message)[:180]}"]
+    evidence = [f"{kind} audit: {clip(d.get('message') or f.error_message, 180)}"]
     for v in (d.get("violations") or [])[:3]:
         evidence.append(f"{v.get('id', '')}: {v.get('count', '')} element(s)")
     return Verdict(FC.APPLICATION_DEFECT.value, BUCKET_DEFECT, 0.95,
@@ -302,7 +303,7 @@ def _script_source(err: dict) -> str:
 
 
 def _script_actions(f: FailureFacts, err: dict, source: str) -> list[str]:
-    text = err.get("text", f.error_message)[:160]
+    text = clip(err.get("text", f.error_message), 160)
     if f.platform == "shopify":
         asset = re.search(r"/cdn/shop/t/\d+/assets/([^\s?]+)", source)
         if asset:
@@ -314,10 +315,10 @@ def _script_actions(f: FailureFacts, err: dict, source: str) -> list[str]:
 
 def _http_actions(f: FailureFacts, problem: str) -> list[str]:
     m = re.search(r"(GET|POST|PUT|PATCH|DELETE|HEAD)\s+(\S+)\s*->\s*(\d+)", problem)
-    where = f"{m.group(1)} {_path(m.group(2))} returned {m.group(3)}" if m else problem[:120]
+    where = f"{m.group(1)} {_path(m.group(2))} returned {m.group(3)}" if m else clip(problem, 120)
     page = _path(f.final_url) or f.route
     if "main document" in problem:
-        where = f"{page} itself returned an error ({problem[:60]})"
+        where = f"{page} itself returned an error ({clip(problem, 60)})"
     if f.platform in HOSTED_PLATFORMS:
         return [f"{where} on {page}. The store platform serves this request: check the product, collection or app "
                 "configuration behind it, and contact the platform's support with the request time if it persists."]

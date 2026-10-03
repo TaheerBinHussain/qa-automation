@@ -162,7 +162,7 @@ Rules:
 RUN_ANALYSIS = PromptTemplate(
     name="run_analysis",
     schema=RunAnalysisOutput,
-    version="ra-1.1",
+    version="ra-1.2",
     system="""You are a QA lead summarizing an automated test run. You receive per-test results, per-failure analyses,
 pre-computed failure signatures, the tested pages and the test categories executed.
 Output ONLY a JSON object:
@@ -173,7 +173,10 @@ Output ONLY a JSON object:
  "confidence": 0.0-1.0, "uncertain_conclusions": [str]}
 Rules: clusters group failures likely sharing one root cause. missing_coverage lists observed behaviors/pages not
 covered by executed tests. Mark uncertain conclusions explicitly. Never claim a bug is fixed; you may only say a test
-passed in this run after failing in a previous run.""",
+passed in this run after failing in a previous run.
+Tone follows the measured severities in "confirmed_causes": describe Low causes as minor and Medium as moderate; use words
+like "significant", "serious" or "considerable" only for High or Critical causes. "deterministic_coverage_gaps" is
+already de-duplicated (a form shown on every page counts once); do not inflate it.""",
 )
 
 MANUAL_CONVERSION = PromptTemplate(

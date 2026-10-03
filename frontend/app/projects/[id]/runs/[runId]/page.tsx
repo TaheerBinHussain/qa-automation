@@ -272,16 +272,16 @@ function Comparison({ runId, base }: { runId: string; base: string }) {
   if (error) return null;
   if (!data) return <Spinner />;
   const changed = data.tests.filter((t: any) => !["still_passing", "not_rerun"].includes(t.change));
-  const TONE: any = { new_failure: "bad", still_failing: "bad", passed_after_failure: "good", new_test: "info", status_changed: "warn" };
+  const TONE: any = { new_defects: "bad", still_defects: "bad", passed_after_defect: "good", new_tests: "info", other_changes: "warn" };
   return (
     <Card title={`Regression comparison: ${data.base_run.run_key} → ${data.head_run.run_key}`}>
       <div className="mb-2 flex flex-wrap gap-2 text-sm">{Object.entries(data.summary).map(([k, v]: any) => <Badge key={k} tone={TONE[k] || "neutral"}>{k.replace(/_/g, " ")}: {v}</Badge>)}</div>
-      <p className="mb-2 text-xs text-ink-muted">“Passed after failure” is evidence the behaviour changed in this run — not proof that a defect is fixed.</p>
+      <p className="mb-2 text-xs text-ink-muted">Outcomes as the reports count them (only confirmed defects are failures). “Passed after defect” is evidence the behaviour changed in this run — not proof that a defect is fixed.</p>
       <Table head={["Test", "Change", "Before", "Now", "Version changed"]} empty="No status changes.">
         {changed.map((t: any) => (
           <tr key={t.test_id} className="border-b border-line last:border-0">
             <td className="mono px-2 py-1 text-xs">{t.test_id}</td><td className="px-2 py-1"><Badge tone={TONE[t.change]}>{t.change.replace(/_/g, " ")}</Badge></td>
-            <td className="px-2 py-1">{t.base ? <StatusBadge status={t.base.status} /> : "—"}</td><td className="px-2 py-1">{t.head ? <StatusBadge status={t.head.status} /> : "—"}</td>
+            <td className="px-2 py-1">{t.base ? t.base.bucket.replace(/_/g, " ") : "—"}</td><td className="px-2 py-1">{t.head ? t.head.bucket.replace(/_/g, " ") : "—"}</td>
             <td className="px-2 py-1">{t.version_changed ? "yes" : ""}</td>
           </tr>
         ))}

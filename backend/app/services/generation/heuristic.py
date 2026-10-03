@@ -557,7 +557,8 @@ class _Builder:
                      steps=[go, _step("audit_accessibility", "No serious or critical WCAG 2.1 A/AA violations (axe-core)", value="serious")],
                      requires_auth=auth, source=src, target_url=p["route"], confidence=0.95, tags=["audit", "a11y"],
                      expected_result="No accessibility violations of serious or critical impact (contrast, labels, names, ARIA, landmarks).",
-                     risk="Users with disabilities cannot use the page; legal exposure (ADA / EN 301 549).")
+                     risk="Visitors who rely on screen readers, keyboards or clear contrast may find parts of the page "
+                          "hard to use; each rule's impact is stated with the finding (WCAG 2.1 AA).")
             self.add(title=f"Performance budget: {name}", category="performance", priority="P2",
                      steps=[go, _step("audit_performance", "Load time, LCP, page weight and request count within budget")],
                      requires_auth=auth, source=src, target_url=p["route"], confidence=0.9, tags=["audit", "performance"],

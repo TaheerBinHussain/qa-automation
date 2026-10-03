@@ -441,21 +441,27 @@ def get_report(report_id: str, p: Principal = Depends(get_principal), db: Sessio
 
 
 @router.get("/reports/{report_id}/download")
-def download_report(report_id: str, format: str = Query("pdf", pattern="^(pdf|json)$"), p: Principal = Depends(get_principal),
+def download_report(report_id: str, format: str = Query("pdf", pattern="^(pdf|json)$"),
+                    audience: str = Query("full", pattern="^(full|client)$"), p: Principal = Depends(get_principal),
                     db: Session = Depends(get_db)):
     r = db.get(Report, report_id)
     if not r:
         raise HTTPException(404, "Report not found")
     load_project(db, r.project_id, p)
     key = r.pdf_key if format == "pdf" else r.json_key
+    if format == "pdf" and audience == "client":
+        key = (r.summary or {}).get("client_pdf_key", "")
+    elif format == "json" and audience == "client":
+        raise HTTPException(400, "The client version is available as PDF only")
     if not key:
         raise HTTPException(404, f"{format.upper()} not available for this report" + (f": {r.error}" if r.error else ""))
     run = db.get(TestRun, r.run_id)
     audit(db, action="report.exported", actor=p.actor(), org_id=p.org_id, project_id=r.project_id, entity_type="report",
-          entity_id=r.id, details={"format": format})
+          entity_id=r.id, details={"format": format, "audience": audience})
     db.commit()
     return Response(content=get_storage().get(key), media_type="application/pdf" if format == "pdf" else "application/json",
-                    headers={"Content-Disposition": f'attachment; filename="qa-report-{run.run_key}-v{r.version}.{format}"'})
+                    headers={"Content-Disposition": f'attachment; filename="qa-report-{run.run_key}-v{r.version}'
+                                                        f'{"-client" if audience == "client" else ""}.{format}"'})
 
 
 # ------------------------------------------------------------------ jobs

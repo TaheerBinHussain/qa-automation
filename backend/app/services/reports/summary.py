@@ -67,12 +67,20 @@ def is_smoke_only(row: dict) -> bool:
 
 
 def annotate(rows: list[dict]) -> list[dict]:
-    """Attach bucket, derived severity and smoke-only flag to every row (in place)."""
+    """Attach bucket, derived severity and smoke-only flag to every row (in place).
+
+    One cause, one severity: a cause seen on several pages takes the highest severity among them, and every page that
+    shows it carries at least that severity (the header issue is not High on the home page and Medium elsewhere)."""
     for r in rows:
         r["bucket"] = outcome_bucket(r)
-        r["severity"] = derived_severity(r.get("priority", "P2"), r["bucket"],
-                                         security_finding=bool((r.get("ai") or {}).get("security_finding")))
+        r["severity"] = r["base_severity"] = derived_severity(
+            r.get("priority", "P2"), r["bucket"], security_finding=bool((r.get("ai") or {}).get("security_finding")))
         r["smoke_only"] = r["bucket"] == PASSED and is_smoke_only(r)
+    causes = distinct_causes(rows)
+    for r in rows:
+        for key, _ in defect_causes(r):
+            if _ORDER.index(causes[key]["severity"]) > _ORDER.index(r["severity"]):
+                r["severity"] = causes[key]["severity"]
     return rows
 
 
@@ -109,8 +117,10 @@ def distinct_causes(rows: list[dict]) -> dict[str, dict]:
             c = out.setdefault(key, {"label": label, "tests": [], "weight": 0, "severity": ""})
             c["tests"].append(r["test_id"])
             c["weight"] = max(c["weight"], weights.get(r.get("priority", "P2"), 2))
-            if _ORDER.index(r["severity"]) > (_ORDER.index(c["severity"]) if c["severity"] else -1):
-                c["severity"] = r["severity"]
+            # From each affected test's own priority, not from severities other causes lifted it to.
+            sev = r.get("base_severity", r["severity"])
+            if _ORDER.index(sev) > (_ORDER.index(c["severity"]) if c["severity"] else -1):
+                c["severity"] = sev
     return out
 
 
@@ -202,9 +212,16 @@ def concise_actual(actual: str, error_message: str = "", limit: int = 220) -> st
     expected = re.search(r"['\"]([^'\"]{1,80})['\"]", error_message or "")
     head = f"Not shown: {expected.group(1)!r}. " if expected and "contain" in (error_message or "") else ""
     room = max(40, limit - len(head) - 40)
-    return f"{head}Page text (first {room} characters): {a[:room].rstrip()}…"
+    return f"{head}Page text (start): {clip(a, room)}"
 
 
 def clip(text: Any, limit: int = 300) -> str:
+    """Shortened at a word boundary, never mid-word."""
     s = "" if text is None else str(text)
-    return s if len(s) <= limit else s[:limit - 1].rstrip() + "…"
+    if len(s) <= limit:
+        return s
+    cut = s[:limit - 1]
+    space = cut.rfind(" ")
+    if space > limit * 0.6:
+        cut = cut[:space]
+    return cut.rstrip(" ,;:-") + "…"

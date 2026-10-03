@@ -394,29 +394,37 @@ def _prio_for(severity: str) -> str:
 
 
 def missing_coverage(db: Session, run: TestRun) -> list[str]:
-    """Deterministic coverage gaps: observed pages/forms/journeys with no executed test touching them."""
-    dr = db.scalars(select(DiscoveryRun).where(DiscoveryRun.project_id == run.project_id, DiscoveryRun.status == "completed")
+    """Deterministic coverage gaps: observed pages/forms with no executed test (see analysis/coverage.py)."""
+    from app.services.analysis.coverage import coverage_gaps
+
+    dr = db.scalars(select(DiscoveryRun).where(DiscoveryRun.project_id == run.project_id,
+                                               DiscoveryRun.status.in_(["completed", "partial"]))
                     .order_by(DiscoveryRun.created_at.desc()).limit(1)).first()
     if not dr:
         return []
-    executed = db.scalars(select(TestCase).join(TestResult, TestResult.test_case_id == TestCase.id)
-                          .where(TestResult.run_id == run.id)).unique().all()
-    pages_touched = {r for t in executed for r in (t.source or {}).get("page_refs", [])}
-    routes_touched = {t.target_url for t in executed}
-    elements_touched = {r for t in executed for r in (t.source or {}).get("element_refs", [])}
-    gaps = []
-    for p in dr.app_map.get("pages", []):
-        if p["page_key"] not in pages_touched and p["route"] not in routes_touched:
-            gaps.append(f"Page {p['route']} ({', '.join(p.get('page_kinds', []))}) has no executed test")
-        for f in p.get("forms", []):
-            if f.get("fields") and not (set(f["fields"]) & elements_touched):
-                gaps.append(f"Form {f['form_key']} on {p['route']} has no executed test covering its fields")
-    cats = {t.category for t in executed}
-    for c in ("functional", "validation", "negative", "boundary", "navigation", "authentication", "session",
-              "error_handling", "responsive"):
-        if c not in cats:
-            gaps.append(f"No executed tests in category '{c}'")
-    return cap(gaps, 30)
+    finals = list(db.scalars(select(TestResult).where(TestResult.run_id == run.id, TestResult.is_final.is_(True))))
+    tests = list(db.scalars(select(TestCase).where(TestCase.id.in_({r.test_case_id for r in finals} or {""}))))
+    skipped = {r.test_case_id for r in finals if r.status == "SKIPPED"}
+    return coverage_gaps(dr.app_map, tests, skipped)
+
+
+_PRIO_SEV = {"P0": "Critical", "P1": "High", "P2": "Medium", "P3": "Low"}
+
+
+def _confirmed_causes(failures: list[TestResult], per_failure: dict) -> list[dict]:
+    """Confirmed defect clusters with their severity, so the AI summary's tone can match them."""
+    out: dict[str, dict] = {}
+    for r in failures:
+        a = per_failure.get(r.id)
+        if not a or (a.details or {}).get("bucket") != "application_defect":
+            continue
+        c = out.setdefault(a.cluster_key or r.id, {"cause": a.root_cause_hypothesis[:200], "tests": [], "severity": "Low"})
+        c["tests"].append(r.test_key)
+        sev = r.severity or "Low"
+        if ["Low", "Medium", "High", "Critical"].index(sev if sev in _PRIO_SEV.values() else "Low") > \
+                ["Low", "Medium", "High", "Critical"].index(c["severity"]):
+            c["severity"] = sev
+    return list(out.values())[:30]
 
 
 def analyze_run(db: Session, run: TestRun, *, org_id: str, job_id: str | None, budget=None) -> AIAnalysis:
@@ -451,6 +459,7 @@ def analyze_run(db: Session, run: TestRun, *, org_id: str, job_id: str | None, b
             "run": {"id": run.run_key, "total": run.total, "passed": run.passed, "failed": run.failed,
                     "blocked": run.blocked, "skipped": run.skipped, "environment": run.environment},
             "outcomes_by_category": dict(by_bucket),
+            "confirmed_causes": _confirmed_causes(failures, per_failure),
             "clusters": cap(det_clusters, 40),
             "deterministic_coverage_gaps": cap(gaps, 20),
         }

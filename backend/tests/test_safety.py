@@ -117,7 +117,7 @@ def test_report_states_what_safe_mode_did_not_run():
             "TC-2": "Safe mode: this test would create data on the production site (a subscription, message or account)",
             "TC-3": "Safe mode: form submission limit reached (5 per run on a production site)"}}})
     lines = not_tested([], run, [], 0)
-    assert any(l.startswith("Safe mode (production): 3 test(s) were not run") and "1 login attempts" in l for l in lines)
+    assert any(l.startswith("Safe mode (production): 3 test(s) were not run") and "1 login attempt," in l for l in lines)
 
 
 def test_loosening_safe_mode_is_an_admin_decision():
