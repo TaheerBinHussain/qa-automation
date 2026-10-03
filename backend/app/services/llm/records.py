@@ -12,7 +12,7 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
-from app.core.redaction import redact_obj, redact_text
+from app.core.redaction import Pseudonymizer, redact_obj, redact_text
 from app.models import AIGeneration
 from app.models.enums import UsageKind
 from app.services.llm.client import LLMClient, LLMResponse, LLMUnavailable, get_llm
@@ -44,7 +44,9 @@ def run_llm(
     llm = llm or get_llm()
     if hasattr(llm, "for_task"):
         llm = llm.for_task(template.name)
-    safe_context = redact_obj(context, extra_secrets=extra_secrets or [], pii=True)
+    # Secrets are removed for good; personal data is replaced by placeholders that are restored in the answer.
+    pseudo = Pseudonymizer()
+    safe_context = pseudo.apply(redact_obj(context, extra_secrets=extra_secrets or []))
     user_prompt = _dump(safe_context)
     context_hash = hashlib.sha256(user_prompt.encode()).hexdigest()
     storage = get_storage()
@@ -76,6 +78,7 @@ def run_llm(
         raise
 
     heartbeat(job_id)
+    resp.data = pseudo.restore(resp.data)
     gen.model = (resp.model or "")[:120]
     gen.provider = (resp.provider or "")[:40]
     gen.tokens_in, gen.tokens_out, gen.latency_ms = resp.tokens_in, resp.tokens_out, resp.latency_ms

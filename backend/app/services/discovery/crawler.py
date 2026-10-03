@@ -565,7 +565,8 @@ class Crawler:
             "status_code": status,
             "headings": extracted.get("headings", []),
             "hidden_texts": extracted.get("hidden_texts", []),
-            "visible_text": redact_text(extracted.get("visible_text", ""), extra_secrets=self.secrets, pii=True),
+            # Public page content is kept exact (tests assert it); secrets are still removed.
+            "visible_text": redact_text(extracted.get("visible_text", ""), extra_secrets=self.secrets),
             "meta_description": extracted.get("meta_description", ""),
             "observed_error_texts": extracted.get("error_texts", []),
             "forms": forms_out,

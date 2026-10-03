@@ -349,7 +349,7 @@ class PlaywrightAdapter(ExecutionAdapter):
                 snap = json.dumps({"url": raw["url"], "title": await page.title(),
                                    "visible_text": redact_text(body_text, extra_secrets=secrets)[:20000],
                                    "html": redact_text(html, extra_secrets=secrets)[:300000]})
-                raw["page_text"] = redact_text(body_text, extra_secrets=secrets, pii=True)[:3000]
+                raw["page_text"] = redact_text(body_text, extra_secrets=secrets)[:3000]
                 raw["evidence"].append(await ctx.evidence_sink(test.test_key, attempt, "dom_snapshot", snap.encode(),
                                                                "application/json", None, {}))
             except Exception:

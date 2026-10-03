@@ -318,7 +318,13 @@ def build_report_data(db: Session, run: TestRun) -> dict:
         },
     }
     # Report keys are platform-defined (e.g. the 'session' test category), so only values are scrubbed.
-    return redact_obj(data, mask_keys=False)
+    # Personal data is redacted at display time, and only in content captured from the site.
+    return redact_obj(data, mask_keys=False, pii_keys=CAPTURED_CONTENT_KEYS)
+
+
+# Report fields that hold text captured from the site during the run (as opposed to test definitions and ids).
+CAPTURED_CONTENT_KEYS = frozenset({"actual", "page_text", "console_errors", "network_failures", "observations",
+                                   "expected_vs_actual"})
 
 
 GLOSSARY = [

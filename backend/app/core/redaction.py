@@ -1,9 +1,13 @@
 """Secret and personal-data redaction.
 
-Used before (a) writing application logs, (b) sending any content to an LLM,
-and (c) rendering reports. Known secret values (credential passwords, tokens,
-cookies) are registered at runtime so they can be scrubbed verbatim in addition
-to the generic pattern-based redaction.
+Secrets (passwords, tokens, keys) are removed irreversibly wherever text leaves the worker: logs, LLM prompts,
+reports. Personal data is handled differently, because test data and evidence must stay exact:
+
+* stored data (application map, test steps, test data, evidence) is never PII-redacted;
+* LLM prompts get reversible placeholders ([EMAIL_1]...) that are restored in the model's answer (Pseudonymizer);
+* reports redact PII only in captured page content, at display time (redact_obj with pii_keys).
+
+Known secret values are registered at runtime so they can be scrubbed verbatim as well.
 """
 from __future__ import annotations
 
@@ -61,10 +65,17 @@ def _luhn_ok(number: str) -> bool:
 def _mask_card(match: re.Match[str]) -> str:
     return "[REDACTED_CARD]" if _luhn_ok(match.group(0)) else match.group(0)
 
+# Bounded so they never match inside identifiers: digits within a UUID or hash (e.g. "-412345678901") are not a
+# phone number, and "logo@2x.png" is not an email address.
+_EMAIL_RE = re.compile(r"(?<![\w.+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.(?!(?:png|jpe?g|gif|svg|webp|avif)\b)[A-Za-z]{2,}\b")
+# With a country code, or as a separated national number (555-123-4567, (555) 123 4567); never a bare 10-digit run,
+# which is far more often a timestamp or an id.
+_PHONE_RE = re.compile(r"(?<![\w-])(?:\+?\d{1,3}[ .-]?\(?\d{3}\)?[ .-]?\d{3}[ .-]?\d{4}|\(?\d{3}\)?[ .-]\d{3}[ .-]\d{4})(?![\w-])")
+_SSN_RE = re.compile(r"(?<![\w-])\d{3}-\d{2}-\d{4}(?![\w-])")
 _PII_PATTERNS: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"), "[REDACTED_EMAIL]"),
-    (re.compile(r"(?<!\d)\+?\d{1,3}[ .-]?\(?\d{3}\)?[ .-]?\d{3}[ .-]?\d{4}(?!\d)"), "[REDACTED_PHONE]"),
-    (re.compile(r"\b\d{3}-\d{2}-\d{4}\b"), "[REDACTED_SSN]"),
+    (_EMAIL_RE, "[REDACTED_EMAIL]"),
+    (_PHONE_RE, "[REDACTED_PHONE]"),
+    (_SSN_RE, "[REDACTED_SSN]"),
 ]
 
 
@@ -111,8 +122,10 @@ def redact_text(text: str | None, *, extra_secrets: Iterable[str] = (), pii: boo
     return out
 
 
-def redact_obj(obj: Any, *, extra_secrets: Iterable[str] = (), pii: bool = False, mask_keys: bool = True) -> Any:
-    """Recursively redact strings inside dicts/lists. With mask_keys, values under sensitive keys are masked entirely."""
+def redact_obj(obj: Any, *, extra_secrets: Iterable[str] = (), pii: bool = False, mask_keys: bool = True,
+               pii_keys: frozenset[str] = frozenset()) -> Any:
+    """Recursively redact strings inside dicts/lists. With mask_keys, values under sensitive keys are masked entirely.
+    Values under `pii_keys` (e.g. captured page content in a report) are also PII-redacted."""
     extra = list(extra_secrets)
     sensitive_keys = {
         "password", "passwd", "secret", "token", "access_token", "refresh_token", "api_key", "apikey",
@@ -125,10 +138,59 @@ def redact_obj(obj: Any, *, extra_secrets: Iterable[str] = (), pii: bool = False
             if mask_keys and isinstance(k, str) and k.lower() in sensitive_keys and v not in (None, "", [], {}):
                 result[k] = REDACTED
             else:
-                result[k] = redact_obj(v, extra_secrets=extra, pii=pii, mask_keys=mask_keys)
+                result[k] = redact_obj(v, extra_secrets=extra, pii=pii or (isinstance(k, str) and k in pii_keys),
+                                       mask_keys=mask_keys, pii_keys=pii_keys)
         return result
     if isinstance(obj, list):
-        return [redact_obj(v, extra_secrets=extra, pii=pii, mask_keys=mask_keys) for v in obj]
+        return [redact_obj(v, extra_secrets=extra, pii=pii, mask_keys=mask_keys, pii_keys=pii_keys) for v in obj]
     if isinstance(obj, str):
         return redact_text(obj, extra_secrets=extra, pii=pii)
     return obj
+
+
+class Pseudonymizer:
+    """Reversible PII placeholders for text sent to an LLM.
+
+    The model sees [EMAIL_1], [PHONE_1]... instead of personal data; `restore` puts the real values back into its
+    answer, so a generated test can still assert the site's real contact address. Secrets are never restorable:
+    they are removed by redact_text before pseudonymization.
+    """
+
+    def __init__(self) -> None:
+        self._token_of: dict[tuple[str, str], str] = {}
+        self._value_of: dict[str, str] = {}
+
+    def _token(self, kind: str, value: str) -> str:
+        key = (kind, value)
+        if key not in self._token_of:
+            n = sum(1 for k, _ in self._token_of if k == kind) + 1
+            tok = f"[{kind}_{n}]"
+            self._token_of[key] = tok
+            self._value_of[tok] = value
+        return self._token_of[key]
+
+    def text(self, value: str) -> str:
+        for kind, rx in (("EMAIL", _EMAIL_RE), ("PHONE", _PHONE_RE), ("SSN", _SSN_RE)):
+            value = rx.sub(lambda m, k=kind: self._token(k, m.group(0)), value)
+        return value
+
+    def apply(self, obj: Any) -> Any:
+        if isinstance(obj, dict):
+            return {k: self.apply(v) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [self.apply(v) for v in obj]
+        return self.text(obj) if isinstance(obj, str) else obj
+
+    def restore(self, obj: Any) -> Any:
+        if not self._value_of:
+            return obj
+        if isinstance(obj, dict):
+            return {k: self.restore(v) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [self.restore(v) for v in obj]
+        if isinstance(obj, str) and "[" in obj:
+            return _TOKEN_RE.sub(lambda m: self._value_of.get(m.group(0), m.group(0)), obj)
+        return obj
+
+
+_TOKEN_RE = re.compile(r"\[(?:EMAIL|PHONE|SSN)_\d+\]")

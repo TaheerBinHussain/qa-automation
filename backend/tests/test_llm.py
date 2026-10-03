@@ -271,3 +271,36 @@ def test_fit_context_does_not_mutate_shared_batches():
     ctx = {"pages": [page]}
     fit_context(json.loads(json.dumps(ctx)), "s", 10)
     assert len(page["elements"]) == 100 and len(page["text"]) == 5000
+
+
+def test_run_llm_sends_placeholders_and_restores_real_values(tmp_path, monkeypatch):
+    """The model never sees personal data, but its tests use the site's real values (audit item 8, TC-0190)."""
+    import json
+
+    from app.services.llm.client import LLMResponse
+    from app.services.llm.prompts import TEST_GENERATION
+    from app.services.llm.records import run_llm
+
+    sent = {}
+
+    class Model:
+        provider, model, vision_model = "fake", "fake-1", ""
+
+        def complete_json(self, system, user, image_png=None, max_tokens=0):
+            sent["user"] = user
+            data = {"steps": [{"action": "assert_attribute", "value": "href=mailto:[EMAIL_1]"}]}
+            return LLMResponse(data=data, raw_text=json.dumps(data), provider="fake", model="fake-1")
+
+    class DB:
+        def add(self, obj):
+            obj.id = "gen-1"
+
+        def flush(self):
+            pass
+
+    monkeypatch.setattr("app.services.llm.records.get_storage", lambda: type("S", (), {
+        "put": lambda self, key, data, ct: type("O", (), {"key": key})()})())
+    resp, _ = run_llm(DB(), template=TEST_GENERATION, context={"text": "Email Info@zahrun.com, password=hunter2"},
+                      org_id=None, project_id=None, llm=Model())
+    assert "Info@zahrun.com" not in sent["user"] and "[EMAIL_1]" in sent["user"] and "hunter2" not in sent["user"]
+    assert resp.data["steps"][0]["value"] == "href=mailto:Info@zahrun.com"
