@@ -283,6 +283,7 @@ def validate_test(spec: dict, app_map: dict, scope: Scope, base_url: str, *, ind
     current: dict | None = None  # the observed page the next step runs on (None when unknown)
     last_page: dict | None = None  # the last page known for sure (a form submit usually stays or re-renders there)
     typed: list[str] = []  # values the test itself entered
+    clicked_href = ""  # path of the last link clicked: where the test assumes the click goes
 
     if not steps or steps[0].get("action") not in ("goto", "set_viewport", "api_request"):
         rep.issues.append("Test does not start by navigating to an in-scope URL")
@@ -320,6 +321,13 @@ def validate_test(spec: dict, app_map: dict, scope: Scope, base_url: str, *, ind
             rep.issues.append(f"Step {i}: browsers do not navigate to '{str(value).split(':')[0]}:' links during "
                               "automation; assert the link's href instead (assert_attribute value=\"href=tel:...\")")
             rep.blocking = True
+        if action in ("assert_url", "wait_for_url") and value and clicked_href and not s.get("soft") \
+                and str(value).strip().rstrip("/") and str(value).strip().rstrip("/") in clicked_href:
+            # The expected URL is the clicked link's href; a script may handle the click instead (Zahrun's 'Search' link
+            # opens a drawer, TC-0335), so a different URL needs review rather than counting as a defect.
+            s["soft"] = True
+            inferred.append(f"Step {i}: expected URL {str(value)[:60]!r} comes from the clicked link's href, not from "
+                            "observed navigation; checked as a soft expectation")
         if action == "assert_url" and value:
             raw = str(value).strip("/") if str(value).startswith("/") and str(value).endswith("/") and len(str(value)) > 2 else str(value)
             if not raw.startswith("^"):
@@ -377,6 +385,7 @@ def validate_test(spec: dict, app_map: dict, scope: Scope, base_url: str, *, ind
             href = (el or {}).get("href") or ""
             same_page_anchor = "#" in href and current is not None and _path(href) == _path(current.get("route", ""))
             if href and not same_page_anchor and scope.is_url_allowed(urljoin(base_url, href)):
+                clicked_href = _path(href)
                 visited.append(_path(href))
                 navigated.append(_path(href))
                 exact = idx.page_at(href)

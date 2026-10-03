@@ -328,3 +328,12 @@ def test_after_a_submit_the_last_known_page_binds_the_check(scope):
         {"action": "assert_validation_message", "locator": {"strategy": "role", "role": "textbox", "value": "EMAIL"}}]},
         m, scope, BASE, indexes=build_index(m))
     assert spec["steps"][2]["locator"]["element_ref"] == "E-2" and spec["steps"][2]["soft"] is True
+
+
+def test_url_expected_from_a_clicked_links_href_is_soft(shop, scope):
+    # TC-0335: 'Search' links to /search, but the theme opens a drawer instead of navigating.
+    spec, _ = run({"title": "Navigate to the catalog via 'Catalog'", "steps": [
+        {"action": "goto", "value": "/"},
+        {"action": "click", "locator": {"strategy": "role", "role": "link", "value": "Catalog"}},
+        {"action": "assert_url", "value": "/collections/all"}]}, shop, scope)
+    assert spec["steps"][2]["soft"] is True
