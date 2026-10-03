@@ -80,9 +80,11 @@ def _el(key, name, role, href=""):
 
 @pytest.fixture
 def shop():
-    page = {"page_key": "P-001", "route": "/collections/4mm", "url": BASE + "/collections/4mm", "title": "4mm",
+    # A slideshow revealed 'Slide 1 of 3' during discovery: new content elsewhere, not a change in the cart link.
+    states = [{"effect": "reveal", "changes": [], "revealed_names": ["Slide 1 of 3"], "count_changes": {}}]
+    page = {"states": states, "page_key": "P-001", "route": "/collections/4mm", "url": BASE + "/collections/4mm", "title": "4mm",
             "visible_text": "4mm 7 products Sort NovoFine 32G $49.99 1 review", "headings": [], "hidden_texts": [],
-            "forms": [], "states": [], "requires_auth": False, "status_code": 200, "page_kinds": ["catalog"],
+            "forms": [], "requires_auth": False, "status_code": 200, "page_kinds": ["catalog"],
             "elements": [_el("E-0971", "Cart", "link", BASE + "/cart"), _el("E-0352", "Search our store", "searchbox"),
                          _el("E-0353", "Search", "button")]}
     return {"pages": [page]}

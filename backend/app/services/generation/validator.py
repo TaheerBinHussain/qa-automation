@@ -126,8 +126,12 @@ class MapIndex:
         """Expected text checked inside one element: only that element's own text counts (a cart link observed
         as 'Cart' never showed '1'), plus text discovery saw appear on its page after an interaction."""
         t = _norm_text(text).strip("'\"")
+        if not t:
+            return False
         own = _norm_text(" | ".join(str(el.get(k) or "") for k in ("accessible_name", "text", "label", "placeholder")))
-        return bool(t) and (t in own or t in self.page_changes.get(el.get("_page", ""), ""))
+        # Whole words: a '1' inside '$1.99' or 'E-0971' is not the counter showing 1.
+        rx = re.compile(r"(?<![\w$.])" + re.escape(t) + r"(?![\w.])")
+        return bool(rx.search(own) or rx.search(self.page_changes.get(el.get("_page", ""), "")))
 
     def url_observed(self, value: str) -> bool:
         v = _norm_url(value)
@@ -186,7 +190,6 @@ def build_index(app_map: dict) -> MapIndex:
         urls += [l.get("href", "") if isinstance(l, dict) else str(l) for l in p.get("links", []) or []]
         changes[p.get("page_key", "")] = _norm_text(" | ".join(
             [c.get("after", "") for st in p.get("states", []) or [] for c in st.get("changes", [])] +
-            [n for st in p.get("states", []) or [] for n in st.get("revealed_names", [])] +
             [str(v) for st in p.get("states", []) or [] for v in (st.get("count_changes") or {}).values()]))
         for f in p.get("forms", []):
             if f.get("global_key"):
