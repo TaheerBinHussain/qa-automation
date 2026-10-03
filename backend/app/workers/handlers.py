@@ -45,7 +45,7 @@ from app.models import (
 from app.models.enums import JobStatus, JobType, UsageKind, WebhookEvent
 from app.schemas.domain import ExecutionResult
 from app.services import jobs as jobsvc
-from app.services.analysis.analyzer import analyze_failure, analyze_run
+from app.services.analysis.analyzer import analyze_failures, analyze_run
 from app.services.audit import Actor, audit
 from app.services.credentials import build_auth_config, get_session_state
 from app.services.discovery.crawler import DiscoveryConfig, discover
@@ -621,40 +621,23 @@ def handle_analysis(db: Session, job: Job) -> dict:
     db.commit()
     only = set(job.input.get("test_result_ids") or [])
     failures = list(db.scalars(select(TestResult).where(TestResult.run_id == run.id, TestResult.is_final.is_(True),
-                                                        TestResult.status.in_(["FAILED", "BLOCKED"]))))
+                                                        TestResult.status.in_(["FAILED", "BLOCKED", "ENVIRONMENT"]))))
     already = set(db.scalars(select(AIAnalysis.test_result_id).where(AIAnalysis.run_id == run.id, AIAnalysis.scope == "failure")))
-    analyzed, errors = 0, []
     todo = [f for f in failures if (not only or f.id in only) and (f.id not in already or job.input.get("force"))]
-    by_signature: dict[str, AIAnalysis] = {}
-    for i, r in enumerate(todo):
-        if jobsvc.is_cancel_requested(job.id):
-            break
-        jobsvc.update_progress(job.id, int(90 * i / max(1, len(todo))), f"Analyzing failure {r.test_key}")
-        prior = by_signature.get(r.failure_signature) if r.failure_signature else None
-        if prior is not None:
-            # Identical failure fingerprint: share the analysis instead of spending another LLM call.
-            db.add(AIAnalysis(
-                run_id=run.id, test_result_id=r.id, scope="failure", test_key=r.test_key, classification=prior.classification,
-                summary=f"Same failure signature as {prior.test_key}. {prior.summary}", expected_vs_actual=prior.expected_vs_actual,
-                root_cause_hypothesis=prior.root_cause_hypothesis, evidence_refs=prior.evidence_refs, confidence=prior.confidence,
-                is_uncertain=prior.is_uncertain, cluster_key=r.failure_signature,
-                details={**(prior.details or {}), "shared_from": prior.test_key}, provider=prior.provider, model=prior.model,
-                prompt_version=prior.prompt_version, generation_id=prior.generation_id))
-            db.commit()
-            analyzed += 1
-            continue
+    errors: list[dict] = []
+    analyzed = 0
+    if todo:
+        def progress(i: int, n: int, key: str) -> None:
+            jobsvc.update_progress(job.id, int(90 * i / max(1, n)), f"Analyzing failure cluster {i + 1}/{n} ({key})")
+
         try:
-            cap = settings.max_ai_failure_analyses
-            a = analyze_failure(db, run, r, org_id=project.org_id, job_id=job.id,
-                                use_llm=not cap or analyzed < cap)
-            if r.failure_signature:
-                by_signature[r.failure_signature] = a
-            db.commit()  # keep each analysis even if a later one fails
-            analyzed += 1
+            # Every failure is classified by rules; identical failures form one cluster with one conclusion.
+            analyzed = len(analyze_failures(db, run, todo, org_id=project.org_id, job_id=job.id, progress=progress))
+            db.commit()
         except Exception as exc:
             db.rollback()
-            logger.exception("analysis failed for %s", r.test_key)
-            errors.append({"test_id": r.test_key, "error": str(exc)[:200]})
+            logger.exception("failure analysis failed for %s", run.run_key)
+            errors.append({"scope": "failures", "error": str(exc)[:200]})
     if not only:
         try:
             analyze_run(db, run, org_id=project.org_id, job_id=job.id)

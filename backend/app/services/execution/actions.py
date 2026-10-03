@@ -305,6 +305,20 @@ async def execute_step(ctx: StepContext, step: TestStep) -> dict:
             raise StepFailure(f"{len(errs)} uncaught first-party script error(s): {errs[0]['text'][:200]}",
                               kind="application", actual="; ".join(e["text"][:120] for e in errs[:3]))
         return meta
+    if a == "assert_no_script_execution":
+        # Direct evidence for injection tests: the probe payload sets window.__qa_xss when (and only when) it executes.
+        await ctx.telemetry.wait_for_quiet(page)
+        ran = []
+        for frame in page.frames:
+            try:
+                if await frame.evaluate("() => typeof window.__qa_xss !== 'undefined'"):
+                    ran.append(frame.url[:200])
+            except Exception:
+                continue
+        if ran:
+            raise StepFailure("Injected script executed: the test payload set window.__qa_xss", kind="security",
+                              actual="script executed in: " + ", ".join(ran[:3]), details={"executed_in": ran[:5]})
+        return meta
     if a == "assert_http_ok":
         await ctx.telemetry.wait_for_quiet(page)
         rate_limited, problems = ctx.telemetry.page_load_problems()

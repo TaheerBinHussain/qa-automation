@@ -457,11 +457,11 @@ class _Builder:
                  source=src, target_url=route, expected_result="Special characters are handled safely without server errors.",
                  risk="Injection-style input causes crashes or data exposure.", confidence=0.8)
         self.add(title="Search input with script tag is rendered inert", category="security", priority="P1",
-                 steps=run("<script>window.__qa_xss=1</script>") + [_step("assert_http_ok", "No server error"),
-                                                                    _step("assert_no_console_errors", "No script errors")],
+                 steps=run("<script>window.__qa_xss=1</script>") + [
+                     _step("assert_no_script_execution", "The injected script did not run (direct XSS check)"),
+                     _step("assert_http_ok", "No server error")],
                  source=src, target_url=route, expected_result="Input is escaped and not executed.",
-                 risk="Reflected XSS vulnerability.", confidence=0.6,
-                 inferred_items=["Script execution is inferred from console errors only"])
+                 risk="Reflected XSS vulnerability.", confidence=0.85, tags=["security-probe"])
         self.add(title="Empty search is handled", category="validation", priority="P3",
                  steps=run("") + [_step("assert_http_ok", "No server error on empty search")],
                  source=src, target_url=route, expected_result="Empty search is ignored or prompts for input without errors.",

@@ -421,7 +421,7 @@ class PlaywrightAdapter(ExecutionAdapter):
 _LOGOUT_RE = re.compile(r"log[\s_-]?out|sign[\s_-]?out|log[\s_-]?off", re.I)
 
 
-SOFT_KINDS = {"assertion", "quality", "application", "locator", "auth", "unverified"}
+SOFT_KINDS = {"assertion", "quality", "application", "locator", "auth", "unverified", "security"}
 # Outcomes that could not evaluate the product at all (reported BLOCKED, with no severity).
 NOT_EVALUATED_KINDS = {"captcha", "credentials"}
 CREDENTIAL_PLACEHOLDER = re.compile(r"\{\{\s*credential\.", re.I)

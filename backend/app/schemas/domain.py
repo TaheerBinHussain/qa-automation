@@ -52,6 +52,8 @@ BROWSER_ACTIONS = {
     "assert_visible", "assert_hidden", "assert_text", "assert_not_text", "assert_url", "assert_title",
     "assert_value", "assert_enabled", "assert_disabled", "assert_checked", "assert_count", "assert_attribute",
     "assert_no_console_errors", "assert_http_ok", "assert_validation_message",
+    # security: the test's own probe payload sets window.__qa_xss; this checks it never ran
+    "assert_no_script_execution",
     # read-only quality audits
     "audit_accessibility", "audit_performance", "audit_seo", "audit_security", "audit_links", "audit_images",
     "audit_keyboard", "assert_no_horizontal_scroll", "assert_in_viewport",

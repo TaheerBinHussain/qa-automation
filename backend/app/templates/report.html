@@ -249,7 +249,9 @@
     {% if f.how_to_fix %}<div class="fix" style="margin-top:6px"><div class="lbl">How to fix</div><ul>{% for t in f.how_to_fix %}<li>{{ t }}</li>{% endfor %}</ul></div>{% endif %}
     {% if thumbs.get(f.test_id) %}<img class="shot" src="{{ thumbs[f.test_id] }}" alt="Screenshot at failure">{% endif %}
     <div class="small muted" style="margin-top:4px">Evidence: {% for e in f.evidence %}{{ e.kind | replace('_', ' ') }}{% if e.step %} (step {{ e.step }}){% endif %}{% if not loop.last %}, {% endif %}{% else %}none{% endfor %}{% if f.evidence_unavailable_reason %} — {{ f.evidence_unavailable_reason }}{% endif %} · attempts: {{ f.attempts }}</div>
-    {% if f.ai %}<div class="aibox"><span class="band ai">AI-inferred</span> <b>{{ f.ai.classification | replace('_', ' ') }}</b> · confidence {{ (f.ai.confidence * 100) | round | int }}%{% if f.ai.uncertain %} · uncertain{% endif %}<br>{{ f.ai.hypothesis }} <span class="muted small">({{ f.ai.provider }} / {{ f.ai.model }})</span></div>{% endif %}
+    {% if f.ai %}<div class="aibox">{% if f.ai.rule_based %}<span class="band fact">Rule-based on observed evidence</span>{% else %}<span class="band ai">AI-inferred</span>{% endif %} <b>{{ f.ai.classification | replace('_', ' ') }}</b> · confidence {{ (f.ai.confidence * 100) | round | int }}%{% if f.ai.uncertain %} · needs review{% endif %}<br>{{ f.ai.hypothesis }}
+      {% if f.ai.evidence %}<div class="small" style="margin-top:3px"><b>Evidence:</b> {{ f.ai.evidence | join(' · ') }}</div>{% endif %}
+      <span class="muted small">({{ f.ai.provider }} / {{ f.ai.model }}{% if f.ai.ai_status and not f.ai.rule_based %}{% elif f.ai.ai_status %}; AI: {{ f.ai.ai_status }}{% endif %})</span></div>{% endif %}
   </div>
   {% else %}<p class="ok">✓ No failed or blocked tests.</p>{% endfor %}
 </div>
@@ -314,11 +316,15 @@
 
   <!-- ============================================================== 8 -->
   <section>
-    <h2>8. Recommendations <span class="band ai">AI-inferred</span></h2>
+    <h2>8. Recommendations</h2>
+    <p class="muted">Site fixes are listed only for confirmed application defects, each backed by evidence from its own check.
+      Problems in the tests themselves are listed separately: they need test changes, not site changes.</p>
     <div class="grid2">
       <div><h3>For developers</h3><table><tr><th>Priority</th><th>Action</th></tr>{% for x in r.recommendations.developer %}<tr><td>{{ x.priority }}</td><td>{{ x.title }}{% if x.tests %}<div class="muted small">{{ x.tests | join(', ') }}</div>{% endif %}</td></tr>{% else %}<tr><td colspan="2">None</td></tr>{% endfor %}</table></div>
       <div><h3>For QA</h3><table><tr><th>Priority</th><th>Action</th></tr>{% for x in r.recommendations.qa %}<tr><td>{{ x.priority }}</td><td>{{ x.title }}{% if x.tests %}<div class="muted small">{{ x.tests | join(', ') }}</div>{% endif %}</td></tr>{% else %}<tr><td colspan="2">None</td></tr>{% endfor %}</table></div>
     </div>
+    <h3>Fix the tests</h3>
+    <table><tr><th>Priority</th><th>Action</th></tr>{% for x in r.recommendations.test %}<tr><td>{{ x.priority }}</td><td>{{ x.title }}{% if x.tests %}<div class="muted small">{{ x.tests | join(', ') }}</div>{% endif %}</td></tr>{% else %}<tr><td colspan="2">None</td></tr>{% endfor %}</table>
   </section>
 
   <!-- ============================================================== 9 -->

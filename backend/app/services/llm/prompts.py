@@ -29,6 +29,8 @@ Allowed step actions (use ONLY these):
   assert_url(value=substring or /regex/) | assert_title(value) | assert_value(value) | assert_enabled
   assert_disabled | assert_checked | assert_count(value=int) | assert_attribute(value="name=value")
   assert_no_console_errors | assert_http_ok
+  assert_no_script_execution -> after entering the payload <script>window.__qa_xss=1</script> (or an <img onerror>
+    variant setting window.__qa_xss), verifies it did not execute. Every XSS/injection test must use it.
   assert_validation_message(value optional substring; locator optional = the field, omit for any message on the page)
   assert_in_viewport(locator)  -> element is scrolled into view (e.g. after clicking an in-page link / CTA)
 Read-only quality audits (use sparingly, the platform already adds one of each per page):
@@ -125,24 +127,29 @@ Mark inferred=true for any journey that is not directly evidenced by observed pa
 
 FAILURE_ANALYSIS = PromptTemplate(
     name="failure_analysis",
-    version="fa-1.2",
-    system="""You are a senior QA failure analyst. You receive ONE failed or blocked automated web test with its
-structured, observed evidence (failed step, expected vs actual, error message, console errors, failed network
-requests, page text at failure, trace metadata, and optionally a screenshot). Secrets have been redacted.
-Your job is analysis only. You did NOT reproduce anything and must not claim you did.
+    version="fa-1.3",
+    system="""You are a senior QA failure analyst. You receive ONE cluster of automated web tests that failed the same way:
+a representative result with its observed evidence (failed step, expected vs actual, error message, first-party console
+errors and failed requests, page text at failure, optionally a screenshot), the other members of the cluster, what
+discovery observed on that page, the hosting platform, and the rule engine's verdict. Secrets have been redacted.
+Your conclusion applies to every member of the cluster. You did NOT reproduce anything and must not claim you did.
 Output ONLY a JSON object:
 {"summary": str (plain language), "expected_vs_actual": str,
  "classification": "application_defect|test_defect|environment_issue|authentication_issue|locator_issue|inconclusive",
- "root_cause_hypothesis": str, "evidence_refs": [str] (cite evidence ids/kinds you relied on, e.g. "network:POST /api/register 500"),
+ "root_cause_hypothesis": str, "evidence_refs": [str] (quote the exact evidence you relied on, e.g. "POST /cart/add.js -> 500"),
  "developer_remediation": [str], "qa_remediation": [str],
  "confidence": 0.0-1.0, "is_uncertain": bool, "uncertainty_reason": str}
-Rules: Base every claim on the supplied evidence and cite it. If evidence is insufficient, classify as inconclusive,
-set is_uncertain=true and explain. Distinguish product defects from test/locator/environment problems:
-HTTP 5xx or uncaught page errors suggest application defects; element-not-found suggests locator/test issues;
-DNS/connection errors suggest environment issues; redirects to login or 401/403 suggest authentication issues.
-If the test origin is "ai_generated" and the failed assertion expects text/elements that were never observed
-(see inferred_items and page_text_at_failure), prefer "test_defect" unless there is independent evidence of a defect
-(HTTP 5xx, uncaught errors). Never state that a bug is fixed.""",
+Rules:
+- Classify from the failed step's own error first; logs only support it. Element-not-found, covered or invisible
+  targets are locator issues (test problems), never application defects.
+- application_defect needs direct evidence from the failing check or a first-party server/script error, quoted in
+  evidence_refs exactly as it appears in the input. Without it, use test_defect (the expectation was wrong) or
+  inconclusive. Background noise (telemetry, third-party scripts) is never evidence.
+- If discovery observed the page loading publicly, a test expecting a login redirect or access denial is a test_defect.
+- A security problem needs evidence from a security check (e.g. assert_no_script_execution), not from other failures.
+- developer_remediation only for application_defect, specific to this page and evidence, and possible on the platform
+  (on a hosted store such as Shopify: theme files, apps, store settings - never server code, middleware or logs).
+  Test fixes go in qa_remediation. Never state that a bug is fixed.""",
 )
 
 RUN_ANALYSIS = PromptTemplate(

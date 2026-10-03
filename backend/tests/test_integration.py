@@ -367,3 +367,82 @@ def test_cancel_run_closes_out_safely(client, app_map):
     with SessionLocal() as db:
         types = {j.job_type: j.status for j in db.scalars(select(Job).where(Job.run_id == run["id"]))}
     assert types["TEST_EXECUTION"] == "CANCELLED" and "RESULT_NORMALIZATION" in types
+
+
+def test_failure_analysis_clusters_and_guards_ai_conclusions(client, app_map, monkeypatch):
+    """Audit items 14-18: one conclusion per cluster, AI only where rules are not decisive, defects need evidence."""
+    import json as _json
+
+    from app.db.session import SessionLocal
+    from app.models import AIAnalysis, Recommendation, StepResult, TestResult, TestRun
+    from app.services.analysis.analyzer import analyze_failures
+
+    def answer(system, user):
+        ctx = _json.loads(user)
+        rep = ctx["cluster"]["members"][0]["test_id"]
+        if ctx["result"]["error_message"].startswith("Locator expected to have value"):
+            return {"summary": "Sort selection is not kept", "classification": "application_defect",
+                    "root_cause_hypothesis": "The sort dropdown resets after selection.",
+                    "evidence_refs": ["Locator expected to have value 'price-ascending'"],
+                    "developer_remediation": ["Inspect server logs for the collection request",
+                                              "Fix the sort control in the collection template"],
+                    "qa_remediation": [], "confidence": 0.8, "is_uncertain": False}
+        return {"summary": f"{rep} is broken", "classification": "application_defect",
+                "root_cause_hypothesis": "The backend is down.", "evidence_refs": ["network:GET /api/inventory 503"],
+                "developer_remediation": ["Restart the backend"], "qa_remediation": [], "confidence": 0.9, "is_uncertain": False}
+
+    fake = FakeLLM(answer)
+    monkeypatch.setattr("app.services.analysis.analyzer.get_llm", lambda: fake)
+    monkeypatch.setattr("app.services.llm.records.get_llm", lambda: fake)
+    h, pid, target, env, dr_id, org_id = _seed_project_with_map(client, app_map)
+    ids = []
+    for title in ("Pause slideshow", "Sort products A", "Sort products B", "Banner text"):
+        r = client.post(f"/api/v1/projects/{pid}/tests", headers=h, json={
+            "title": title, "expected_result": "works", "steps": [{"action": "goto", "value": "/"}, {"action": "assert_http_ok"}]})
+        ids.append(r.json()["id"])
+        client.post(f"/api/v1/tests/{r.json()['id']}/approve", headers=h)
+    run_id = client.post(f"/api/v1/projects/{pid}/runs", headers=h, json={}).json()["id"]
+    now = datetime.now(timezone.utc)
+    with SessionLocal() as db:
+        run = db.get(TestRun, run_id)
+        planned = {p["test_case_id"]: p for p in run.config["tests"]}
+
+        def result(i, **kw):
+            p = planned[ids[i]]
+            r = TestResult(run_id=run.id, test_case_id=ids[i], test_case_version_id=p["version_id"], test_key=p["test_key"],
+                           test_version=1, status="FAILED", expected="works", started_at=now, finished_at=now, finalized=True,
+                           environment={"platform": "shopify"}, failed_step_index=2, **kw)
+            db.add(r)
+            db.flush()
+            return r
+
+        loc = result(0, error_type="Locator", error_message="click failed: another element covers it",
+                     failed_step="Step 2: Click Pause slideshow",
+                     network_failures=[{"method": "POST", "url": "http://localhost:8088/cart/add.js", "status": 500}])
+        db.add(StepResult(test_result_id=loc.id, step_index=2, action="click", status="failed", created_at=now,
+                          details={"reason": "covered"}, locator_used={"used": "role=button[name='Pause slideshow']"}))
+        sorts = [result(i, error_type="Assertion", error_message="Locator expected to have value 'price-ascending'",
+                        actual="manual", url=f"http://localhost:8088/collections/{n}", failed_step="Step 2: Sort keeps value")
+                 for i, n in ((1, "a"), (2, "b"))]
+        banner = result(3, error_type="Assertion", error_message="Expected page to contain 'Welcome back'", actual="Hello")
+        db.commit()
+        out = analyze_failures(db, run, [loc, *sorts, banner], org_id=org_id, job_id=None)
+        db.commit()
+        by = {a.test_key: a for a in db.scalars(select(AIAnalysis).where(AIAnalysis.run_id == run.id))}
+        k = {r.id: r.test_key for r in (loc, *sorts, banner)}
+
+        assert len(out) == 4 and fake.calls == 2  # the locator failure is decided by rules; the two sorts are one cluster
+        lo = by[k[loc.id]]
+        assert lo.classification == "locator_issue" and lo.provider == "rules" and lo.details["bucket"] == "test_issue"
+        a, b = by[k[sorts[0].id]], by[k[sorts[1].id]]
+        assert a.cluster_key == b.cluster_key and a.classification == b.classification == "application_defect"
+        assert a.details["developer_actions"] == ["Fix the sort control in the collection template"]  # server logs dropped
+        bn = by[k[banner.id]]
+        assert bn.classification == "inconclusive" and bn.details["bucket"] == "needs_review"  # evidence not in the run
+        assert "without citing evidence" in bn.details["uncertainty_reason"]
+        recs = list(db.scalars(select(Recommendation).where(Recommendation.run_id == run.id)))
+        dev = [r for r in recs if r.audience == "developer"]
+        assert [r.title for r in dev] == ["Fix the sort control in the collection template"]
+        assert sorted(dev[0].related_test_keys) == sorted([k[sorts[0].id], k[sorts[1].id]])
+        assert any(r.audience == "test" and k[loc.id] in r.related_test_keys for r in recs)
+        assert not any("Restart the backend" in r.title for r in recs)

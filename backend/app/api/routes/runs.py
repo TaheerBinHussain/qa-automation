@@ -374,7 +374,7 @@ def analyze_failure_ep(result_id: str, p: Principal = Depends(get_principal), db
     if not r:
         raise HTTPException(404, "Result not found")
     run = _run(db, r.run_id, p, Role.EDITOR)
-    if r.status not in ("FAILED", "BLOCKED"):
+    if r.status not in ("FAILED", "BLOCKED", "ENVIRONMENT"):
         raise HTTPException(422, "Only failed or blocked results can be analyzed")
     job = jobsvc.create_job(db, JobType.FAILURE_ANALYSIS, org_id=p.org_id, project_id=run.project_id, run_id=run.id,
                             correlation_id=run.correlation_id, created_by=p.user_id,

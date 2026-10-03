@@ -147,7 +147,12 @@ def build_report_data(db: Session, run: TestRun) -> dict:
             "risk": t.risk if t else "", "signature": r.failure_signature, "duration_ms": r.duration_ms, "audit": audit_of(r),
             "reproduce": reproduce_steps(snap, r.failed_step_index), "expected": r.expected,
             "ai": {"classification": a.classification, "hypothesis": a.root_cause_hypothesis, "confidence": a.confidence,
-                   "uncertain": a.is_uncertain, "provider": a.provider, "model": a.model} if a else None,
+                   "uncertain": a.is_uncertain, "provider": a.provider, "model": a.model,
+                   "bucket": (a.details or {}).get("bucket", ""), "evidence": (a.details or {}).get("evidence", [])[:4],
+                   "developer_actions": (a.details or {}).get("developer_actions", []),
+                   "test_actions": (a.details or {}).get("test_actions", []),
+                   "security_finding": bool((a.details or {}).get("security_finding")),
+                   "ai_status": (a.details or {}).get("ai_status", ""), "rule_based": a.provider == "rules"} if a else None,
         })
     insights = build_insights(human_rows)
     rows_by_key = {h["test_id"]: h for h in human_rows}
@@ -166,7 +171,11 @@ def build_report_data(db: Session, run: TestRun) -> dict:
             "area": insights_area_name(h["category"]), "category": h["category"], "priority": h["priority"],
             "what_we_tested": h["expected"] or (t.expected_result if t else ""), "why_it_matters": h["risk"],
             "plain_error": PLAIN_ERROR.get(r.error_type, ""), "reproduce": h["reproduce"], "audit": h["audit"],
-            "how_to_fix": fix_guidance(h["audit"], h["category"], r.error_type), "ai": h["ai"], "origin": h["origin"],
+            # The finding's own conclusion decides the advice: site fixes only for confirmed defects, otherwise what to
+            # change in the test. The generic per-error-type sentence is only a last resort.
+            "how_to_fix": ((h["ai"] or {}).get("developer_actions") or (h["ai"] or {}).get("test_actions")
+                           or fix_guidance(h["audit"], h["category"], r.error_type)),
+            "ai": h["ai"], "origin": h["origin"],
             "test_id": r.test_key, "test_version": r.test_version, "title": t.title if t else r.test_key,
             "status": r.status, "url": r.url, "target_url": t.target_url if t else "", "failed_step": r.failed_step,
             "expected": r.expected, "actual": r.actual, "error_type": r.error_type, "error_message": r.error_message,
@@ -304,7 +313,8 @@ def build_report_data(db: Session, run: TestRun) -> dict:
             "missing_coverage": (run_analysis.details or {}).get("missing_coverage", []) if run_analysis else [],
             "uncertain_conclusions": (run_analysis.details or {}).get("uncertain_conclusions", []) if run_analysis else [],
         },
-        "recommendations": {"developer": _group_recs(recs, "developer"), "qa": _group_recs(recs, "qa")},
+        "recommendations": {"developer": _group_recs(recs, "developer"), "qa": _group_recs(recs, "qa"),
+                            "test": _group_recs(recs, "test")},
         "regression_history": regression,
         "artifacts": artifacts,
         "ai_audit": {

@@ -26,6 +26,7 @@ _KIND_TO_ERROR = {
     "environment": ErrorType.ENVIRONMENT,
     "quality": ErrorType.QUALITY,
     "unverified": ErrorType.UNVERIFIED,
+    "security": ErrorType.APPLICATION,
     "captcha": ErrorType.ENVIRONMENT,
     "credentials": ErrorType.AUTHENTICATION,
 }
@@ -83,7 +84,10 @@ def is_environment_error(message: str) -> bool:
     return bool(_ENV_PATTERNS.search(message or ""))
 
 
-def severity_for(priority: str, status: str, error_type: str, category: str) -> str:
+SECURITY_CHECKS = {"assert_no_script_execution", "audit_security"}
+
+
+def severity_for(priority: str, status: str, error_type: str, category: str, *, security_evidence: bool = False) -> str:
     if status in (ResultStatus.PASSED.value, ResultStatus.SKIPPED.value, ResultStatus.ENVIRONMENT.value):
         return ""  # environment outcomes are not product defects, so they carry no severity
     sev = _BASE_SEVERITY.get(priority, Severity.MEDIUM)
@@ -92,7 +96,9 @@ def severity_for(priority: str, status: str, error_type: str, category: str) -> 
         idx = max(idx, _ORDER.index(Severity.HIGH))  # server errors / crashes are at least High
     elif error_type in (ErrorType.LOCATOR.value, ErrorType.SCOPE.value, ErrorType.UNKNOWN.value):
         idx = max(0, idx - 1)  # likely test/infra issue rather than product defect
-    if category == "security" and error_type in (ErrorType.APPLICATION.value, ErrorType.ASSERTION.value):
+    if category == "security" and security_evidence and error_type in (ErrorType.APPLICATION.value, ErrorType.ASSERTION.value):
+        # Only a failed security check is a security finding; a security test failing on anything else (a 503 from
+        # telemetry, TC-0094) is not escalated.
         idx = min(3, idx + 1)
     if status == ResultStatus.BLOCKED.value:
         idx = max(0, min(idx, _ORDER.index(Severity.MEDIUM)))
@@ -121,8 +127,9 @@ def normalize(raw: dict[str, Any], *, priority: str, category: str, requires_aut
         )
         raw["error_type"] = raw.get("error_type") or et
         raw["confidence"] = conf
+        security_evidence = raw.get("failure_kind") == "security" or raw.get("failed_action") in SECURITY_CHECKS
         raw["severity"] = "" if raw.get("failure_kind") in _NO_SEVERITY_KINDS else \
-            severity_for(priority, status, raw["error_type"], category)
+            severity_for(priority, status, raw["error_type"], category, security_evidence=security_evidence)
         raw["failure_signature"] = failure_signature(raw["error_type"], raw.get("error_message", ""), raw.get("url", ""),
                                                      raw.get("network_failures", []))
     else:
