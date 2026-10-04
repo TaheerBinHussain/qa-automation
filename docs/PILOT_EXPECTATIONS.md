@@ -208,3 +208,26 @@ Predicted from the documentation above; the scorecards check each one.
 | 1 | preparation (the-internet docs) | Links to pages behind HTTP authentication (401/403) counted as broken links; such pages were mapped and audited like normal pages (8 false findings in a fixture) | 401/407 (and 403 with a login challenge) = "needs a login": recorded as protected pages, listed under Not tested, never broken | fixed |
 | 2 | preparation (saucedemo docs) | Forms without a `method` attribute treated as read-only (GET), so safe mode would run script-submitted forms on live sites | no method = unknown = data-changing (search and filter forms excepted) | fixed |
 | 3 | preparation (Juice Shop docs) | Script-injection probe used only `<script>`, which never runs when a page inserts input as HTML: DOM XSS missed | probe also carries a harmless `<img onerror>` marker | fixed |
+| 4 | the-internet RUN-29 | Trailing slashes were removed from addresses; `/add_remove_elements/` became `/add_remove_elements`, a 404: 7 false defect tests, 6 false causes | addresses keep their trailing slash | fixed |
+| 5 | the-internet RUN-29 | **Safety:** file uploads were not counted as creating data; a sample file was uploaded to the live site 3 times (within the form-submission cap) | an upload step is data creation (skipped on production unless allowed) | fixed |
+| 6 | the-internet RUN-29 | A popup closed by a `<p>Close</p>` (not a button) stayed open (`/entry_ad`); an AI test failed because of it | text close controls that are clickable are recognised | fixed |
+| 7 | the-internet RUN-29 | Images judged before they finished loading on a slow host: the working `avatar-blank.jpg` reported broken (likely) | wait until every image has settled (max 10 s) | fixed |
+| 8 | the-internet RUN-29 | Link and image audits ran on the first 8 pages only: documented broken links on `/status_codes` (and dead links on `/disappearing_elements`, `/hovers`) were never checked | link and image audits on every page template, then the other sampled pages, up to 30 | fixed |
+| 9 | the-internet RUN-29 | An AI test for a page that does not exist (`/contact`) was approved in bulk | opening a page discovery never found (and of no known template) needs individual review | fixed |
+| 10 | the-internet RUN-29 | Report wording: a 404 page headed "Images fail to load"; "Images fail to load: image fails to load"; internal names "dcl_ms"; element ids in titles ("Dropdown 'E-0082'") | errors win over the audit that saw them; plain labels with values; visitor names for controls | fixed |
+| 11 | the-internet RUN-29 | Pages that timed out during discovery were not listed under Not tested; download links logged as errors | listed under Not tested with the reason; downloads recorded as files | fixed |
+
+## Scorecards
+
+### the-internet – RUN-2026-000029 (before fixes 4–11)
+- Known defects found: `/broken_images` (asdf.jpg, hjkl.jpg), `/javascript_error`. Missed: `/status_codes` 404/500
+  links, `/disappearing_elements` and `/hovers` dead links (bug 8). `/forgot_password` 500: not tested (safe mode, correct).
+- False confirmed defects: 6 causes on `/add_remove_elements` (bug 4); `avatar-blank.jpg` "broken" (bug 7, check by hand).
+- Plausibly real, check by hand: home color contrast (45 elements); `/upload` file input without a label and low
+  contrast; home missing meta description; home DOM ready 3.6 s / LCP 3.6 s (median of 3, slow host).
+- Weak passes: "Verify broken images handling" (checks text only), "Verify checkbox form submission" (nothing is
+  submitted), "Verify links on Disappearing Elements" (passes only when the random fifth link shows).
+- Needs review 4 (fair: three intermittent 503s from the host, one nonsense AI URL check); test issues 6 (all AI-written;
+  fair; one caused by bug 6, one should have been refused by bug 9).
+- Site changed: a sample file uploaded 3 times (bug 5). No logins, no other submissions.
+- Time: discovery 14 min, generation 3 min, run 8.4 min, analysis + report 18 s. AI: 11 calls, ~70k tokens, $0.0165.

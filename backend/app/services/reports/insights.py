@@ -523,8 +523,12 @@ def _new_finding(key: str, label: str, r: dict, audit: dict, severity: str) -> d
         fix, why = _seo_entry(label)
         return {**base, "headline": label.replace("No <h1> heading", "Page has no <h1> heading"), "rule": "SEO audit",
                 "what_it_means": why, "what_happened": f"The SEO audit reported: {label}.", "how_to_fix": [fix]}
+    if key.startswith(("script|", "http|")):
+        t = ""  # the error itself is the cause, whichever audit test happened to see it
     if t in ("performance", "security", "links", "images", "layout"):
-        return {**base, "headline": f"{plain_headline({'audit': audit, 'error_type': r['error_type'], 'title': r['title']})}: {label}",
+        head = label if t in ("links", "images", "performance") else \
+            f"{plain_headline({'audit': audit, 'error_type': r['error_type'], 'title': r['title']})}: {label}"
+        return {**base, "headline": head,
                 "rule": f"{t} audit", "what_it_means": r.get("risk") or PLAIN_ERROR.get(r["error_type"], ""),
                 "what_happened": clip(r.get("error_message", ""), 400),
                 "how_to_fix": fix_guidance(audit, r["category"], r["error_type"])[:4],

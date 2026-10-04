@@ -59,7 +59,11 @@ def _exact_route_regex(route: str) -> str:
 
 
 def _name(el: dict) -> str:
-    return el.get("label") or el.get("accessible_name") or el.get("placeholder") or el.get("field_name") or el["element_key"]
+    """What a visitor would call the control; never an internal element key in a title or step description."""
+    return el.get("label") or el.get("accessible_name") or el.get("placeholder") or el.get("field_name") or \
+        el.get("test_id") or (el.get("css", "").startswith("#") and el["css"][1:]) or \
+        {"select": "the dropdown", "input": "the input field", "button": "the button", "link": "the link",
+         "checkbox": "the checkbox", "textarea": "the text area"}.get(el.get("element_type", ""), "the control")
 
 
 def _valid_value(el: dict, *, login: bool = False, search_term: str = "test") -> str:
@@ -565,6 +569,20 @@ class _Builder:
                  confidence=0.7)
 
     # ------------------------------------------------------------------------------ quality audits
+    def _template_pages(self, limit: int = 30) -> list[dict]:
+        """Every page template first (slug-aware, discovery order), then the other sampled pages of each template until
+        the limit: broken images and links differ from post to post. Error pages and frames excluded."""
+        from app.services.discovery.crawlcontrol import url_template
+
+        seen, first, rest = set(), [], []
+        for p in self.pages:
+            if p.get("soft_404") or p.get("embedded") or (p.get("status_code") or 200) >= 400:
+                continue
+            tpl = url_template(p.get("url") or p["route"])
+            (rest if tpl in seen else first).append(p)
+            seen.add(tpl)
+        return (first + rest)[:limit]
+
     def _a11y_pages(self) -> list[dict]:
         """Pages that get an accessibility scan: the first key pages (default), or one page per page template when
         the project selects coverage.accessibility_scope = per_template (bounded)."""
@@ -619,6 +637,13 @@ class _Builder:
                          steps=[go, _step("audit_seo", "Title, meta description, viewport, language and H1 are present")],
                          requires_auth=auth, source=src, target_url=p["route"], confidence=0.95, tags=["audit", "seo"],
                          expected_result="Essential metadata is present and well-formed.", risk="Poor search visibility and link previews.")
+        # Links and images are cheap to check and break page by page: one page per page template (bounded), not only
+        # the first key pages (RUN-2026-000029 missed the documented 404/500 links on the-internet's /status_codes).
+        for p in self._template_pages():
+            name = re.split(r"\s[|\-–—]\s", p.get("title") or "")[0].strip() or p["route"]
+            auth = p.get("requires_auth", False)
+            src = {"type": "discovered", "page_refs": [p["page_key"]], "notes": "Standard quality audit"}
+            go = _step("goto", f"Open {p['route']}", value=p["route"])
             self.add(title=f"No broken links: {name}", category="links", priority="P2",
                      steps=[go, _step("audit_links", "Every in-scope link responds, tel:/mailto: links are valid, #anchors exist",
                                       value=self._soft404_value())],

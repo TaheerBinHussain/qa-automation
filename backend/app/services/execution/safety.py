@@ -136,6 +136,8 @@ def classify_test(steps: list[dict], *, category: str = "", tags: list[str] | No
             flags.add(PROBE)
         if action == "assert_no_script_execution" or "security-probe" in tags:
             flags.add(PROBE)
+        if action == "upload_file":
+            flags |= {SUBMITS_FORM, CREATES_DATA}  # an uploaded file is stored on (or processed by) the site
         if action in ("fill", "type", "select_option", "check"):
             fills.append(value)
         if action == "api_request" and str(st.get("method") or "GET").upper() in ("POST", "PUT", "PATCH", "DELETE"):

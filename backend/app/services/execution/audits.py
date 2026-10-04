@@ -410,6 +410,10 @@ async def audit_images(page: Page, classifier=None) -> AuditResult:
     """Images the site shows that fail to load. Tracking pixels and third-party images a visitor cannot see are
     recorded as noise: a failing ad pixel is not a broken page (fixture 'store', planted noise)."""
     await _scroll_through(page)
+    try:  # an image still downloading on a slow host is not a broken image: wait until every image has settled
+        await page.wait_for_function("() => Array.from(document.images).every(i => i.complete)", timeout=10000)
+    except Exception:
+        pass
     await page.wait_for_timeout(400)
     imgs = await page.evaluate("""() => Array.from(document.images).map(i => { const r = i.getBoundingClientRect();
         return {src: (i.currentSrc || i.src || '').slice(0, 160),

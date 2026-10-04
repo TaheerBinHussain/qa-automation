@@ -27,8 +27,7 @@ def canonical_url(url: str) -> str:
     parameters dropped, remaining parameters sorted, no trailing slash."""
     p = urlparse(url)
     path = p.path or "/"
-    if len(path) > 1 and path.endswith("/"):
-        path = path[:-1]
+    # The trailing slash is kept: many servers route /a/ and /a differently (one of them can be a 404).
     params = [(k, v) for k, v in parse_qsl(p.query, keep_blank_values=True)
               if k.lower() not in SESSION_PARAMS and not k.lower().startswith(TRACKING_PREFIXES)]
     query = urlencode(sorted(params))

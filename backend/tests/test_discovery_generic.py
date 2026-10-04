@@ -14,7 +14,7 @@ from app.services.generation.validator import _path as validator_path
 
 
 def test_canonical_urls_drop_sessions_and_tracking_but_keep_client_routes():
-    assert canonical_url("https://S.com/shop/?utm_source=x&sid=abc&color=red&size=m") == "https://s.com/shop?color=red&size=m"
+    assert canonical_url("https://S.com/shop/?utm_source=x&sid=abc&color=red&size=m") == "https://s.com/shop/?color=red&size=m"
     assert canonical_url("https://s.com/cart;jsessionid=XYZ?x=1") == "https://s.com/cart?x=1"
     assert canonical_url("https://s.com/#/settings") == "https://s.com/#/settings"
     assert canonical_url("https://s.com/about#team") == "https://s.com/about"  # an in-page anchor is the same page
@@ -100,3 +100,65 @@ def test_overlay_policy_defaults_are_privacy_preserving():
     assert p.dismiss and p.cookie_choice == "reject" and not p.confirm_age_gate
     p = OverlayPolicy.from_settings({"cookie_choice": "ACCEPT", "confirm_age_gate": True, "click_selectors": ["#x"] * 20})
     assert p.cookie_choice == "accept" and p.confirm_age_gate and len(p.click_selectors) == 10
+
+
+# ---------------- found by the pilot (RUN-2026-000029, the-internet) ----------------
+def test_trailing_slashes_are_kept_because_servers_route_them_differently():
+    """/add_remove_elements/ works on the-internet; /add_remove_elements is a 404 (7 false defects)."""
+    assert normalize_url("https://x.test/add_remove_elements/") == "https://x.test/add_remove_elements/"
+    assert canonical_url("https://x.test/add_remove_elements/") == "https://x.test/add_remove_elements/"
+    assert normalize_url("https://x.test/") == "https://x.test/"
+
+
+def test_links_and_images_are_audited_on_every_page_template():
+    from app.services.generation.heuristic import audit_kind, generate_heuristic
+
+    pages = [{"page_key": f"P{i}", "route": f"/example-{i}", "url": f"https://x.test/example-{i}", "title": f"Example {i}",
+              "page_kinds": ["content"], "elements": [], "forms": [], "headings": [], "states": []} for i in range(20)]
+    pages.append({**pages[0], "page_key": "P99", "route": "/gone", "url": "https://x.test/gone", "status_code": 404})
+    tests = generate_heuristic({"pages": pages}, has_credentials=False)
+    linked = {t["target_url"] for t in tests if audit_kind(t) == "links"}
+    assert len(linked) == 20 and "/gone" not in linked  # not only the first 8 key pages; error pages excluded
+
+
+def test_a_page_discovery_never_found_needs_a_person():
+    import json
+
+    from app.services.generation.validator import build_index, validate_test
+    from app.services.scope import Scope
+
+    m = {"pages": [{"page_key": "P1", "route": "/", "url": "https://x.test/", "elements": [], "forms": [], "states": [],
+                    "page_kinds": ["home"], "visible_text": "Welcome"},
+                   {"page_key": "P2", "route": "/products/blue", "url": "https://x.test/products/blue", "elements": [],
+                    "forms": [], "states": [], "page_kinds": ["catalog"], "visible_text": "Blue"}]}
+    s = Scope(allowed_domains=["x.test"])
+    s._resolved_ok.add("x.test")
+
+    def run(route, category="functional"):
+        spec = {"title": "t", "expected_result": "x", "category": category, "steps": [{"action": "goto", "value": route},
+                                                                                       {"action": "assert_http_ok"}]}
+        return validate_test(json.loads(json.dumps(spec)), m, s, "https://x.test", indexes=build_index(m))[0]
+    assert "needs-review" in run("/contact")["tags"]  # an AI's guess
+    assert "needs-review" not in run("/products/red")["tags"]  # same template as an observed page
+    assert "needs-review" not in run("/qa-nonexistent-page-404", "error_handling")["tags"]
+
+
+def test_file_uploads_are_data_creation():
+    from app.services.execution.safety import CREATES_DATA, classify_test
+
+    steps = [{"action": "goto", "value": "/upload"}, {"action": "upload_file", "value": "sample.txt"},
+             {"action": "click", "description": "Upload"}]
+    assert CREATES_DATA in classify_test(steps)
+
+
+def test_cause_labels_are_plain_and_errors_win_over_the_audit_that_saw_them():
+    from app.services.reports.summary import defect_causes
+
+    row = {"bucket": "application_defect", "test_id": "x", "url": "https://x.test/a/", "audit": {"type": "images", "broken": []},
+           "error_message": "HTTP error observed: main document returned HTTP 404"}
+    assert defect_causes(row) == [("http|document /a/ 404", "Page /a/ answers HTTP 404")]
+    perf = {"bucket": "application_defect", "test_id": "y",
+            "audit": {"type": "performance", "over_budget": [{"metric": "dcl_ms", "value": 3573, "budget": 2500}]}}
+    assert defect_causes(perf)[0][1] == "DOM ready: 3573 ms (budget 2500 ms)"
+    from app.services.generation.heuristic import _name
+    assert _name({"element_key": "E-0082", "element_type": "select", "css": "select:nth-of-type(1)"}) == "the dropdown"

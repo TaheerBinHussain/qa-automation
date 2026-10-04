@@ -15,7 +15,7 @@ from tests.sites.harness import Expect, Planted
 from tests.sites.kit import make_app, newsletter, page
 
 SITE = "Hillside Brewery"
-NAV = [("/", "Home"), ("/services", "Tours"), ("/shop", "Shop"), ("/blog", "Blog"), ("/contact", "Contact")]
+NAV = [("/", "Home"), ("/services", "Tours"), ("/shop", "Shop"), ("/blog", "Blog"), ("/contact", "Contact"), ("/tasting", "Tasting")]
 app = make_app(SITE)
 
 OVERLAYS = """
@@ -87,9 +87,20 @@ def blog(request: Request):
              '<p><a href="/blog/old-recipe">An old recipe</a></p>')  # planted: 404
 
 
+@app.get("/tasting", response_class=HTMLResponse)
+def tasting(request: Request):
+    # A popup whose close control is a <p> in its footer (like the-internet's /entry_ad), not a button.
+    return P(request, "Tasting menu", "<p>Five beers, one board.</p>" + AD)
+
+
 @app.get("/blog/spring-ale", response_class=HTMLResponse)
 def post(request: Request):
     return P(request, "Our spring ale", "<p>Light, floral and only here until June.</p>")
+
+
+AD = """<div id="ad" class="modal" style="position:fixed;inset:15%;background:#fff;border:2px solid #333;z-index:57;padding:20px">
+  <div class="modal-title"><h2>This is a modal window</h2></div><div class="modal-body"><p>Our tasting menu is back.</p></div>
+  <div class="modal-footer"><p style="cursor:pointer" onclick="document.getElementById('ad').remove()">Close</p></div></div>"""
 
 
 @app.get("/contact", response_class=HTMLResponse)
@@ -110,6 +121,9 @@ def extra_checks(run) -> list[str]:
         problems.append(f"cookie banner should be rejected by default, was: {seen['cookie_consent']['action']}")
     if "age_gate" in seen and "confirmed" not in seen["age_gate"]["action"]:
         problems.append(f"age gate should be confirmed (project setting), was: {seen['age_gate']['action']}")
+    modal = next((o for o in run.app_map.get("overlays", []) if o["type"] == "modal"), None)
+    if not modal or not modal["action"].startswith("closed"):
+        problems.append(f"the popup closed by a <p>Close</p> was not dismissed: {modal}")
     problems += [f"{r['test_id']} {r['title']} became a test issue: {r['error_message'][:120]}" for r in run.rows
                  if r["bucket"] == "test_issue"]
     return problems

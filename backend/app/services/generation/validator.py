@@ -136,6 +136,13 @@ class MapIndex:
         rx = re.compile(r"(?<![\w$.])" + re.escape(t) + r"(?![\w.])")
         return bool(rx.search(own) or rx.search(self.page_changes.get(el.get("_page", ""), "")))
 
+    def template_seen(self, route: str) -> bool:
+        from app.services.discovery.crawlcontrol import url_template
+
+        if not hasattr(self, "_templates"):
+            self._templates = {url_template(p.get("url") or k) for k, p in self.pages_by_path.items()}
+        return url_template("https://x" + route if route.startswith("/") else route) in self._templates
+
     def url_observed(self, value: str) -> bool:
         v = _norm_url(value)
         return bool(v) and v in self.observed_urls
@@ -364,9 +371,14 @@ def validate_test(spec: dict, app_map: dict, scope: Scope, base_url: str, *, ind
                 navigated.append(_path(route))
                 current = idx.page_at(route)
                 last_page = current or last_page
-                if current is None and not s.get("inferred") and "qa-nonexistent" not in route:
-                    s["inferred"] = True
-                    inferred.append(f"Step {i}: route {route} was not observed during discovery")
+                if current is None and "qa-nonexistent" not in route:
+                    if not s.get("inferred"):
+                        s["inferred"] = True
+                        inferred.append(f"Step {i}: route {route} was not observed during discovery")
+                    # A page nobody saw (an AI's guess such as /contact) needs a person before it runs, unless the
+                    # address follows a template discovery did see (another product page) or the test probes errors.
+                    if spec.get("category") != "error_handling" and not idx.template_seen(route):
+                        rep.review(f"Step {i} opens {route}, a page discovery never found on this site")
         elif action in ("go_back", "go_forward", "reload", "clear_cookies"):
             current = None if action != "reload" else current
         if action in ("assert_url", "wait_for_url", "goto") and re.match(r"^\s*(tel|mailto|sms|whatsapp|intent):", str(value or ""), re.I):

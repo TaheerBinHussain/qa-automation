@@ -99,8 +99,7 @@ def normalize_url(url: str) -> str:
     route = frag if frag.startswith(("/", "!/")) and frag.strip("/!") else ""  # "#/settings": a client-side route
     p = urlparse(url)
     path = p.path or "/"
-    if len(path) > 1 and path.endswith("/"):
-        path = path[:-1]
+    # The trailing slash is kept: many servers route /a/ and /a differently (one of them can be a 404).
     # Drop volatile tracking parameters for dedup; keep other query params (they can change content).
     query = "&".join(sorted(q for q in p.query.split("&") if q and not q.lower().startswith(("utm_", "fbclid", "gclid"))))
     return f"{p.scheme}://{(p.netloc or '').lower()}{path}" + (f"?{query}" if query else "") + (f"#{route}" if route else "")
@@ -334,7 +333,8 @@ class Crawler:
         self.overlay_policy = OverlayPolicy.from_settings(config.overlays)
         self.frame_srcs: set[str] = set()
         self.walls: list[dict] = []
-        self.protected: list[dict] = []  # pages behind HTTP authentication (401/407, or 403 with a challenge)
+        self.protected: list[dict] = []
+        self.unreachable: list[dict] = []  # pages that could not be loaded during discovery (timeouts, errors)  # pages behind HTTP authentication (401/407, or 403 with a challenge)
         self.overlays_seen: dict[str, dict] = {}
         self._guard_on = False
         self._guard_trigger = ""
@@ -544,6 +544,7 @@ class Crawler:
             "first_party_hosts_learned": sorted(self.origins.learned_hosts) if self.origins else [],
             "non_html_resources": self.non_html[:100],
             "protected_pages": self.protected[:50],
+            "unreachable_pages": self.unreachable[:50],
             # State-changing requests discovery's clicks would have sent; all were blocked.
             "blocked_state_changes": self.blocked_mutations[:100],
             # Bot protection or CAPTCHA walls in front of pages: the site (or those pages) could not be evaluated.
@@ -716,7 +717,14 @@ class Crawler:
             lazy = await scroll_to_load(page)
             extracted = await page.evaluate(EXTRACT_JS)
         except Exception as exc:
-            self.errors.append({"stage": "visit", "url": redact_text(url), "error": redact_text(str(exc))[:400]})
+            msg = str(exc)
+            if "ERR_ABORTED" in msg or "Download is starting" in msg:
+                # A link that starts a file download: a resource, not a page that failed.
+                self.non_html.append({"url": redact_text(url), "content_type": "download", "status": None})
+                return None
+            self.unreachable.append({"url": redact_text(url), "reason": "timed out" if "Timeout" in msg else
+                                     redact_text(msg.splitlines()[0])[:120]})
+            self.errors.append({"stage": "visit", "url": redact_text(url), "error": redact_text(msg)[:400]})
             return None
         finally:
             for ev, fn in (("console", telemetry._on_console), ("pageerror", telemetry._on_pageerror),

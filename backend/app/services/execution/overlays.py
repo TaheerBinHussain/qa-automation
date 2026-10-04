@@ -110,7 +110,13 @@ _JS = r"""(policy) => {
         if (yes && click(yes)) action = 'confirmed age (project setting)';
       } else action = 'present: age confirmation is off (project setting confirm_age_gate)';
     } else {
-      const close = bs.find(b => CLOSE.test(label(b)) || b.matches('[aria-label*=close i], .close, [class*=close i]'));
+      const clickable = (e) => vis(e) && (getComputedStyle(e).cursor === 'pointer' || e.onclick || e.hasAttribute('onclick') ||
+        e.closest('.modal-footer, [class*=footer i], [class*=close i]'));
+      // Close controls that are not buttons: <p>Close</p>, <span class="close">×</span>, a clickable footer text.
+      const textual = Array.from(o.querySelectorAll('p, span, div, i, svg')).filter(e => e.children.length <= 1 &&
+        (e.innerText || e.getAttribute('aria-label') || '').trim().length <= 20 && clickable(e));
+      const close = bs.find(b => CLOSE.test(label(b)) || b.matches('[aria-label*=close i], .close, [class*=close i]')) ||
+        textual.find(e => CLOSE.test(label(e)));
       if (close && click(close)) action = 'closed';
       else if (type === 'country_selector') {
         const stay = bs.find(b => /(continue|stay|shop|weiter|continuer|continuar|continua|продолжить|متابعة)/i.test(label(b)));

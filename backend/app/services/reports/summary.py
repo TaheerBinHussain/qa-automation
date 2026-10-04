@@ -92,28 +92,17 @@ def annotate(rows: list[dict]) -> list[dict]:
     return rows
 
 
+_METRIC = {"ttfb_ms": "Time to first byte", "dcl_ms": "DOM ready", "load_ms": "Full load", "lcp_ms": "Largest contentful paint",
+           "weight_kb": "Page weight", "requests": "Own requests"}
+_UNIT = {"ttfb_ms": " ms", "dcl_ms": " ms", "load_ms": " ms", "lcp_ms": " ms", "weight_kb": " KB"}
+
+
 def defect_causes(row: dict) -> list[tuple[str, str]]:
     """The distinct causes behind a confirmed defect, as (key, label). An audit finding splits into its individual
     problems (one accessibility rule on one element, one exceeded budget metric, one missing tag); the same problem on
     eight pages is one cause. Other defects are one cause per analysis cluster."""
     if row.get("bucket") != DEFECT:
         return []
-    a = row.get("audit") or {}
-    t = a.get("type")
-    if t == "accessibility" and a.get("violations"):
-        return [(f"a11y|{v.get('id')}|{((v.get('samples') or [{}])[0] or {}).get('target', '')}", v.get("help") or v.get("id", ""))
-                for v in a["violations"]]
-    if t == "performance" and a.get("over_budget"):
-        return [(f"perf|{o['metric']}", f"{o['metric']} over budget") for o in a["over_budget"]]
-    if t in ("seo", "security") and a.get("required_issues"):
-        return [(f"{t}|{i}", i) for i in a["required_issues"]]
-    if t == "links" and (a.get("broken") or a.get("malformed") or a.get("missing_anchors")):
-        return [(f"links|{x.get('href')}", f"broken link {x.get('href')}")
-                for x in (a.get("broken") or []) + (a.get("malformed") or []) + (a.get("missing_anchors") or [])]
-    if t == "images" and a.get("broken"):
-        return [(f"images|{x.get('src')}", f"image fails to load: {x.get('src')}") for x in a["broken"]]
-    # The same first-party script error or failing request seen by several tests (a page-load test and a navigation
-    # test that lands on the same page) is one cause, keyed by the error itself.
     msg = row.get("error_message") or ""
     m = _SCRIPT_ERR.search(msg)
     if m:
@@ -128,6 +117,23 @@ def defect_causes(row: dict) -> list[tuple[str, str]]:
     m = _HTTP_ERR.search(msg)
     if m:
         return [(f"http|{m.group(1)} {m.group(2)} {m.group(3)}", f"Request fails: {m.group(1)} {m.group(2)} -> {m.group(3)}")]
+    a = row.get("audit") or {}
+    t = a.get("type")
+    if t == "accessibility" and a.get("violations"):
+        return [(f"a11y|{v.get('id')}|{((v.get('samples') or [{}])[0] or {}).get('target', '')}", v.get("help") or v.get("id", ""))
+                for v in a["violations"]]
+    if t == "performance" and a.get("over_budget"):
+        return [(f"perf|{o['metric']}", f"{_METRIC.get(o['metric'], o['metric'])}: {o.get('value')}"
+                 f"{_UNIT.get(o['metric'], '')} (budget {o.get('budget')}{_UNIT.get(o['metric'], '')})") for o in a["over_budget"]]
+    if t in ("seo", "security") and a.get("required_issues"):
+        return [(f"{t}|{i}", i) for i in a["required_issues"]]
+    if t == "links" and (a.get("broken") or a.get("malformed") or a.get("missing_anchors")):
+        return [(f"links|{x.get('href')}", f"Broken link: {x.get('href')} ({x.get('status') or x.get('problem') or 'missing section'})")
+                for x in (a.get("broken") or []) + (a.get("malformed") or []) + (a.get("missing_anchors") or [])]
+    if t == "images" and a.get("broken"):
+        return [(f"images|{x.get('src')}", f"Image fails to load: {x.get('src')}") for x in a["broken"]]
+    # The same first-party script error or failing request seen by several tests (a page-load test and a navigation
+    # test that lands on the same page) is one cause, keyed by the error itself.
     key = (row.get("ai") or {}).get("cluster_key") or row.get("signature") or row["test_id"]
     return [(f"cluster|{key}", row.get("title", ""))]
 
