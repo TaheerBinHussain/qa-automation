@@ -121,6 +121,20 @@ class EvidenceArtifact(IdMixin, TimestampMixin, Base):
     meta: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
 
 
+class ResultReview(IdMixin, TimestampMixin, Base):
+    """A person's decision on a result the platform could not decide ("needs review"). The observed result stays
+    unchanged; reports show the decision, who made it and when."""
+
+    __tablename__ = "result_reviews"
+    __table_args__ = (UniqueConstraint("test_result_id", name="uq_result_review"),)
+
+    run_id: Mapped[str] = mapped_column(ForeignKey("test_runs.id", ondelete="CASCADE"), index=True, nullable=False)
+    test_result_id: Mapped[str] = mapped_column(ForeignKey("test_results.id", ondelete="CASCADE"), nullable=False)
+    decision: Mapped[str] = mapped_column(String(20), nullable=False)  # "defect" (site is wrong) | "test_issue"
+    note: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    decided_by: Mapped[str | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+
+
 class AIAnalysis(IdMixin, TimestampMixin, Base):
     """AI-inferred conclusions. Stored separately from observed facts; never mutates test_results."""
 

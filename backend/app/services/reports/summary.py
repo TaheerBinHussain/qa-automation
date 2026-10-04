@@ -34,6 +34,10 @@ _BUCKET_BY_ERROR_TYPE = {"Locator": TEST_ISSUE, "Scope": TEST_ISSUE, "Unverified
                          "Quality": DEFECT}
 
 
+# A person's decision on a "needs review" result (ResultReview): the site is wrong, or the test is.
+REVIEW_BUCKETS = {"defect": "application_defect", "test_issue": "test_issue"}
+
+
 def outcome_bucket(row: dict) -> str:
     status = row.get("status")
     if status == "PASSED":
@@ -42,6 +46,9 @@ def outcome_bucket(row: dict) -> str:
         return SKIPPED
     if status == "ENVIRONMENT":
         return ENVIRONMENT
+    review = row.get("review") or {}
+    if review.get("decision") in REVIEW_BUCKETS:  # a person decided what the platform could not
+        return REVIEW_BUCKETS[review["decision"]]
     bucket = ((row.get("ai") or {}).get("bucket") or "")
     if bucket:
         return bucket

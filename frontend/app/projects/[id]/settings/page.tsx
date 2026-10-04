@@ -27,12 +27,19 @@ export default function ProjectSettings() {
   const SIZES = [{ name: "desktop", width: 1366, height: 768 }, { name: "phone", width: 375, height: 812 }, { name: "tablet", width: 768, height: 1024 }];
   const [cov, setCov] = useState<Record<string, any>>({ browsers: ["chromium"], viewports: [SIZES[0]], accessibility_scope: "per_template",
     ...(project.settings?.coverage ?? {}), audits: { ...Object.fromEntries(AUDITS.map(([k]) => [k, true])), ...(project.settings?.coverage?.audits ?? {}) } });
+  const [disc, setDisc] = useState<Record<string, any>>({
+    samples_per_template: project.settings?.samples_per_template ?? 3, discovery_max_seconds: project.settings?.discovery_max_seconds ?? 900,
+    cookie_choice: project.settings?.overlays?.cookie_choice ?? "reject", confirm_age_gate: !!project.settings?.overlays?.confirm_age_gate,
+    click_selectors: (project.settings?.overlays?.click_selectors ?? []).join("\n"),
+    first_party_hosts: (project.settings?.origin_rules?.first_party_hosts ?? []).join("\n"),
+    third_party_hosts: (project.settings?.origin_rules?.third_party_hosts ?? []).join("\n") });
+  const lines = (v: string) => v.split("\n").map((x) => x.trim()).filter(Boolean);
   const toggle = (list: any[], item: any, eq = (a: any, b: any) => a === b) => list.some((x) => eq(x, item)) ? list.filter((x) => !eq(x, item)) : [...list, item];
   return (
     <div className="space-y-4">
       <Card title="General & execution settings" actions={editable && <Button variant="primary" busy={busy === "s"} onClick={() => run("s", async () => {
         const settings: any = {};
-        for (const k of ["screenshot_every_step", "trace_on_failure", "video_enabled", "retries", "workers", "step_timeout_ms", "test_timeout_ms", "navigation_timeout_ms", "max_tests_per_generation", "ai_budget_usd_per_run", "max_ai_tests_per_run", "report_title", "auto_analyze", "auto_report", "allow_destructive", "retry_on"]) settings[k] = (f as any)[k] === "" ? null : (f as any)[k];
+        for (const k of ["screenshot_every_step", "trace_on_failure", "video_enabled", "retries", "workers", "step_timeout_ms", "test_timeout_ms", "navigation_timeout_ms", "max_tests_per_generation", "ai_enabled", "ai_budget_usd_per_run", "max_ai_tests_per_run", "report_title", "auto_analyze", "auto_report", "allow_destructive", "retry_on"]) settings[k] = (f as any)[k] === "" ? null : (f as any)[k];
         if (!can("admin")) delete settings.allow_destructive;
         await api(`/projects/${project.id}`, { method: "PATCH", body: { name: f.name, description: f.description, retention_days: f.retention_days === "" ? null : f.retention_days, settings } });
         reload();
@@ -62,6 +69,7 @@ export default function ProjectSettings() {
             <Check label="Screenshot every step" checked={f.screenshot_every_step} onChange={(v) => setF({ ...f, screenshot_every_step: v })} />
             <Check label="Keep trace for failed tests" checked={f.trace_on_failure} onChange={(v) => setF({ ...f, trace_on_failure: v })} />
             <Check label="Record video (storage cost)" checked={f.video_enabled} onChange={(v) => setF({ ...f, video_enabled: v })} />
+            <Check label="Use AI (test ideas and failure explanations)" hint="Off: only rule-based tests and analysis; the report says AI was turned off. A $0 spend limit also turns AI off." checked={f.ai_enabled !== false} onChange={(v) => setF({ ...f, ai_enabled: v })} />
             <Check label="Analyze failures automatically" checked={f.auto_analyze} onChange={(v) => setF({ ...f, auto_analyze: v })} />
             <Check label="Generate report automatically" checked={f.auto_report} onChange={(v) => setF({ ...f, auto_report: v })} />
             {can("admin") && <Check label="Allow destructive tests in runs" hint="Admins only. Destructive tests remain disabled individually until enabled." checked={f.allow_destructive} onChange={(v) => setF({ ...f, allow_destructive: v })} />}
@@ -108,6 +116,24 @@ export default function ProjectSettings() {
               <option value="per_template">One page per page template</option><option value="key_pages">Key pages only</option></Select></Field></div>
         </div>
       </Card>
+      <Card title="Discovery & popups" actions={editable && <Button variant="primary" busy={busy === "disc"} onClick={() => run("disc", async () => {
+        await api(`/projects/${project.id}`, { method: "PATCH", body: { settings: {
+          samples_per_template: disc.samples_per_template, discovery_max_seconds: disc.discovery_max_seconds,
+          overlays: { dismiss: true, cookie_choice: disc.cookie_choice, confirm_age_gate: disc.confirm_age_gate, click_selectors: lines(disc.click_selectors) },
+          origin_rules: { ...(project.settings?.origin_rules ?? {}), first_party_hosts: lines(disc.first_party_hosts), third_party_hosts: lines(disc.third_party_hosts) } } } });
+        reload();
+      }, "Discovery settings saved")}>Save</Button>}>
+        <div className="grid gap-3 md:grid-cols-3">
+          <Field label="Pages sampled per page template" hint="A site with 5,000 product pages is tested on a few of them; the report says how many were found."><Input type="number" min={1} max={50} value={disc.samples_per_template} onChange={(e) => setDisc({ ...disc, samples_per_template: +e.target.value || 1 })} /></Field>
+          <Field label="Discovery time limit (seconds)"><Input type="number" min={60} max={7200} value={disc.discovery_max_seconds} onChange={(e) => setDisc({ ...disc, discovery_max_seconds: +e.target.value || 900 })} /></Field>
+          <Field label="Cookie banners"><Select value={disc.cookie_choice} onChange={(e) => setDisc({ ...disc, cookie_choice: e.target.value })}>
+            <option value="reject">Reject cookies (default)</option><option value="accept">Accept cookies</option></Select></Field>
+          <div className="md:col-span-3"><Check label="Confirm age gates (only for sites whose content is for adults, e.g. alcohol)" checked={disc.confirm_age_gate} onChange={(v) => setDisc({ ...disc, confirm_age_gate: v })} /></div>
+          <Field label="Extra popup buttons to click (CSS selector, one per line)" hint="For a popup the platform does not recognise, e.g. #close-promo"><Textarea rows={3} value={disc.click_selectors} onChange={(e) => setDisc({ ...disc, click_selectors: e.target.value })} /></Field>
+          <Field label="Also the site's own hosts (one per line)" hint="e.g. a CDN that serves your files: assets.example-cdn.com. Their errors count as the site's."><Textarea rows={3} value={disc.first_party_hosts} onChange={(e) => setDisc({ ...disc, first_party_hosts: e.target.value })} /></Field>
+          <Field label="Always third-party hosts (one per line)" hint="Errors from these never fail a test (recorded as noise)."><Textarea rows={3} value={disc.third_party_hosts} onChange={(e) => setDisc({ ...disc, third_party_hosts: e.target.value })} /></Field>
+        </div>
+      </Card>
       <Card title="Project access (overrides organization role for this project)">
         <Table head={["User", "Role", ""]} empty="Everyone uses their organization role.">
           {members.data?.map((m) => (
@@ -123,6 +149,13 @@ export default function ProjectSettings() {
           </div>
         )}
       </Card>
+      {can("admin") && (
+        <Card title="Archive">
+          <p className="mb-3 text-sm text-ink-muted">Archiving hides the project and frees a project slot on your plan. Runs, reports and tests are kept;
+            restore it any time from Projects → “Show archived”.</p>
+          <Button busy={busy === "arch"} onClick={() => run("arch", async () => { await api(`/projects/${project.id}`, { method: "PATCH", body: { archived: true } }); router.replace("/projects"); }, "Project archived")}>Archive project</Button>
+        </Card>
+      )}
       {can("admin") && (
         <Card title="Danger zone">
           <p className="mb-3 text-sm text-ink-muted">Permanently deletes the project with all test cases, runs, results, evidence, reports and stored credentials. This cannot be undone.</p>

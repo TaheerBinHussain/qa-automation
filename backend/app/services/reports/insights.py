@@ -443,7 +443,10 @@ def build_insights(results: list[dict], *, counts: dict | None = None, pages_dis
 
     def _why(r: dict) -> str:
         ai = r.get("ai") or {}
-        return clip(ai.get("hypothesis") or r.get("error_message", ""), 400)
+        rv = r.get("review") or {}
+        decided = (f"Decided by {rv.get('by') or 'a reviewer'}: the test is wrong" + (f" ({rv['note']}). " if rv.get("note") else ". ")
+                   if rv.get("decision") == "test_issue" else "")
+        return clip(decided + (ai.get("hypothesis") or r.get("error_message", "")), 400)
 
     def _action(r: dict) -> str:
         return clip(((r.get("ai") or {}).get("test_actions") or [""])[0], 400)
@@ -527,6 +530,13 @@ def _new_finding(key: str, label: str, r: dict, audit: dict, severity: str) -> d
                 "how_to_fix": fix_guidance(audit, r["category"], r["error_type"])[:4],
                 "security_finding": t == "security"}
     ai = r.get("ai") or {}
+    rv = r.get("review") or {}
+    if rv.get("decision") == "defect":  # decided by a person on a result the platform could not decide
+        base["evidence"] = [f"Confirmed as a defect by {rv.get('by') or 'a reviewer'} on {(rv.get('at') or '')[:10]}"
+                            + (f": {rv['note']}" if rv.get("note") else "")]
+        return {**base, "headline": plain_headline(r), "what_it_means": r.get("risk") or PLAIN_ERROR.get(r["error_type"], ""),
+                "what_happened": clip(r.get("error_message", ""), 400), "how_to_fix": [rv.get("note")] if rv.get("note") else
+                fix_guidance(audit, r["category"], r["error_type"])[:2]}
     return {**base, "headline": label if key.startswith(("script|", "http|")) else plain_headline(r), "what_it_means": r.get("risk") or PLAIN_ERROR.get(r["error_type"], ""),
             "what_happened": clip(ai.get("hypothesis") or r.get("error_message", ""), 400),
             "evidence": ai.get("evidence", [])[:3],

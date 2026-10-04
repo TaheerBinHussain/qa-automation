@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 from datetime import datetime
 
+from pydantic import BaseModel, Field
+from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import Response
 from sqlalchemy import select, text
@@ -316,6 +318,87 @@ def run_results(run_id: str, include_attempts: bool = False, status: str | None 
     return db.scalars(q.order_by(TestResult.test_key, TestResult.attempt)).all()
 
 
+class ReviewIn(BaseModel):
+    decision: Literal["defect", "test_issue"]
+    note: str = Field(default="", max_length=2000)
+
+
+@router.get("/runs/{run_id}/outcomes")
+def run_outcomes(run_id: str, p: Principal = Depends(get_principal), db: Session = Depends(get_db)):
+    """Final results in the report's outcome categories (passed, confirmed defect, needs review, test issue, ...),
+    with the platform's reason and any decision a person recorded."""
+    from app.models import ResultReview, TestCase, User
+    from app.services.reports.summary import outcome_bucket
+
+    run = _run(db, run_id, p)
+    finals = list(db.scalars(select(TestResult).where(TestResult.run_id == run.id, TestResult.is_final.is_(True))
+                             .order_by(TestResult.test_key, TestResult.profile)))
+    analyses = {a.test_result_id: a for a in db.scalars(select(AIAnalysis).where(AIAnalysis.run_id == run.id,
+                                                                                 AIAnalysis.scope == "failure"))}
+    reviews = {r.test_result_id: r for r in db.scalars(select(ResultReview).where(ResultReview.run_id == run.id))}
+    titles = dict(db.execute(select(TestCase.id, TestCase.title).where(
+        TestCase.id.in_({r.test_case_id for r in finals} or {""}))).all())
+    users = dict(db.execute(select(User.id, User.email).where(
+        User.id.in_({r.decided_by for r in reviews.values() if r.decided_by} or {""}))).all())
+    out = []
+    for r in finals:
+        a, rv = analyses.get(r.id), reviews.get(r.id)
+        review = {"decision": rv.decision, "note": rv.note, "by": users.get(rv.decided_by, ""),
+                  "at": rv.created_at.isoformat()} if rv else None
+        platform_bucket = outcome_bucket({"status": r.status, "error_type": r.error_type,
+                                          "ai": {"bucket": (a.details or {}).get("bucket", "")} if a else None})
+        out.append({"result_id": r.id, "test_key": r.test_key, "profile": r.profile, "title": titles.get(r.test_case_id, ""),
+                    "status": r.status, "platform_bucket": platform_bucket,
+                    "bucket": outcome_bucket({"status": r.status, "error_type": r.error_type, "review": review,
+                                              "ai": {"bucket": (a.details or {}).get("bucket", "")} if a else None}),
+                    "reason": (a.root_cause_hypothesis if a else r.error_message)[:600], "review": review})
+    return out
+
+
+@router.post("/results/{result_id}/review")
+def review_result(result_id: str, body: ReviewIn, p: Principal = Depends(get_principal), db: Session = Depends(get_db)):
+    """Record a person's decision on a result the platform marked "needs review". Regenerate the report to include it."""
+    from app.models import ResultReview
+    from app.services.reports.summary import NEEDS_REVIEW, outcome_bucket
+
+    r = db.get(TestResult, result_id)
+    if not r:
+        raise HTTPException(404, "Result not found")
+    run = _run(db, r.run_id, p, Role.EDITOR)
+    a = db.scalars(select(AIAnalysis).where(AIAnalysis.test_result_id == r.id, AIAnalysis.scope == "failure")
+                   .order_by(AIAnalysis.created_at.desc())).first()
+    bucket = outcome_bucket({"status": r.status, "error_type": r.error_type,
+                             "ai": {"bucket": (a.details or {}).get("bucket", "")} if a else None})
+    if bucket != NEEDS_REVIEW:
+        raise HTTPException(409, f"Only results that need review take a decision (this one is: {bucket.replace('_', ' ')})")
+    rv = db.scalars(select(ResultReview).where(ResultReview.test_result_id == r.id)).first()
+    if rv is None:
+        rv = ResultReview(run_id=run.id, test_result_id=r.id, decision=body.decision)
+        db.add(rv)
+    rv.decision, rv.note, rv.decided_by = body.decision, body.note, p.user_id
+    audit(db, action="result.reviewed", actor=p.actor(), org_id=p.org_id, project_id=run.project_id,
+          entity_type="test_result", entity_id=r.id, details={"decision": body.decision, "test": r.test_key})
+    db.commit()
+    return {"result_id": r.id, "decision": rv.decision, "note": rv.note}
+
+
+@router.delete("/results/{result_id}/review", status_code=204)
+def undo_review(result_id: str, p: Principal = Depends(get_principal), db: Session = Depends(get_db)):
+    from app.models import ResultReview
+
+    r = db.get(TestResult, result_id)
+    if not r:
+        raise HTTPException(404, "Result not found")
+    run = _run(db, r.run_id, p, Role.EDITOR)
+    rv = db.scalars(select(ResultReview).where(ResultReview.test_result_id == r.id)).first()
+    if rv:
+        db.delete(rv)
+        audit(db, action="result.review_undone", actor=p.actor(), org_id=p.org_id, project_id=run.project_id,
+              entity_type="test_result", entity_id=r.id, details={"test": r.test_key})
+        db.commit()
+    return Response(status_code=204)
+
+
 @router.get("/results/{result_id}")
 def result_detail(result_id: str, p: Principal = Depends(get_principal), db: Session = Depends(get_db)):
     r = db.get(TestResult, result_id)
@@ -421,7 +504,7 @@ def get_recommendations(run_id: str, p: Principal = Depends(get_principal), db: 
 
 # ------------------------------------------------------------------ reports
 def _report_out(r: Report) -> dict:
-    return ReportOut.model_validate(r).model_dump() | {"has_pdf": bool(r.pdf_key), "has_json": bool(r.json_key)}
+    return ReportOut.model_validate(r).model_dump() | {"has_pdf": bool(r.pdf_key), "has_client_pdf": bool((r.summary or {}).get("client_pdf_key")), "has_json": bool(r.json_key)}
 
 
 @router.post("/runs/{run_id}/reports", response_model=JobOut, status_code=202)

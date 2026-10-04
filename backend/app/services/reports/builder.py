@@ -129,6 +129,11 @@ def build_report_data(db: Session, run: TestRun) -> dict:
         ev_by_result.setdefault(e.test_result_id or "", []).append(e)
     analyses = list(db.scalars(select(AIAnalysis).where(AIAnalysis.run_id == run.id)))
     per_failure = {a.test_result_id: a for a in analyses if a.scope == "failure"}
+    from app.models import ResultReview, User
+
+    reviews = {rv.test_result_id: rv for rv in db.scalars(select(ResultReview).where(ResultReview.run_id == run.id))}
+    reviewers = {u.id: u.email for u in db.scalars(select(User).where(
+        User.id.in_({rv.decided_by for rv in reviews.values() if rv.decided_by} or {""})))}
     run_analysis = next((a for a in sorted(analyses, key=lambda x: x.created_at, reverse=True) if a.scope == "run"), None)
     recs = list(db.scalars(select(Recommendation).where(Recommendation.run_id == run.id)))
     dr = db.scalars(select(DiscoveryRun).where(DiscoveryRun.project_id == run.project_id,
@@ -139,9 +144,14 @@ def build_report_data(db: Session, run: TestRun) -> dict:
     executed_tests = [tests[r.test_case_id] for r in finals if r.test_case_id in tests]
     active_tests = [t for t in tests.values() if t.deleted_at is None]
     by_cat_gen = Counter(t.category for t in active_tests)
-    by_cat_exec = Counter(t.category for t in executed_tests)
+    # Coverage counts what actually ran: tests safe mode (or a cancelled run) skipped are "not run", not executed.
+    ran = [tests[r.test_case_id] for r in finals if r.test_case_id in tests and r.status != "SKIPPED"]
+    not_run = [tests[r.test_case_id] for r in finals if r.test_case_id in tests and r.status == "SKIPPED"]
+    by_cat_exec = Counter(t.category for t in ran)
+    by_cat_skip = Counter(t.category for t in not_run)
     by_pri_gen = Counter(t.priority for t in active_tests)
-    by_pri_exec = Counter(t.priority for t in executed_tests)
+    by_pri_exec = Counter(t.priority for t in ran)
+    by_pri_skip = Counter(t.priority for t in not_run)
     status_count = Counter(r.status for r in finals)
     total = len(finals)
     errors_by_type = Counter(r.error_type for r in finals if r.error_type)
@@ -183,6 +193,10 @@ def build_report_data(db: Session, run: TestRun) -> dict:
             "preconditions": snap.get("preconditions") or [],
             "test_id": row_key(r), "title": t.title if t else r.test_key, "category": t.category if t else "functional",
             "profile": r.profile,
+            "review": {"decision": reviews[r.id].decision, "note": reviews[r.id].note,
+                       "by": reviewers.get(reviews[r.id].decided_by, ""),
+                       "at": reviews[r.id].created_at.isoformat() if reviews[r.id].created_at else None}
+            if r.id in reviews else None,
             "priority": t.priority if t else "P2", "origin": t.origin if t else "", "status": r.status, "severity": r.severity,
             "error_type": r.error_type, "error_message": r.error_message, "url": r.url, "target_url": t.target_url if t else "",
             "risk": t.risk if t else "", "signature": r.failure_signature, "duration_ms": r.duration_ms, "audit": audit_of(r),
@@ -380,10 +394,12 @@ def build_report_data(db: Session, run: TestRun) -> dict:
             "run_time_ms": duration_ms, "run_status": run.config.get("final_status", run.status), "overall_status": overall_status(run),
         },
         "coverage": {
-            "generated_tests": len(active_tests), "executed_tests": total,
-            "by_category": {c: {"generated": by_cat_gen.get(c, 0), "executed": by_cat_exec.get(c, 0)}
-                            for c in sorted(set(by_cat_gen) | set(by_cat_exec))},
-            "by_priority": {p: {"generated": by_pri_gen.get(p, 0), "executed": by_pri_exec.get(p, 0)}
+            "generated_tests": len(active_tests), "executed_tests": len(ran), "not_run_tests": len(not_run),
+            "by_category": {c: {"generated": by_cat_gen.get(c, 0), "executed": by_cat_exec.get(c, 0),
+                                "not_run": by_cat_skip.get(c, 0)}
+                            for c in sorted(set(by_cat_gen) | set(by_cat_exec) | set(by_cat_skip))},
+            "by_priority": {p: {"generated": by_pri_gen.get(p, 0), "executed": by_pri_exec.get(p, 0),
+                                "not_run": by_pri_skip.get(p, 0)}
                             for p in ("P0", "P1", "P2", "P3")},
         },
         "noise": noise_summary([r.observations or [] for r in finals],
@@ -881,6 +897,10 @@ def budget_summary(run, stopped) -> dict:
         by_stage[g.purpose] = by_stage.get(g.purpose, 0) + 1
     limit = cfg.get("limit_usd")
     message = ""
+    if cfg.get("disabled"):
+        return {"limit_usd": limit, "spent_usd": cfg.get("spent_usd"), "reached": False, "disabled": True,
+                "stopped_calls": 0, "stopped_by_stage": {},
+                "message": "AI was turned off for this run: every test and conclusion is rule-based."}
     if stopped:
         parts = ", ".join(f"{n} {k.replace('_', ' ')}" for k, n in sorted(by_stage.items()))
         effects = []

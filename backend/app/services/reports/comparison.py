@@ -42,7 +42,7 @@ def compare_runs(db: Session, base: TestRun, head: TestRun) -> dict:
     a, b = run_buckets(db, base), run_buckets(db, head)
     fa, fb = final_results(db, base.id), final_results(db, head.id)
     summary = {"new_defects": 0, "still_defects": 0, "passed_after_defect": 0, "still_passing": 0,
-               "new_tests": 0, "not_rerun": 0, "other_changes": 0}
+               "unchanged_other": 0, "other_changes": 0, "new_tests": 0, "not_rerun": 0}
     rows = []
     for key in sorted(set(a) | set(b)):
         ba, bb = a.get(key), b.get(key)
@@ -58,8 +58,10 @@ def compare_runs(db: Session, base: TestRun, head: TestRun) -> dict:
             change = "new_defects"
         elif ba == bb == PASSED:
             change = "still_passing"
+        elif ba == bb:
+            change = "unchanged_other"  # same outcome both times (e.g. still needs review, still skipped by safe mode)
         else:
-            change = "other_changes"
+            change = "other_changes"  # the outcome really changed (e.g. needs review -> test issue)
         summary[change] += 1
         rows.append({
             "test_id": key, "change": change,

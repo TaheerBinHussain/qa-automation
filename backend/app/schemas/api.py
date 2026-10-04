@@ -176,7 +176,8 @@ class ProjectSettings(BaseModel):
     allow_destructive: bool | None = None
     max_tests_per_generation: int | None = Field(default=None, ge=1, le=300)
     max_tests_per_condition: int | None = Field(default=None, ge=1, le=100)
-    ai_budget_usd_per_run: float | None = Field(default=None, ge=0, le=100)  # 0 = no paid AI calls
+    ai_enabled: bool | None = None  # False = AI turned off on purpose (rule-based tests and analysis only)
+    ai_budget_usd_per_run: float | None = Field(default=None, ge=0, le=100)  # 0 also turns AI off
     max_ai_tests_per_run: int | None = Field(default=None, ge=0, le=300)
     report_title: str | None = Field(default=None, max_length=120)
     overlays: OverlaysIn | None = None

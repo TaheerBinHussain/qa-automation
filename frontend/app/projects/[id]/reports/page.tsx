@@ -22,7 +22,8 @@ export default function Reports() {
               <td className="px-2 py-1.5 tabular-nums">{r.summary?.blocked}</td><td className="px-2 py-1.5 tabular-nums">{r.summary?.skipped}</td>
               <td className="px-2 py-1.5 text-xs">{fmtDate(r.generated_at)}</td>
               <td className="whitespace-nowrap px-2 py-1.5 text-right">
-                {r.has_pdf && <Button size="sm" variant="ghost" onClick={() => run("p" + r.id, () => download(`/reports/${r.id}/download?format=pdf`, `qa-report-${r.run_key}-v${r.version}.pdf`))}>PDF</Button>}
+                {r.has_client_pdf && <Button size="sm" variant="ghost" onClick={() => run("c" + r.id, () => download(`/reports/${r.id}/download?format=pdf&audience=client`, `qa-report-${r.run_key}-v${r.version}-client.pdf`))}>Client PDF</Button>}
+                {r.has_pdf && <Button size="sm" variant="ghost" onClick={() => run("p" + r.id, () => download(`/reports/${r.id}/download?format=pdf`, `qa-report-${r.run_key}-v${r.version}.pdf`))}>Full PDF</Button>}
                 {r.has_json && <Button size="sm" variant="ghost" onClick={() => run("j" + r.id, () => download(`/reports/${r.id}/download?format=json`, `qa-report-${r.run_key}-v${r.version}.json`))}>JSON</Button>}
               </td>
             </tr>

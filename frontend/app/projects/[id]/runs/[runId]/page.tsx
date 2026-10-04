@@ -6,7 +6,7 @@ import { api, blobUrl, download } from "@/lib/api";
 import { ACTIVE_RUN, fmtDate, fmtMs, useApi } from "@/lib/hooks";
 import { useMe } from "@/components/AuthProvider";
 import { useProject } from "@/components/ProjectContext";
-import { Badge, Button, Callout, Card, Help, Json, Modal, Progress, Select, SeverityBadge, Spinner, Stat, StatusBadge, Table, cx, useAction } from "@/components/ui";
+import { Badge, Button, Callout, Card, Help, Input, Json, Modal, Progress, Select, SeverityBadge, Spinner, Stat, StatusBadge, Table, cx, useAction } from "@/components/ui";
 
 export default function RunPage() {
   return <Suspense><RunDetail /></Suspense>;
@@ -66,7 +66,8 @@ function RunDetail() {
           {can("editor") && !active && <Button busy={busy === "all"} onClick={() => doRerun("all")} hint="Start a new run with all test cases from this run">Re-run all</Button>}
           {can("editor") && !active && (run.failed + run.blocked > 0) && <Button busy={busy === "an"} onClick={() => act("an", () => api(`/runs/${runId}/analyze?force=true`, { method: "POST" }).then(prog.reload), "Analysis started")} hint="Ask the AI to explain the failures again">Re-analyze</Button>}
           {can("editor") && !active && <Button busy={busy === "rep"} onClick={() => act("rep", () => api(`/runs/${runId}/reports`, { method: "POST" }).then(reports.reload), "Report generation started")} hint="Build a new PDF/JSON report from this run's results">New report</Button>}
-          {latestReport?.has_pdf && <Button onClick={() => act("pdf", () => download(`/reports/${latestReport.id}/download?format=pdf`, `qa-report-${run.run_key}.pdf`))} hint="Download the detailed PDF report (for stakeholders, QA and developers)">Export PDF</Button>}
+          {latestReport?.has_client_pdf && <Button variant="primary" onClick={() => act("cpdf", () => download(`/reports/${latestReport.id}/download?format=pdf&audience=client`, `qa-report-${run.run_key}-client.pdf`))} hint="The report for your client: no internal settings, AI cost or internal runs">Client PDF</Button>}
+          {latestReport?.has_pdf && <Button onClick={() => act("pdf", () => download(`/reports/${latestReport.id}/download?format=pdf`, `qa-report-${run.run_key}.pdf`))} hint="The full report for your team (includes the AI audit trail and internal details)">Full PDF</Button>}
           {latestReport?.has_json && <Button onClick={() => act("json", () => download(`/reports/${latestReport.id}/download?format=json`, `qa-report-${run.run_key}.json`))} hint="Download the machine-readable report (for CI and integrations)">Export JSON</Button>}
         </div>
       </div>
@@ -97,6 +98,7 @@ function RunDetail() {
           A test case fails if any of its checks fail, and every check is still evaluated so you see all problems at once.
         </Callout>
       )}
+      {!active && <ReviewDecisions runId={runId} canEdit={can("editor")} />}
       {insights.data?.available && <InsightsPanel data={insights.data} />}
       {(compareBase || run.parent_run_id) && <Comparison runId={runId} base={compareBase || run.parent_run_id} />}
 
@@ -271,7 +273,7 @@ function Comparison({ runId, base }: { runId: string; base: string }) {
   const { data, error } = useApi<any>(`/runs/${runId}/compare?base_run_id=${base}`);
   if (error) return null;
   if (!data) return <Spinner />;
-  const changed = data.tests.filter((t: any) => !["still_passing", "not_rerun"].includes(t.change));
+  const changed = data.tests.filter((t: any) => !["still_passing", "unchanged_other", "not_rerun"].includes(t.change));
   const TONE: any = { new_defects: "bad", still_defects: "bad", passed_after_defect: "good", new_tests: "info", other_changes: "warn" };
   return (
     <Card title={`Regression comparison: ${data.base_run.run_key} → ${data.head_run.run_key}`}>
@@ -420,5 +422,51 @@ function ResultModal({ resultId, onClose, onRerun }: { resultId: string; onClose
           : <Json value={log.value} maxHeight={560} />)}
       </Modal>
     </Modal>
+  );
+}
+
+
+// "Needs review": results the platform could not decide. A person records whether the site or the test is wrong;
+// the decision (with who and when) appears in the next report.
+function ReviewDecisions({ runId, canEdit }: { runId: string; canEdit: boolean }) {
+  const { data, reload } = useApi<any[]>(`/runs/${runId}/outcomes`);
+  const { busy, run } = useAction();
+  const [notes, setNotes] = useState<Record<string, string>>({});
+  const items = (data || []).filter((o) => o.platform_bucket === "needs_review");
+  if (!items.length) return null;
+  const decide = (o: any, decision: string) => run(o.result_id + decision, async () => {
+    await api(`/results/${o.result_id}/review`, { body: { decision, note: notes[o.result_id] || "" } });
+    reload();
+  }, "Decision saved. Click “New report” to include it in the report.");
+  const undo = (o: any) => run(o.result_id + "undo", async () => { await api(`/results/${o.result_id}/review`, { method: "DELETE" }); reload(); },
+    "Decision removed. Click “New report” to update the report.");
+  const open = items.filter((o) => !o.review).length;
+  return (
+    <Card title={`Needs review — your decision (${open} open of ${items.length})`}>
+      <p className="mb-2 text-sm text-ink-muted">The platform could not tell whether the site or the test is wrong. Check each one in the site,
+        then record your decision. It appears in the next report, with your name and the date.</p>
+      <Table head={["Test", "Why it needs review", "Your decision"]} empty="Nothing needs review.">
+        {items.map((o) => (
+          <tr key={o.result_id} className="border-b border-line align-top last:border-0">
+            <td className="px-2 py-1.5"><span className="mono text-xs">{o.test_key}{o.profile ? ` [${o.profile}]` : ""}</span><div className="text-sm">{o.title}</div></td>
+            <td className="px-2 py-1.5 text-xs">{o.reason}</td>
+            <td className="px-2 py-1.5 text-sm">
+              {o.review ? (
+                <div><Badge tone={o.review.decision === "defect" ? "bad" : "info"}>{o.review.decision === "defect" ? "Site is wrong: confirmed defect" : "Test is wrong: test issue"}</Badge>
+                  <div className="text-xs text-ink-muted">{o.review.by} · {fmtDate(o.review.at)}{o.review.note ? ` · ${o.review.note}` : ""}</div>
+                  {canEdit && <Button size="sm" variant="ghost" busy={busy === o.result_id + "undo"} onClick={() => undo(o)}>Undo</Button>}</div>
+              ) : canEdit ? (
+                <div className="space-y-1">
+                  <Input placeholder="Note (optional)" value={notes[o.result_id] || ""} onChange={(e) => setNotes({ ...notes, [o.result_id]: e.target.value })} />
+                  <div className="flex flex-wrap gap-1">
+                    <Button size="sm" variant="danger" busy={busy === o.result_id + "defect"} onClick={() => decide(o, "defect")}>Site is wrong (defect)</Button>
+                    <Button size="sm" busy={busy === o.result_id + "test_issue"} onClick={() => decide(o, "test_issue")}>Test is wrong (test issue)</Button>
+                  </div></div>
+              ) : <span className="text-ink-muted">Open</span>}
+            </td>
+          </tr>
+        ))}
+      </Table>
+    </Card>
   );
 }

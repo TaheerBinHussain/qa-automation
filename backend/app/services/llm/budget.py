@@ -31,6 +31,12 @@ def budget_limit(project_settings: dict | None) -> float:
         return DEFAULT_BUDGET_USD
 
 
+def ai_enabled(project_settings: dict | None) -> bool:
+    """AI is turned off on purpose by the project switch, or by a $0 spend limit."""
+    s = project_settings or {}
+    return s.get("ai_enabled", True) is not False and budget_limit(s) > 0
+
+
 def max_ai_tests(project_settings: dict | None) -> int:
     raw = (project_settings or {}).get("max_ai_tests_per_run")
     try:
@@ -62,6 +68,7 @@ class SpendBudget:
     scope: str = "run"
     calls_stopped: int = 0
     stopped_stages: set[str] = field(default_factory=set)
+    disabled: bool = False  # AI turned off on purpose: no call is attempted at all
 
     @property
     def remaining_usd(self) -> float:
@@ -72,10 +79,14 @@ class SpendBudget:
         return self.calls_stopped > 0
 
     def message(self) -> str:
+        if self.disabled:
+            return "AI was turned off for this run"
         return (f"AI spend limit of ${self.limit_usd:.2f} per run reached (${self.spent_usd:.4f} spent): "
                 f"{self.calls_stopped} AI call(s) were not made")
 
     def check(self, model: str, stage: str, prompt_chars: int, max_tokens: int, has_image: bool = False) -> None:
+        if self.disabled:
+            raise BudgetExceeded("AI was turned off for this run")
         estimate = worst_case_cost(model, prompt_chars, max_tokens, has_image)
         if estimate is None:
             self._stop(stage)
@@ -96,7 +107,8 @@ class SpendBudget:
     def as_dict(self) -> dict:
         return {"limit_usd": self.limit_usd, "spent_usd": round(self.spent_usd, 6), "scope": self.scope,
                 "calls_stopped": self.calls_stopped, "stages_stopped": sorted(self.stopped_stages),
-                "reached": self.reached, "message": self.message() if self.reached else ""}
+                "reached": self.reached and not self.disabled, "disabled": self.disabled,
+                "message": self.message() if (self.reached or self.disabled) else ""}
 
 
 def _spent(db: Session, *conditions) -> float:
@@ -110,7 +122,7 @@ def generation_budget(db: Session, project, job_id: str) -> SpendBudget:
     from app.models import AIGeneration
 
     return SpendBudget(limit_usd=budget_limit(project.settings), scope="generation",
-                       spent_usd=_spent(db, AIGeneration.job_id == job_id))
+                       spent_usd=_spent(db, AIGeneration.job_id == job_id), disabled=not ai_enabled(project.settings))
 
 
 def run_budget(db: Session, project, run) -> SpendBudget:
@@ -135,4 +147,5 @@ def run_budget(db: Session, project, run) -> SpendBudget:
     spent = _spent(db, AIGeneration.run_id == run.id)
     if unpaid:
         spent += _spent(db, AIGeneration.job_id.in_(unpaid), AIGeneration.run_id.is_(None))
-    return SpendBudget(limit_usd=budget_limit(project.settings), scope="run", spent_usd=spent)
+    return SpendBudget(limit_usd=budget_limit(project.settings), scope="run", spent_usd=spent,
+                       disabled=not ai_enabled(project.settings))

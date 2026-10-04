@@ -204,3 +204,18 @@ def test_report_states_the_limit_and_what_was_not_done():
     assert b["message"].startswith("AI spend limit reached ($0.25 per run): 3 AI call(s) were not made")
     assert "marked “needs review”" in b["message"] and "rule-based" in b["message"]
     assert not budget_summary(run, [])["reached"]
+
+
+def test_ai_turned_off_on_purpose_makes_no_call_and_says_so(monkeypatch):
+    from app.services.llm.budget import ai_enabled
+    from app.services.reports.builder import budget_summary
+
+    assert ai_enabled({}) and not ai_enabled({"ai_enabled": False}) and not ai_enabled({"ai_budget_usd_per_run": 0})
+    model = GenModel()
+    out = _generate(monkeypatch, model, budget=SpendBudget(limit_usd=0.25, disabled=True))
+    assert model.calls == 0 and not out.llm_used and not out.budget_stop
+    b = SpendBudget(limit_usd=0.0, disabled=True)
+    assert b.as_dict()["disabled"] and not b.as_dict()["reached"] and b.as_dict()["message"] == "AI was turned off for this run"
+    s = budget_summary(SimpleNamespace(config={"ai_budget": b.as_dict()}), [])
+    assert s["disabled"] and not s["reached"] and s["message"].startswith("AI was turned off for this run")
+    assert "spend limit" not in s["message"]

@@ -145,6 +145,7 @@
     <ol>{% for f in ov.key_findings %}<li><b>{{ f.headline }}</b> <span class="pill sev-{{ f.severity }}">{{ f.severity }}</span> — {{ f.what_it_means }} <span class="muted">({{ f.pages | length }} page(s))</span></li>{% endfor %}</ol>
     {% else %}<p class="ok">✓ No application defects were confirmed in the tested scope.</p>{% endif %}
     {% if r.ai_usage.budget.reached and not client %}<p class="bad"><b>AI work stopped:</b> {{ r.ai_usage.budget.message }}</p>{% endif %}
+    {% if r.ai_usage.budget.disabled and not client %}<p class="muted">{{ r.ai_usage.budget.message }}</p>{% endif %}
     {% if r.ai_usage.failed_calls and not client %}<p class="warn">{{ r.ai_usage.failed_calls }} AI call(s) failed during this run's analysis or test
       generation. Nothing fell back silently: affected conclusions are marked “needs review” (see {{ r.sec.audit }}).</p>{% endif %}
     {% if ov.assessment %}<div class="aibox"><span class="band fact">Rule-based</span> {{ ov.assessment }}</div>{% endif %}
@@ -333,8 +334,8 @@
   <h3>Not tested in this run</h3>
   <ul>{% for n in r.not_tested %}<li>{{ n }}</li>{% endfor %}</ul>
   <div class="grid2">
-    <table><tr><th>Category</th><th>Designed</th><th>Executed</th></tr>{% for c, v in r.coverage.by_category.items() %}<tr><td>{{ c | replace('_', ' ') }}</td><td>{{ v.generated }}</td><td>{{ v.executed }}</td></tr>{% endfor %}</table>
-    <table><tr><th>Priority</th><th>Designed</th><th>Executed</th></tr>{% for p, v in r.coverage.by_priority.items() %}<tr><td>{{ p }}</td><td>{{ v.generated }}</td><td>{{ v.executed }}</td></tr>{% endfor %}</table>
+    <table><tr><th>Category</th><th>Designed</th><th>Executed</th><th>Not run</th></tr>{% for c, v in r.coverage.by_category.items() %}<tr><td>{{ c | replace('_', ' ') }}</td><td>{{ v.generated }}</td><td>{{ v.executed }}</td><td>{{ v.not_run or '' }}</td></tr>{% endfor %}</table>
+    <table><tr><th>Priority</th><th>Designed</th><th>Executed</th><th>Not run</th></tr>{% for p, v in r.coverage.by_priority.items() %}<tr><td>{{ p }}</td><td>{{ v.generated }}</td><td>{{ v.executed }}</td><td>{{ v.not_run or '' }}</td></tr>{% endfor %}</table>
   </div>
   {% if r.ai_hypotheses.missing_coverage %}<h3>Gaps identified</h3><ul>{% for g in r.ai_hypotheses.missing_coverage %}<li>{{ g }}</li>{% endfor %}</ul>{% endif %}
   <p class="small muted">Destructive scenarios (placing orders, deleting data) are disabled by default and only run when explicitly enabled by an administrator. Requirements-based coverage improves when PRDs, user stories or API specs are uploaded.</p>
@@ -376,7 +377,9 @@
     <p class="muted">This report covers one test run; later runs will be compared with it.</p>
     {% set trend = rh.trend | selectattr('is_current') | list %}
     {% else %}
-    {% if rh.comparison %}<p>Compared with <b>{{ rh.previous_run }}</b>: {% for k, v in rh.comparison.summary.items() %}{{ k | replace('_', ' ') }} {{ v }}{% if not loop.last %} · {% endif %}{% endfor %}.</p>
+    {% if rh.comparison %}<p>Compared with <b>{{ rh.previous_run }}</b>: {% set cmp_labels = {"new_defects": "new defects", "still_defects": "still defects", "passed_after_defect": "passed after a defect",
+      "still_passing": "still passing", "unchanged_other": "unchanged (still review, test issue or not run)",
+      "other_changes": "other changed outcomes", "new_tests": "new tests", "not_rerun": "not re-run"} %}{% for k, v in rh.comparison.summary.items() %}{{ cmp_labels.get(k, k | replace('_', ' ')) }} {{ v }}{% if not loop.last %} · {% endif %}{% endfor %}.</p>
       <p class="small muted">“Passed after defect” is evidence that behaviour changed in this run — not proof that a defect is fixed.</p>
     {% else %}<p class="muted">This is the first completed run for the project — later runs will be compared with it.</p>{% endif %}
     {% set trend = rh.trend %}
@@ -454,7 +457,8 @@
     <p class="muted small">The executive summary uses the rule-based assessment, worded from the measured severities.</p>{% endif %}
     {% set au = r.ai_usage %}
     <h3>AI usage</h3>
-    {% if au.budget.limit_usd is not none %}<p>AI spend limit: <b>${{ '%.2f' | format(au.budget.limit_usd) }} per run</b>{% if au.budget.reached %} —
+    {% if au.budget.disabled %}<p>{{ au.budget.message }}</p>
+    {% elif au.budget.limit_usd is not none %}<p>AI spend limit: <b>${{ '%.2f' | format(au.budget.limit_usd) }} per run</b>{% if au.budget.reached %} —
       <span class="bad">{{ au.budget.message }}</span>{% else %}; not reached.{% endif %}</p>
     {% elif au.budget.reached %}<p class="bad">{{ au.budget.message }}</p>{% endif %}
     {% if au.total_calls %}

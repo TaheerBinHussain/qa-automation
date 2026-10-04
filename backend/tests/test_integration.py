@@ -846,3 +846,77 @@ def test_a_run_over_two_browsers_keeps_results_per_profile_and_counts_a_defect_o
     assert len(ids_in_report) == 4 and any("[firefox-" in i for i in ids_in_report)
     assert data["headline"]["distinct_defect_causes"] <= 1  # one cause, whatever the number of browsers
     assert any("2 browser and screen-size combination(s)" in n for n in data["not_tested"])
+
+
+def test_coverage_table_counts_tests_safe_mode_skipped_as_not_run(client, app_map):
+    from app.db.session import SessionLocal
+    from app.models import TestResult, TestRun
+    from app.services.reports.builder import build_report_data
+
+    h, pid, target, env, dr_id, org_id = _seed_project_with_map(client, app_map)
+    ids = []
+    for title in ("Home loads", "Contact form sends a message"):
+        r = client.post(f"/api/v1/projects/{pid}/tests", headers=h, json={
+            "title": title, "expected_result": "Things work", "steps": [{"action": "goto", "value": "/"}, {"action": "assert_http_ok"}]})
+        ids.append(r.json()["id"])
+        assert client.post(f"/api/v1/tests/{ids[-1]}/approve", headers=h).status_code == 200
+    run_id = client.post(f"/api/v1/projects/{pid}/runs", headers=h, json={}).json()["id"]
+    now = datetime.now(timezone.utc)
+    with SessionLocal() as db:
+        run = db.get(TestRun, run_id)
+        for p, status in zip(run.config["tests"], ("PASSED", "SKIPPED")):
+            db.add(TestResult(run_id=run.id, test_case_id=p["test_case_id"], test_case_version_id=p["version_id"],
+                              test_key=p["test_key"], test_version=1, status=status, started_at=now, finished_at=now,
+                              error_message="Safe mode: this test would create data" if status == "SKIPPED" else "",
+                              finalized=True))
+        db.commit()
+        data = build_report_data(db, run)
+    cov = data["coverage"]
+    assert cov["executed_tests"] == 1 and cov["not_run_tests"] == 1
+    cat = next(iter(cov["by_category"].values()))
+    assert cat["executed"] + cat["not_run"] == 2 and cat["not_run"] == 1
+
+
+def test_a_person_decides_a_needs_review_result_from_the_dashboard(client, app_map):
+    from app.db.session import SessionLocal
+    from app.models import TestResult, TestRun
+    from app.services.reports.builder import build_report_data
+
+    h, pid, target, env, dr_id, org_id = _seed_project_with_map(client, app_map)
+    ids = []
+    for title in ("Search shows results", "Home loads"):
+        r = client.post(f"/api/v1/projects/{pid}/tests", headers=h, json={
+            "title": title, "expected_result": "Things work", "steps": [{"action": "goto", "value": "/"}, {"action": "assert_http_ok"}]})
+        ids.append(r.json()["id"])
+        assert client.post(f"/api/v1/tests/{ids[-1]}/approve", headers=h).status_code == 200
+    run_id = client.post(f"/api/v1/projects/{pid}/runs", headers=h, json={}).json()["id"]
+    now = datetime.now(timezone.utc)
+    with SessionLocal() as db:
+        run = db.get(TestRun, run_id)
+        p0, p1 = run.config["tests"]
+        db.add(TestResult(run_id=run.id, test_case_id=p0["test_case_id"], test_case_version_id=p0["version_id"],
+                          test_key=p0["test_key"], test_version=1, status="FAILED", error_type="Unverified",
+                          error_message="Unverified expectation: results text was never observed", started_at=now,
+                          finished_at=now, finalized=True))
+        db.add(TestResult(run_id=run.id, test_case_id=p1["test_case_id"], test_case_version_id=p1["version_id"],
+                          test_key=p1["test_key"], test_version=1, status="PASSED", started_at=now, finished_at=now,
+                          finalized=True))
+        db.commit()
+    outcomes = client.get(f"/api/v1/runs/{run_id}/outcomes", headers=h).json()
+    review = next(o for o in outcomes if o["bucket"] == "needs_review")
+    passed = next(o for o in outcomes if o["bucket"] == "passed")
+    assert client.post(f"/api/v1/results/{passed['result_id']}/review", headers=h,
+                       json={"decision": "defect"}).status_code == 409  # only "needs review" results take a decision
+    r = client.post(f"/api/v1/results/{review['result_id']}/review", headers=h,
+                    json={"decision": "defect", "note": "Search really shows nothing for an existing product"})
+    assert r.status_code == 200
+    after = next(o for o in client.get(f"/api/v1/runs/{run_id}/outcomes", headers=h).json() if o["result_id"] == review["result_id"])
+    assert after["bucket"] == "application_defect" and after["platform_bucket"] == "needs_review" and after["review"]["by"]
+    with SessionLocal() as db:
+        data = build_report_data(db, db.get(TestRun, run_id))
+    assert data["headline"]["by_bucket"]["application_defect"] == 1 and data["headline"]["by_bucket"]["needs_review"] == 0
+    f = data["overview"]["key_findings"][0]
+    assert any("Confirmed as a defect by" in e for e in f["evidence"])
+    assert client.delete(f"/api/v1/results/{review['result_id']}/review", headers=h).status_code == 204
+    again = next(o for o in client.get(f"/api/v1/runs/{run_id}/outcomes", headers=h).json() if o["result_id"] == review["result_id"])
+    assert again["bucket"] == "needs_review" and again["review"] is None

@@ -8,7 +8,8 @@ import { useMe } from "@/components/AuthProvider";
 import { Badge, Button, Empty, ErrorBox, Field, Input, Modal, Spinner, Textarea } from "@/components/ui";
 
 export default function ProjectsPage() {
-  const { data, error, loading } = useApi<any[]>("/projects");
+  const [showArchived, setShowArchived] = useState(false);
+  const { data, error, loading, reload } = useApi<any[]>(showArchived ? "/projects?include_archived=true" : "/projects");
   const [open, setOpen] = useState(false);
   const { can } = useMe();
   return (
@@ -18,6 +19,7 @@ export default function ProjectsPage() {
           <h1 className="text-xl font-semibold">Projects</h1>
           <p className="text-sm text-ink-muted">Each project tests one application — a live website or uploaded website code — across its environments.</p>
         </div>
+        <label className="flex items-center gap-1 text-sm text-ink-muted"><input type="checkbox" checked={showArchived} onChange={(e) => setShowArchived(e.target.checked)} /> Show archived</label>
         {can("editor") && <Button variant="primary" onClick={() => setOpen(true)}>New project</Button>}
       </div>
       <ErrorBox error={error} />
@@ -32,7 +34,10 @@ export default function ProjectsPage() {
               <Badge tone={p.mode === "requirements_context" ? "info" : "neutral"}>{p.mode === "requirements_context" ? "Requirements + context" : "Discover & test"}</Badge>
             </div>
             {p.description && <p className="mt-1 line-clamp-2 text-sm text-ink-muted">{p.description}</p>}
-            <div className="mt-3 text-xs text-ink-muted">Created {fmtDate(p.created_at)}</div>
+            <div className="mt-3 flex items-center justify-between text-xs text-ink-muted">Created {fmtDate(p.created_at)}
+              {p.archived && <span className="flex items-center gap-2"><Badge>Archived</Badge>
+                {can("editor") && <button className="text-brand underline" onClick={async (e) => { e.preventDefault();
+                  await api(`/projects/${p.id}`, { method: "PATCH", body: { archived: false } }); reload(); }}>Restore</button>}</span>}</div>
           </Link>
         ))}
       </div>

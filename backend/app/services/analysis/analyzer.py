@@ -211,6 +211,8 @@ def _ai_review(db: Session, run: TestRun, rep: TestResult, test: TestCase, verdi
                budget=None) -> tuple[FailureAnalysisOutput | None, Any, str]:
     """Ask the model to explain one cluster. Returns (validated output or None, generation, status)."""
     llm = get_llm()
+    if budget is not None and budget.disabled:
+        return None, None, "skipped: AI was turned off for this run"
     if not llm.is_available():
         return None, None, "not configured"
     steps = list(db.scalars(select(StepResult).where(StepResult.test_result_id == rep.id).order_by(StepResult.step_index)))
@@ -454,7 +456,9 @@ def analyze_run(db: Session, run: TestRun, *, org_id: str, job_id: str | None, b
     gen = None
     ai_status = "not configured"
     provider, model, version = "rules", "rule-engine", RULES_VERSION
-    if llm.is_available() and failures:
+    if budget is not None and budget.disabled:
+        ai_status = "AI was turned off for this run"
+    elif llm.is_available() and failures:
         ctx = {
             "run": {"id": run.run_key, "total": run.total, "passed": run.passed, "failed": run.failed,
                     "blocked": run.blocked, "skipped": run.skipped, "environment": run.environment},

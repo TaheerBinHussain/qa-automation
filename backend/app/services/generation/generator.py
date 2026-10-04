@@ -273,7 +273,8 @@ def generate_tests(
     pages = app_map.get("pages", [])
 
     ai_cap = max_tests if max_ai_tests is None else min(max_tests, max_ai_tests)
-    if llm.is_available() and pages and ai_cap > 0:
+    ai_off = budget is not None and budget.disabled
+    if llm.is_available() and pages and ai_cap > 0 and not ai_off:
         from app.services.generation.heuristic import route_template
 
         seen_tpl: set[str] = set()
@@ -382,6 +383,8 @@ def generate_tests(
             note = ""
         elif out.budget_stop:
             note = "AI generation not run: " + out.budget_stop + " — rule-based generator used"
+        elif ai_off:
+            note = "AI was turned off for this project — rule-based generator used"
         elif llm.is_available() and pages and ai_cap <= 0:
             note = "AI test cap is 0 — rule-based generator used"
         else:
