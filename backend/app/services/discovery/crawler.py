@@ -341,6 +341,8 @@ class Crawler:
         self._guard_trigger = ""
         self._mutations_seen = 0
         self.blocked_mutations: list[dict] = []
+        self._start_retried = False
+        self._timeout_scale = 1
         self.deadline = 0.0
         self.time_budget_reached = False  # linked non-HTML resources (feeds, PDFs, JSON)
         self.element_counter = 0
@@ -650,6 +652,15 @@ class Crawler:
                                f"Mapping ({phase}) page {len(pages) + 1}/{self.cfg.max_pages}: {route_of(url)}")
             walls_before = len(self.walls)
             info = await self._visit(page, url, depth, len(pages) + 1)
+            if info is None and not pages and not self._start_retried and len(self.walls) == walls_before:
+                # The first page did not load: a slow or waking host (a sleeping free-tier app). One more, longer try.
+                self._start_retried = True
+                await asyncio.sleep(min(15.0, self.cfg.page_timeout_ms / 2000))
+                self._timeout_scale = 2
+                try:
+                    info = await self._visit(page, url, depth, len(pages) + 1)
+                finally:
+                    self._timeout_scale = 1
             if info is None:
                 if len(self.walls) > walls_before:
                     walled_streak += 1
@@ -712,7 +723,7 @@ class Crawler:
         try:
             if urlparse(page.url).path == urlparse(url).path and page.url != "about:blank":
                 await page.goto("about:blank")  # another #/route of the same single-page app: load it fresh
-            resp = await page.goto(url, wait_until="domcontentloaded", timeout=self.cfg.page_timeout_ms)
+            resp = await page.goto(url, wait_until="domcontentloaded", timeout=self.cfg.page_timeout_ms * self._timeout_scale)
             status = resp.status if resp else None
             headers = {k.lower(): v for k, v in ((resp.headers if resp else {}) or {}).items()}
             if status in (401, 407) or (status == 403 and "www-authenticate" in headers):

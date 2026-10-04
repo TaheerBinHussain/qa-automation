@@ -613,6 +613,8 @@ async def _run_audit(ctx: StepContext, action: str, value: str | None) -> dict:
             ok, msg, details = await audits.assert_no_horizontal_scroll(page)
     except StepFailure:
         raise
+    except audits.SiteNotAnswering as exc:
+        raise StepFailure(f"Site not answering normally: {exc}", kind="environment") from exc
     except Exception as exc:
         raise StepFailure(f"{action} could not run: {_first_line(exc)}", kind="action") from exc
     if ok and details.get("checks", {}).get("failed"):

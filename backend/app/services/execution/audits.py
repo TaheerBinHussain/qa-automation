@@ -115,13 +115,17 @@ _MEASURE_JS = """() => new Promise(resolve => {
             res.forEach(r => { const t = r.initiatorType || 'other'; byType[t] = (byType[t] || 0) + (r.transferSize || r.encodedBodySize || 0); });
             const largest = res.map(r => ({url: r.name.slice(0, 160), kb: Math.round((r.transferSize || r.encodedBodySize || 0) / 1024)}))
                 .sort((a, b) => b.kb - a.kb).slice(0, 5);
-            resolve({resource_urls: res.map(r => r.name),
+            resolve({resource_urls: res.map(r => r.name), doc_status: nav.responseStatus || 0,
                      ttfb_ms: Math.round(nav.responseStart || 0), dcl_ms: Math.round(nav.domContentLoadedEventEnd || 0),
                      load_ms: Math.round(nav.loadEventEnd || 0), lcp_ms: lcp === null ? null : Math.round(lcp),
                      weight_kb: Math.round(bytes / 1024), document_kb: Math.round(docBytes / 1024), requests: res.length + 1,
                      by_type_kb: Object.fromEntries(Object.entries(byType).map(([k, v]) => [k, Math.round(v / 1024)])), largest});
         }, 600);
     })"""
+
+
+class SiteNotAnswering(Exception):
+    """The site answered with server errors while an audit measured it: no verdict on the site's quality."""
 
 
 async def audit_performance(page: Page, budget: str | None, classifier=None, samples_n: int = 3) -> AuditResult:
@@ -141,6 +145,13 @@ async def audit_performance(page: Page, budget: str | None, classifier=None, sam
             samples.append(await _measure(page))
         except Exception:
             break
+    # A load the server answered with an error (a 503 from an overloaded host) measures the error page, not the site.
+    good = [x for x in samples if not (x.get("doc_status") or 0) >= 500 and x.get("doc_status") != 429]
+    if not good:
+        raise SiteNotAnswering(f"the server answered HTTP {samples[0].get('doc_status')} on every load: performance not judged")
+    if len(good) < len(samples):
+        m = {**good[0], "dropped_error_loads": len(samples) - len(good)}
+        samples = good
     m["timing_samples"] = {k: [x.get(k) for x in samples] for k in TIMING_KEYS}
     for k in TIMING_KEYS:
         vals = sorted(v for v in (x.get(k) for x in samples) if v is not None)
@@ -416,7 +427,7 @@ async def audit_images(page: Page, classifier=None) -> AuditResult:
         pass
     await page.wait_for_timeout(400)
     imgs = await page.evaluate("""() => Array.from(document.images).map(i => { const r = i.getBoundingClientRect();
-        return {src: (i.currentSrc || i.src || '').slice(0, 160),
+        return {src: (i.currentSrc || i.src || '').slice(0, 160), complete: i.complete,
         loaded: i.complete && i.naturalWidth > 0, alt: i.getAttribute('alt'), w: i.naturalWidth, h: i.naturalHeight,
         shown_w: i.clientWidth, lazy: i.loading === 'lazy', rendered: i.getClientRects().length > 0 && i.clientWidth > 0,
         box_w: Math.round(r.width), box_h: Math.round(r.height),
@@ -438,7 +449,9 @@ async def audit_images(page: Page, classifier=None) -> AuditResult:
             return True
         return i["visible"] and i["box_w"] >= 24 and i["box_h"] >= 24  # a third-party image the visitor sees broken
 
-    failed = [i for i in imgs if not i["loaded"] and i["src"] and i not in hidden_lazy]
+    # Still downloading after the wait (a slow host): not judged; only an image the browser gave up on is broken.
+    pending = [i for i in imgs if not i["complete"] and i["src"] and i not in hidden_lazy]
+    failed = [i for i in imgs if not i["loaded"] and i["src"] and i not in hidden_lazy and i not in pending]
     broken = [i for i in failed if counts(i)]
     noise = [i for i in failed if i not in broken]
     oversized = [i for i in imgs if i["loaded"] and i["shown_w"] and i["w"] > 2.5 * i["shown_w"] and i["w"] > 1200]
@@ -449,6 +462,8 @@ async def audit_images(page: Page, classifier=None) -> AuditResult:
             return "passed", "loaded"
         if i in hidden_lazy:
             return "passed", "not displayed (lazy, never requested)"
+        if i in pending:
+            return "warning", "still loading after 10 s: not judged"
         if i in noise:
             return "passed", f"failed to load, not counted ({'tracking pixel' if is_pixel(i) else origin(i).replace('_', ' ')})"
         return "failed", "failed to load"

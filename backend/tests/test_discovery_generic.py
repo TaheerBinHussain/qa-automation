@@ -256,6 +256,9 @@ def test_titles_must_match_what_the_steps_check():
     _, rep = run("Verify broken image links", [go, {"action": "assert_http_ok", "description": "asdf.jpg returns a 404 error"},
                                                {"action": "audit_images"}])
     assert rep.needs_review
+    _, rep = run("Verify images", [go, {"action": "assert_http_ok", "description": "Verify there are no broken image links"},
+                                   {"action": "audit_images"}])
+    assert not rep.needs_review  # "no broken ..." is what assert_http_ok checks (Pilot 2, the-internet TC-0020)
     _, rep = run("Verify link navigation", [go, {"action": "click"}, {"action": "assert_url", "value": "Elemental Selenium"}])
     assert rep.needs_review
 
@@ -270,3 +273,17 @@ def test_pages_served_with_404_that_the_app_shows_are_one_low_finding():
              "priority": "P1", "severity": "High"} for i, p in enumerate(["cart.html", "inventory.html"])]
     assert len({k for r in rows for k, _ in defect_causes(r)}) == 1
     assert list(distinct_causes(rows).values())[0]["severity"] == "Low"
+
+
+# ---------------- found by the pilot (Pilot 2, the-internet RUN-2026-000032) ----------------
+def test_a_dead_page_gets_no_regression_test_of_its_own():
+    from app.services.generation.heuristic import generate_heuristic
+
+    pages = [{"page_key": "P1", "route": "/menu", "url": "https://x.test/menu", "title": "Menu", "page_kinds": ["content"],
+              "elements": [], "forms": [], "headings": [], "states": [],
+              "links": [{"href": "https://x.test/about/", "internal": True}]},
+             {"page_key": "P2", "route": "/about/", "url": "https://x.test/about/", "title": "Not Found", "status_code": 404,
+              "page_kinds": ["content"], "elements": [], "forms": [], "headings": [], "states": [], "links": [],
+              "network_errors": [{"url": "https://x.test/about/", "status": 404}]}]
+    titles = [t["title"] for t in generate_heuristic({"pages": pages}, has_credentials=False)]
+    assert not any("/about/" in t for t in titles) and "No broken links: Menu" in titles

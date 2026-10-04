@@ -559,6 +559,8 @@ class _Builder:
                  risk="Information disclosure through error pages.", confidence=0.6,
                  inferred_items=["Route /qa-nonexistent-page-404 is synthetic (not observed)"])
         for p in self.pages:
+            if is_error_page(p) or p.get("soft_404"):
+                continue  # a dead page is reported once, as the broken link on the page that links to it
             if p.get("network_errors") or p.get("console_errors"):
                 detail = (p.get("network_errors") or p.get("console_errors"))[0]
                 self.add(title=f"Regression guard: {p['route']} has no failing resources", category="regression", priority="P2",

@@ -267,3 +267,90 @@ def test_performance_budget_counts_own_requests_and_tolerates_tiny_timing_overru
     monkeypatch.setattr(Page, "evaluate", fake_metrics(2700))
     ok, msg, details = asyncio.run(run("lcp_ms<=2500"))
     assert not ok and "largest contentful paint 2700ms > budget 2500" in msg
+
+
+# ---------------- found by the pilot (Pilot 2, the-internet: the host timed out on the first visit) ----------------
+@pytest.mark.browser
+def test_a_slow_waking_start_page_gets_a_second_longer_try():
+    import asyncio
+    import time
+
+    from fastapi import FastAPI
+    from fastapi.responses import HTMLResponse
+
+    from app.services.discovery.crawler import Crawler, DiscoveryConfig
+    from tests.sites.harness import serve
+
+    app, calls = FastAPI(), []
+
+    @app.get("/", response_class=HTMLResponse)
+    async def home():
+        calls.append(1)
+        if len(calls) == 1:
+            await asyncio.sleep(3)  # a sleeping free-tier host waking up
+        return "<html><head><title>Awake</title></head><body><h1>Awake</h1><a href='/'>Home</a></body></html>"
+
+    with serve(app) as base:
+        cfg = DiscoveryConfig(start_url=base + "/", allowed_domains=["127.0.0.1"], max_pages=2, page_timeout_ms=2000,
+                              capture_screenshots=False, explore_interactions=False, use_sitemap=False,
+                              respect_robots=False)
+        m = asyncio.run(Crawler(cfg).run())
+    assert [p["title"] for p in m["pages"]] == ["Awake"]
+
+
+def test_a_discovery_with_no_pages_says_why():
+    from app.workers.handlers import no_pages_reason
+
+    timeouts = {"errors": [{"stage": "visit", "error": "Page.goto: Timeout 30000ms exceeded."}] * 2}
+    assert "did not respond in time" in no_pages_reason(timeouts)
+    assert "blocks automated browsers" in no_pages_reason({"access": {"blocked": True, "reason": "a CAPTCHA"}})
+
+
+@pytest.mark.browser
+def test_slow_images_and_server_error_loads_are_not_judged():
+    """RUN-2026-000032: a slow host made a loading image "broken" and a 503 page a performance defect."""
+    import asyncio
+
+    from fastapi import FastAPI
+    from fastapi.responses import HTMLResponse, Response
+    from playwright.async_api import async_playwright
+
+    from app.services.execution import audits
+    from tests.sites.harness import serve
+
+    app, loads = FastAPI(), []
+
+    @app.get("/slow.png")
+    async def slow_png():
+        await asyncio.sleep(14)
+        return Response(b"", media_type="image/png")
+
+    @app.get("/", response_class=HTMLResponse)
+    async def home():
+        return "<html><body><img src='/slow.png' alt='slow' width='40' height='40'><img src='/gone.png' alt='gone'></body></html>"
+
+    @app.get("/down", response_class=HTMLResponse)
+    async def down():
+        loads.append(1)
+        return HTMLResponse("<html><body>Application error</body></html>", status_code=503)
+
+    async def main(base):
+        async with async_playwright() as pw:
+            b = await pw.chromium.launch()
+            p = await b.new_page()
+            await p.goto(base + "/", wait_until="domcontentloaded")
+            ok, msg, details = await audits.audit_images(p)
+            broken = [i["name"] for i in details["checks"]["items"] if i["status"] == "failed"]
+            await p.goto(base + "/down")
+            try:
+                await audits.audit_performance(p, None, samples_n=2)
+                perf = "judged"
+            except audits.SiteNotAnswering:
+                perf = "not judged"
+            await b.close()
+            return broken, perf
+
+    with serve(app) as base:
+        broken, perf = asyncio.run(main(base))
+    assert len(broken) == 1 and "gone.png" in broken[0]
+    assert perf == "not judged"

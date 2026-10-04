@@ -508,6 +508,8 @@ def validate_test(spec: dict, app_map: dict, scope: Scope, base_url: str, *, ind
 _UNCHECKED = re.compile(r"\b(un-?checked|not checked|unticked|not ticked|deselected|unselected|not selected)\b", re.I)
 _CHECKED = re.compile(r"\b(checked|ticked|selected)\b", re.I)
 _EXPECTS_FAILURE = re.compile(r"\b(404|4\d\d|5\d\d|broken|fails? to load|not found|error (code|status|response))\b", re.I)
+# "no broken links", "without errors", "does not return 404": the step checks that there is NO failure.
+_NEGATED = re.compile(r"\b(no|not|without|never|none of the|free of|does not|doesn't|don't)\b(\s+\w+){0,3}", re.I)
 _SMOKE_CLAIM = re.compile(r"\b(loads?|loaded|without errors?|console|no errors?|smoke)\b", re.I)
 _PRESENCE = re.compile(r"\b(presen(ce|t)|shown|displayed|visible|appears?|exists?)\b", re.I)
 _SUBMIT_WORD = re.compile(r"\b(submit|send|save|continue|sign up|register|subscribe|upload|confirm|place order|finish)\b", re.I)
@@ -531,7 +533,7 @@ def _check_claims(spec: dict, steps: list[dict], rep: ValidationReport) -> None:
         elif a in ("assert_disabled", "assert_enabled") and _CHECKED.search(desc) and not re.search(r"disabl|enabl", desc, re.I):
             st["action"] = "assert_checked"
             rep.issues.append(f"Step {i}: auto-corrected {a} to assert_checked ('{desc[:60]}')")
-        elif a == "assert_http_ok" and _EXPECTS_FAILURE.search(desc):
+        elif a == "assert_http_ok" and _EXPECTS_FAILURE.search(_NEGATED.sub(" ", desc)):
             rep.review(f"Step {i} says it checks for an error ('{desc[:60]}'), but assert_http_ok checks that there is none")
         elif a == "assert_url" and value and not value.startswith("/") and not re.search(r"[./?#=]", value) and \
                 (" " in value.strip() or value[:1].isupper()):

@@ -163,7 +163,9 @@ def handle_discovery(db: Session, job: Job) -> dict:
             secret_registry.unregister(*auth.secret_values())
 
     jobsvc.update_progress(job.id, 94, "Analyzing application structure")
-    insights = analyze_discovery(db, app_map, org_id=project.org_id, project_id=project.id, job_id=job.id)
+    # No AI on an empty map: there is nothing to analyse, and the call would only cost money.
+    insights = analyze_discovery(db, app_map, org_id=project.org_id, project_id=project.id, job_id=job.id) \
+        if app_map["pages"] else {}
     if insights and not insights.get("error"):
         app_map["ai_insights"] = insights
         known = {j["type"] for j in app_map["journeys"]}
@@ -174,7 +176,7 @@ def handle_discovery(db: Session, job: Job) -> dict:
                     "type": j.get("type", "other"), "page_refs": j.get("page_refs", [])[:8], "steps": j.get("steps", [])[:10],
                     "confidence": float(j.get("confidence", 0.5)), "inferred": True, "source": "ai",
                 })
-    elif insights.get("error"):
+    elif insights and insights.get("error"):
         app_map["ai_insights"] = {"error": insights["error"]}
 
     app_map["target"]["hosted_preview"] = target.target_type == "hosted_preview"
@@ -227,7 +229,25 @@ def handle_discovery(db: Session, job: Job) -> dict:
         _chain(db, job, JobType.REQUIREMENT_PROCESSING, {"reason": "convert imported manual tests"})
     if job.input.get("auto_generate") and dr.status in ("completed", "partial"):
         _chain(db, job, JobType.TEST_GENERATION, {"discovery_run_id": dr.id, "max_tests": job.input.get("max_tests")})
+    if dr.status == "failed":
+        # The job must not say "succeeded" when nothing was mapped: the dashboard shows this reason.
+        raise NonRetryableError(no_pages_reason(app_map))
     return {"discovery_run_id": dr.id, "status": dr.status, "stats": stats, "cancelled": was_cancelled}
+
+
+def no_pages_reason(app_map: dict) -> str:
+    """Why discovery mapped no pages, in words a dashboard user can act on."""
+    errors = app_map.get("errors") or []
+    access = app_map.get("access") or {}
+    if access.get("blocked"):
+        return f"Discovery mapped no pages: the site blocks automated browsers ({access.get('reason')})."
+    visits = [e for e in errors if e.get("stage") == "visit"]
+    if visits and all("Timeout" in (e.get("error") or "") for e in visits):
+        return (f"Discovery mapped no pages: the site did not respond in time ({len(visits)} attempt(s), the last "
+                "with a longer wait). It may be down or overloaded; run discovery again later.")
+    if visits:
+        return f"Discovery mapped no pages: the start page could not be loaded ({(visits[0].get('error') or '').splitlines()[0][:200]})."
+    return "Discovery mapped no pages: check the start URL, the allowed domains and the excluded paths."
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -268,6 +288,11 @@ def handle_generation(db: Session, job: Job) -> dict:
         .order_by(DiscoveryRun.created_at.desc()).limit(1)).first()
     requirements, api_tests = _requirements_for_generation(db, project.id)
     if dr is None and not requirements and not api_tests:
+        failed = db.scalars(select(DiscoveryRun).where(DiscoveryRun.project_id == project.id)
+                            .order_by(DiscoveryRun.created_at.desc()).limit(1)).first()
+        if failed is not None and failed.status == "failed":
+            raise NonRetryableError(no_pages_reason(failed.app_map or {}) + " Tests are generated from a discovery that "
+                                    "mapped pages.")
         raise NonRetryableError("Run discovery or upload requirements / an API specification before generating tests")
     app_map = dr.app_map if dr else {"pages": [], "journeys": [], "target": {}}
     env = db.scalars(select(Environment).where(Environment.project_id == project.id)
