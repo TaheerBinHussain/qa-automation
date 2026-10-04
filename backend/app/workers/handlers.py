@@ -337,8 +337,11 @@ def handle_validation(db: Session, job: Job) -> dict:
         ex_counts[t.test_condition] = ex_counts.get(t.test_condition, 0) + 1
     ordered = sorted((v for v in validated if v[0] not in dups),
                      key=lambda v: (PRIORITY_ORDER.get(v[2].priority, 2), -v[2].confidence))
-    capped = cap_per_condition([(v[0], v[1].get("test_condition") or condition_for(v[1]), v[2]) for v in ordered], limit,
-                               ex_counts)
+    # Rule-based page audits (links, images, accessibility...) are one per page and bounded by the generator; capping
+    # them at N would leave most pages unchecked (RUN-2026-000030), so only other tests count against the cap.
+    from app.services.generation.heuristic import audit_kind
+    capped = cap_per_condition([(v[0], v[1].get("test_condition") or condition_for(v[1]), v[2]) for v in ordered
+                                if not (v[3] == "heuristic" and audit_kind(v[1]))], limit, ex_counts)
     conflicts_by_title: dict[str, list] = {}
     for c in payload.get("conflicts", []):
         conflicts_by_title.setdefault(c.get("test_title", ""), []).append(c)

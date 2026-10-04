@@ -216,6 +216,10 @@ Predicted from the documentation above; the scorecards check each one.
 | 9 | the-internet RUN-29 | An AI test for a page that does not exist (`/contact`) was approved in bulk | opening a page discovery never found (and of no known template) needs individual review | fixed |
 | 10 | the-internet RUN-29 | Report wording: a 404 page headed "Images fail to load"; "Images fail to load: image fails to load"; internal names "dcl_ms"; element ids in titles ("Dropdown 'E-0082'") | errors win over the audit that saw them; plain labels with values; visitor names for controls | fixed |
 | 11 | the-internet RUN-29 | Pages that timed out during discovery were not listed under Not tested; download links logged as errors | listed under Not tested with the reason; downloads recorded as files | fixed |
+| 12 | the-internet RUN-30 | Page checks were named after the page title; on a site where every page has the same title, 28 of 30 link checks (and most accessibility, performance and SEO checks) were dropped as duplicates | when pages share a title the check name adds the address | fixed |
+| 13 | the-internet RUN-30 | The limit of 8 tests per test condition also cut the per-page audits, so at most 8 pages could get link checks | rule-based page audits are bounded by the generator (60 pages), not by that limit | fixed |
+| 14 | the-internet RUN-30 | Link checks covered the first 30 pages in discovery order; `/status_codes` was 39th; pages linking to the 404s discovery itself reached were not preferred | pages linking to a page discovery found broken come first; limit 60 | fixed |
+| 15 | the-internet RUN-30 | An AI test "no console errors on /javascript_error" passed: the page's own error was treated as background noise because discovery had already seen it | a test that only opens pages and checks them reports the errors a page always has, like the built-in page-load tests | fixed |
 
 ## Scorecards
 
@@ -231,3 +235,26 @@ Predicted from the documentation above; the scorecards check each one.
   fair; one caused by bug 6, one should have been refused by bug 9).
 - Site changed: a sample file uploaded 3 times (bug 5). No logins, no other submissions.
 - Time: discovery 14 min, generation 3 min, run 8.4 min, analysis + report 18 s. AI: 11 calls, ~70k tokens, $0.0165.
+
+### the-internet – RUN-2026-000030 (after fixes 4–11)
+- 59 tests: 34 passed, 7 defect tests (7 causes), 7 needs review, 2 test issues, 9 skipped (safe mode). Score 73 C,
+  "Release with caution". Consistency clean.
+- Known defects found: `/broken_images` (asdf.jpg, hjkl.jpg), `/javascript_error`. Also `/tinymce` "tinymce is not
+  defined" (a real script error on the site). Missed: `/status_codes` 404/500, `/disappearing_elements` and `/hovers` dead
+  links: link checks ran on 2 pages only (bugs 12–14). Discovery itself reached `/about/`, `/contact-us/`, `/portfolio/`,
+  `/gallery/`, `/users/1-3` (all 404).
+- False confirmed defects: none. Fixes 4 and 7 confirmed (no `/add_remove_elements` or `avatar-blank.jpg` findings).
+- Real, check by hand: home contrast (45 elements), `/floating_menu` contrast (1 element), home has no meta description.
+- Weak or wrong passes: TC-0001 "no console errors on /javascript_error" passed (bug 15); TC-0010 "broken image links
+  return 404" uses a page-OK check that ignored the known 404s (fixed by 15); TC-0004 checks console only; TC-0027
+  "links on Disappearing Elements" checks visibility, not that the links work.
+- Needs review 7: 3 intermittent 503s from Heroku (fair); TC-0015 key press (`fill` does not press a key; fair); TC-0016
+  and TC-0021 external link URL (TC-0021 expects the URL to contain "Elemental Selenium": really a test issue); TC-0003
+  asserts "disabled" for "unchecked" (really a test issue).
+- Test issues 2 (fair): TC-0008 types text into a number field; TC-0020 hover target matched 5 hidden links.
+- Not tested: accurate. Timed-out pages (`/horizontal_slider`, `/jqueryui`) and protected pages listed; discovery hit
+  its 900 s budget (59 of 116 addresses mapped) and says so.
+- Site changed: nothing created. One empty login-form submission (validation check, 1 of 5 allowed); uploads and
+  forgot-password correctly skipped (fix 5 confirmed).
+- Time: discovery 15.2 min (budget reached), generation 4 min, run 5.7 min, analysis + report 18 s.
+  AI: 14 calls, ~92k tokens, $0.0214.

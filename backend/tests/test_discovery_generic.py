@@ -162,3 +162,38 @@ def test_cause_labels_are_plain_and_errors_win_over_the_audit_that_saw_them():
     assert defect_causes(perf)[0][1] == "DOM ready: 3573 ms (budget 2500 ms)"
     from app.services.generation.heuristic import _name
     assert _name({"element_key": "E-0082", "element_type": "select", "css": "select:nth-of-type(1)"}) == "the dropdown"
+
+
+def test_pages_that_share_one_title_still_get_their_own_checks():
+    """the-internet titles every page "The Internet": 28 of 30 link checks were dropped as duplicates (RUN-30)."""
+    from app.services.generation.heuristic import audit_kind, generate_heuristic
+    from app.services.generation.validator import build_index, dedupe, validate_test
+    from app.services.scope import Scope
+
+    names = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliet", "kilo", "lima"]
+    pages = [{"page_key": f"P{i}", "route": f"/{n}", "url": f"https://x.test/{n}", "title": "The Site",
+              "page_kinds": ["content"], "elements": [], "forms": [], "headings": [], "states": []} for i, n in enumerate(names)]
+    m = {"pages": pages}
+    s = Scope(allowed_domains=["x.test"])
+    s._resolved_ok.add("x.test")
+    idx = build_index(m)
+    reps = [(str(i), validate_test(t, m, s, "https://x.test", indexes=idx)[1])
+            for i, t in enumerate(generate_heuristic(m, has_credentials=False))]
+    kept = [i for i, _ in reps if i not in dedupe(reps)]
+    tests = generate_heuristic(m, has_credentials=False)
+    assert sum(audit_kind(tests[int(i)]) == "links" for i in kept) == 12
+    assert "No broken links: The Site (/delta)" in {t["title"] for t in tests}
+
+
+def test_pages_linking_to_a_page_discovery_found_broken_are_checked_first():
+    from app.services.generation.heuristic import audit_kind, generate_heuristic
+
+    names = [f"page-{chr(97 + i)}{chr(97 + j)}" for i in range(9) for j in range(9)]  # 81 distinct templates
+    pages = [{"page_key": f"P{i}", "route": f"/{n}", "url": f"https://x.test/{n}", "title": n, "page_kinds": ["content"],
+              "elements": [], "forms": [], "headings": [], "states": [], "links": []} for i, n in enumerate(names)]
+    pages[-1]["links"] = [{"href": "https://x.test/users/1", "text": "View profile", "internal": True}]
+    pages.append({**pages[0], "page_key": "PX", "route": "/users/1", "url": "https://x.test/users/1", "status_code": 404,
+                  "links": []})
+    linked = [t["target_url"] for t in generate_heuristic({"pages": pages}, has_credentials=False, max_tests=500)
+              if audit_kind(t) == "links"]
+    assert linked[0] == f"/{names[-1]}" and len(linked) == 60

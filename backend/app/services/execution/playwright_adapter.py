@@ -27,7 +27,7 @@ from pydantic import ValidationError
 from app.core.redaction import redact_text
 from app.models.enums import ErrorType, ResultStatus, StepStatus
 from app.schemas.domain import TestStep
-from app.services.execution.actions import DataContext, StepContext, StepFailure, execute_step
+from app.services.execution.actions import INTERACTIONS, DataContext, StepContext, StepFailure, execute_step
 from app.services.execution.adapter import ExecutableTest, ExecutionAdapter, ExecutionContext
 from app.services.execution.baseline import Baseline
 from app.services.execution.overlays import OverlayPolicy
@@ -475,8 +475,12 @@ def needs_confirmation(raw: dict, test, ctx) -> bool:
 
 def reports_baseline(test) -> bool:
     """Page-load (smoke) and regression-guard tests report errors a page always has; tests that act on a page
-    judge only what their own actions caused."""
-    return "smoke" in (test.tags or []) or test.category == "regression"
+    judge only what their own actions caused. A test that only opens pages and checks them is a page-load test, however
+    it was written: "no console errors on /javascript_error" passed by ignoring the page's own error (RUN-2026-000030)."""
+    if "smoke" in (test.tags or []) or test.category == "regression":
+        return True
+    steps = getattr(test, "steps", None) or []
+    return bool(steps) and not any(s.get("action") in INTERACTIONS or s.get("action") == "upload_file" for s in steps)
 CREDENTIAL_PLACEHOLDER = re.compile(r"\{\{\s*credential\.", re.I)
 
 _CHALLENGE_JS = r"""() => {

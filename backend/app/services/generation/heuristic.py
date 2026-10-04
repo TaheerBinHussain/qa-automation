@@ -106,11 +106,21 @@ def _valid_value(el: dict, *, login: bool = False, search_term: str = "test") ->
     return val[:maxl]
 
 
+
+def _short_title(p: dict) -> str:
+    """The page title without the site name after a separator ("Contact | Shop" -> "Contact")."""
+    return re.split(r"\s[|\-–—]\s", p.get("title") or "")[0].strip()
+
 class _Builder:
     def __init__(self, app_map: dict, has_credentials: bool, coverage: dict | None = None) -> None:
         self.map = app_map
         self.coverage = coverage or {}
         self.pages = app_map.get("pages", [])
+        # Many sites give every page the same <title>; a test named after it alone would be a "duplicate" of its sibling.
+        self._title_uses: dict[str, int] = {}
+        for p in self.pages:
+            t = _short_title(p)
+            self._title_uses[t] = self._title_uses.get(t, 0) + 1
         self.has_credentials = has_credentials
         self.tests: list[dict] = []
         self.login_page = next((p for p in self.pages if "login" in p["page_kinds"]), None)
@@ -152,6 +162,13 @@ class _Builder:
         keys = set(form.get("fields", []))
         return [e for e in page["elements"] if e["element_key"] in keys and e.get("visible", True) and not e.get("disabled")]
 
+    def _page_name(self, p: dict) -> str:
+        """The page's title, with its address when other pages share that title."""
+        t = _short_title(p)
+        if not t:
+            return p["route"]
+        return f"{t} ({p['route']})" if self._title_uses.get(t, 0) > 1 else t
+
     def submit_el(self, page: dict, form: dict) -> dict | None:
         k = form.get("submit_element_key")
         return next((e for e in page["elements"] if e["element_key"] == k), None)
@@ -161,13 +178,13 @@ class _Builder:
         for p in self.representative:
             if (p.get("status_code") or 200) >= 400:
                 continue  # an error page reached through a broken link; reported by the links audit
-            title = re.split(r"\s[|\-–—]\s", p.get("title") or "")[0].strip()
+            title = _short_title(p)
             steps = [_step("goto", f"Open {p['route']}", value=p["route"]), _step("assert_http_ok", "Page loads without HTTP errors")]
             if title:
                 steps.append(_step("assert_title", f"Title contains '{title}'", value=title))
             steps.append(_step("assert_no_console_errors", "No JavaScript errors in the console"))
             important = {"home", "login", "checkout", "dashboard"} & set(p["page_kinds"])
-            self.add(title=f"Page '{title or p['route']}' loads without errors", category="navigation",
+            self.add(title=f"Page '{self._page_name(p)}' loads without errors", category="navigation",
                      priority="P1" if important else "P2", steps=steps,
                      expected_result="Page responds without HTTP errors, shows the expected title and logs no console errors.",
                      target_url=p["route"], risk="Users cannot reach or use this page.", requires_auth=p.get("requires_auth", False),
@@ -569,19 +586,24 @@ class _Builder:
                  confidence=0.7)
 
     # ------------------------------------------------------------------------------ quality audits
-    def _template_pages(self, limit: int = 30) -> list[dict]:
-        """Every page template first (slug-aware, discovery order), then the other sampled pages of each template until
-        the limit: broken images and links differ from post to post. Error pages and frames excluded."""
-        from app.services.discovery.crawlcontrol import url_template
+    def _template_pages(self, limit: int = 60) -> list[dict]:
+        """Pages that link to a page discovery found broken come first (the evidence is already there), then every page
+        template (slug-aware, discovery order), then the other sampled pages of each template until the limit: broken
+        images and links differ from post to post. Error pages and frames excluded."""
+        from app.services.discovery.crawlcontrol import canonical_url, url_template
 
-        seen, first, rest = set(), [], []
+        broken = {canonical_url(p["url"]) for p in self.pages if p.get("url") and (p.get("status_code") or 200) >= 400}
+        seen, leads, first, rest = set(), [], [], []
         for p in self.pages:
             if p.get("soft_404") or p.get("embedded") or (p.get("status_code") or 200) >= 400:
                 continue
             tpl = url_template(p.get("url") or p["route"])
-            (rest if tpl in seen else first).append(p)
+            if any(canonical_url(lk.get("href") or "") in broken for lk in p.get("links") or [] if lk.get("internal")):
+                leads.append(p)
+            else:
+                (rest if tpl in seen else first).append(p)
             seen.add(tpl)
-        return (first + rest)[:limit]
+        return (leads + first + rest)[:limit]
 
     def _a11y_pages(self) -> list[dict]:
         """Pages that get an accessibility scan: the first key pages (default), or one page per page template when
@@ -601,7 +623,7 @@ class _Builder:
         return out[:30]
 
     def _a11y_scan(self, p: dict, idx: int) -> None:
-        name = re.split(r"\s[|\-–—]\s", p.get("title") or "")[0].strip() or p["route"]
+        name = self._page_name(p)
         self.add(title=f"Accessibility (WCAG 2.1 AA) scan: {name}", category="accessibility", priority="P1" if idx == 0 else "P2",
                  steps=[_step("goto", f"Open {p['route']}", value=p["route"]),
                         _step("audit_accessibility", "No serious or critical WCAG 2.1 A/AA violations (axe-core)", value="serious")],
@@ -620,7 +642,7 @@ class _Builder:
         for idx, p in enumerate(p for p in a11y_pages if p not in self.representative[:8]):
             self._a11y_scan(p, idx + 8)
         for idx, p in enumerate(self.representative[:8]):
-            name = re.split(r"\s[|\-–—]\s", p.get("title") or "")[0].strip() or p["route"]
+            name = self._page_name(p)
             auth = p.get("requires_auth", False)
             src = {"type": "discovered", "page_refs": [p["page_key"]], "notes": "Standard quality audit"}
             go = _step("goto", f"Open {p['route']}", value=p["route"])
@@ -640,7 +662,7 @@ class _Builder:
         # Links and images are cheap to check and break page by page: one page per page template (bounded), not only
         # the first key pages (RUN-2026-000029 missed the documented 404/500 links on the-internet's /status_codes).
         for p in self._template_pages():
-            name = re.split(r"\s[|\-–—]\s", p.get("title") or "")[0].strip() or p["route"]
+            name = self._page_name(p)
             auth = p.get("requires_auth", False)
             src = {"type": "discovered", "page_refs": [p["page_key"]], "notes": "Standard quality audit"}
             go = _step("goto", f"Open {p['route']}", value=p["route"])
@@ -672,7 +694,7 @@ class _Builder:
     def viewports(self) -> None:
         devices = [("mobile", "375x812", "P2"), ("tablet", "768x1024", "P3"), ("laptop", "1280x800", "P3"), ("wide desktop", "1920x1080", "P3")]
         for p in self.representative[:3]:
-            name = re.split(r"\s[|\-–—]\s", p.get("title") or "")[0].strip() or p["route"]
+            name = self._page_name(p)
             for label, size, prio in devices:
                 self.add(title=f"Layout fits {label} screens ({size}): {name}", category="responsive", priority=prio,
                          steps=[_step("set_viewport", f"Use a {label} viewport ({size})", value=size),

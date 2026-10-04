@@ -81,7 +81,11 @@ def test_tests_judge_only_what_they_caused_and_never_fail_on_flaky_errors():
 def test_which_tests_report_baseline_errors():
     assert reports_baseline(SimpleNamespace(tags=["smoke"], category="navigation"))
     assert reports_baseline(SimpleNamespace(tags=[], category="regression"))
-    assert not reports_baseline(SimpleNamespace(tags=[], category="functional"))
+    acts = [{"action": "goto", "value": "/"}, {"action": "click", "description": "Open menu"}]
+    assert not reports_baseline(SimpleNamespace(tags=[], category="functional", steps=acts))
+    # Only opens a page and checks it: a page-load test however it was written (RUN-2026-000030).
+    looks = [{"action": "goto", "value": "/javascript_error"}, {"action": "assert_no_console_errors"}]
+    assert reports_baseline(SimpleNamespace(tags=[], category="error_handling", steps=looks))
 
 
 def test_old_discoveries_without_a_baseline_change_nothing():
