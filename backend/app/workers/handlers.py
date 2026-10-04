@@ -480,7 +480,7 @@ def handle_execution(db: Session, job: Job) -> dict:
     _require_authorization(target)
     scope = scope_for(target, env, project.settings)
     if not scope.is_url_allowed(env.base_url):
-        raise NonRetryableError("Environment base URL is outside the target allowlist")
+        raise NonRetryableError(f"Cannot run: {scope.explain(env.base_url) or 'the environment URL is not allowed'}")
     cred = db.get(Credential, env.credential_id) if env.credential_id else None
     auth = build_auth_config(db, cred)
     storage_state, auth_error = None, ""

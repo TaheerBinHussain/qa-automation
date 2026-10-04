@@ -361,7 +361,7 @@ def validate_test(spec: dict, app_map: dict, scope: Scope, base_url: str, *, ind
         if action in ("goto", "api_request") and value and "{{" not in str(value):
             url = urljoin(base_url, value)
             if not scope.is_url_allowed(url):
-                rep.issues.append(f"Step {i}: URL {value} is outside the allowed testing scope")
+                rep.issues.append(f"Step {i}: URL {value} cannot be tested: {scope.explain(url) or 'outside the allowed scope'}")
                 rep.blocking = True
             elif scope.is_path_excluded(url):
                 rep.issues.append(f"Step {i}: URL {value} is in an excluded path")
@@ -815,11 +815,16 @@ def _check_title_matches_steps(spec: dict, visited: list[str], idx: MapIndex, re
 
     Only titles that describe moving between pages are checked: 'add to cart updates the cart counter' is about the
     cart feature and rightly never opens /cart."""
-    title = _norm_text(spec.get("title"))
+    title = _norm_text(_claim_text(spec.get("title") or ""))  # quoted UI names ('Dynamic Catalog') are not pages
     if not NAVIGATION_TITLE.search(title):
         return
+
+    def is_concept(v: str, concept: str, paths: str) -> bool:
+        page = idx.pages_by_path.get(_path(v)) or {}
+        return bool(re.search(paths, v)) or concept in v.lower() or concept in (page.get("page_kinds") or [])
+
     for concept, (words, paths) in PAGE_CONCEPTS.items():
-        if re.search(words, title) and not any(re.search(paths, v) for v in visited):
+        if re.search(words, title) and not any(is_concept(v, concept, paths) for v in visited):
             rep.review(f"Title mentions the {concept} page, but the test never opens it")
             return
     seen: set[str] = set()

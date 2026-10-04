@@ -53,3 +53,27 @@ def test_wildcards_cannot_escape_the_registrable_domain():
     for bad in ("example.*", "*example.com"):
         with _pytest.raises(ScopeViolation):
             validate_target_url("https://example.com/", ["example.com", bad])
+
+
+def test_a_dns_failure_is_reported_as_such_not_as_outside_the_allowlist(monkeypatch):
+    """Pilot 2 saucedemo: a transient DNS failure refused the run as "outside the target allowlist"."""
+    import socket
+
+    from app.services import scope as scope_mod
+    from app.services.scope import Scope
+
+    calls = []
+
+    def flaky(host, *a, **k):
+        calls.append(host)
+        if len(calls) == 1:
+            raise socket.gaierror("temporary failure in name resolution")
+        return [(socket.AF_INET, None, None, "", ("93.184.216.34", 0))]
+
+    monkeypatch.setattr(scope_mod.socket, "getaddrinfo", flaky)
+    monkeypatch.setattr(scope_mod.time, "sleep", lambda s: None)
+    assert Scope(allowed_domains=["shop.test"]).is_url_allowed("https://shop.test/")  # retried, then fine
+    monkeypatch.setattr(scope_mod.socket, "getaddrinfo", lambda *a, **k: (_ for _ in ()).throw(socket.gaierror("down")))
+    s = Scope(allowed_domains=["shop.test"])
+    assert not s.is_url_allowed("https://shop.test/") and "DNS" in s.explain("https://shop.test/")
+    assert "outside the target's allowed domains" in s.explain("https://other.test/")

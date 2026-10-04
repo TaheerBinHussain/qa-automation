@@ -638,6 +638,10 @@ def not_tested(areas: list[dict], run, rows: list[dict], pages_discovered: int, 
                      "(such as search results or sorted views).")
         out.append(line)
     out += discovery_notes(app_map or {})
+    slow = [(r.get("audit") or {}).get("timings_not_judged") for r in rows if (r.get("audit") or {}).get("timings_not_judged")]
+    if slow:
+        out.append(f"Performance: load times were not judged on {len(slow)} page(s): {slow[0]}, so the timings would "
+                   "measure that connection, not the site. Page weight and request counts were still checked.")
     safety = run.config.get("safety") or {}
     if safety.get("skipped"):
         kinds = {"login": ("login attempt", "login attempts"), "security": ("security probe", "security probes"),

@@ -19,6 +19,9 @@ def db_ready():
 
     from app.db.session import engine
 
+    # Never drop a database that is not a test database, whatever configured the engine.
+    if not (engine.url.database or "").endswith("_test"):
+        pytest.exit(f"Refusing to reset database {engine.url.database!r}: not a test database", returncode=3)
     try:
         with engine.begin() as conn:
             conn.execute(text("DROP SCHEMA public CASCADE; CREATE SCHEMA public;"))

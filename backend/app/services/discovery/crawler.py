@@ -587,31 +587,33 @@ class Crawler:
                     location = r.headers.get("location", "")
                     protected = r.status in (401, 403) or (r.status in (301, 302, 303, 307, 308) and bool(
                         re.search(r"log[-_]?in|sign[-_]?in|auth|sso", location, re.I)))
-                    p["requires_auth"] = protected
+                    if protected:
+                        p["requires_auth"] = True
+                    # Not protected over HTTP proves nothing for apps that check the session in the browser: the page
+                    # keeps "needs login" (the safe default) until a signed-out browser shows it.
                     p["auth_check"] = {"method": "anonymous_http", "status": r.status,
                                        "redirect": route_of(urljoin(p["url"], location)) if location else ""}
                 except Exception as exc:
                     p["auth_check"] = {"method": "anonymous_http", "error": str(exc)[:200]}
             # Apps that check the session in the browser answer the same HTML to everyone and then send a signed-out
             # visitor to the login screen (or show it in place). Open each remaining page as a signed-out visitor.
-            unsure = [p for p in pages if p.get("discovered_in") == "authenticated" and not p.get("requires_auth")][:40]
+            unsure = [p for p in pages if p.get("discovered_in") == "authenticated"
+                      and (p.get("auth_check") or {}).get("status") not in (401, 403)
+                      and not (p.get("auth_check") or {}).get("redirect")][:40]
             if unsure:
                 page = await context.new_page()
                 try:
-                    for p in unsure:
-                        if time.monotonic() > self.deadline + 120:
-                            break
-                        try:
+                    for p in unsure:  # bounded by count, not by the crawl's time budget: a skipped check would
+                        try:            # leave a signed-in page marked public and its tests running signed out
                             await page.goto(p["url"], wait_until="domcontentloaded", timeout=15000)
                             await wait_for_stable(page, 300, 4000)
                             moved = route_of(page.url) != route_of(p["url"])
                             login_shown = await page.evaluate(
                                 "() => Array.from(document.querySelectorAll('input[type=password]')).some(e => e.offsetParent)")
                             had_login = bool((p.get("signals") or {}).get("password_fields"))
-                            if moved or (login_shown and not had_login):
-                                p["requires_auth"] = True
-                                p["auth_check"] = {**p.get("auth_check", {}), "method": "anonymous_browser",
-                                                   "redirect": route_of(page.url) if moved else "", "login_shown": login_shown}
+                            p["requires_auth"] = bool(moved or (login_shown and not had_login))
+                            p["auth_check"] = {**p.get("auth_check", {}), "method": "anonymous_browser",
+                                               "redirect": route_of(page.url) if moved else "", "login_shown": login_shown}
                         except Exception:
                             continue
                 finally:
@@ -791,7 +793,13 @@ class Crawler:
             if fk:
                 form = next(x for x in forms_out if x["form_key"] == fk)
                 if el["element_type"] == "button" and (el["input_type"] == "submit" or el["tag"] == "button"):
-                    form["submit_element_key"] = form["submit_element_key"] or ek
+                    # The control the page itself reports as the form's submit wins over an earlier plain button
+                    # ("Cancel" before "Continue"); otherwise the first button.
+                    named = (el.get("accessible_name") or el.get("text") or "").strip()
+                    if form.get("submit_name") and named == form["submit_name"].strip():
+                        form["submit_element_key"] = ek
+                    else:
+                        form["submit_element_key"] = form["submit_element_key"] or ek
                 else:
                     form["fields"].append(ek)
 
@@ -1041,6 +1049,21 @@ class Crawler:
         async def snapshot() -> dict:
             return await page.evaluate(EXTRACT_JS)
 
+        # What the page's own storage held on arrival. Each path starts from it again: an "Add to cart" explored first
+        # must not leave the cart full for the next path ("Reset App State" seen emptying a cart a visitor never filled).
+        try:
+            stored = await page.evaluate(_STORAGE_JS)
+        except Exception:
+            stored = None
+        origin = urlparse(url).netloc
+
+        async def restore() -> None:
+            if stored is not None and urlparse(page.url).netloc == origin:
+                try:
+                    await page.evaluate(_RESTORE_JS, stored)
+                except Exception:
+                    pass
+
         while queue and budget > 0:
             if self.cancelled():
                 break
@@ -1050,6 +1073,7 @@ class Crawler:
             seen_paths.add(tuple(path))
             budget -= 1
             try:
+                await restore()
                 await fresh()
             except Exception as exc:  # slow/unavailable reload: skip this path, keep everything found so far
                 self.errors.append({"stage": "interaction_exploration", "url": url, "error": redact_text(str(exc)).splitlines()[0][:200]})
@@ -1148,6 +1172,7 @@ class Crawler:
                 for e in revealed:
                     if self._is_trigger(e) and e["element_key"] not in path:
                         enqueue(path + [e["element_key"]])
+        await restore()
         _mark_ambiguous(page_elements)
         info["exploration"] = {"clicks": self.cfg.max_interactions - budget, "budget": self.cfg.max_interactions,
                                "unexplored": len(queue)}
@@ -1157,6 +1182,12 @@ class Crawler:
             except Exception:
                 pass
         return states
+
+
+_STORAGE_JS = "() => ({local: Object.assign({}, localStorage), session: Object.assign({}, sessionStorage)})"
+_RESTORE_JS = """(s) => { localStorage.clear(); sessionStorage.clear();
+  for (const [k, v] of Object.entries(s.local || {})) localStorage.setItem(k, v);
+  for (const [k, v] of Object.entries(s.session || {})) sessionStorage.setItem(k, v); }"""
 
 
 def _read_only_query(request) -> bool:

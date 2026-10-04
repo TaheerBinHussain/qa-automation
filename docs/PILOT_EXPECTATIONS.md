@@ -236,6 +236,11 @@ Predicted from the documentation above; the scorecards check each one.
 | 29 | Pilot 2 RUN-33 | **False Critical**: accessibility scans audited the host's 503 error page ("frame has no title", "no lang") | no audit verdict on a page answered with 5xx/429 | fixed |
 | 30 | Pilot 2 RUN-33 | Steps on the host's error page failed with "element not found" and became test issues | a failure while the page answered 5xx/429 is an environment problem | fixed |
 | 31 | Pilot 2 RUN-33 | In-page links to missing sections (#edit, #home) reported as Medium | Low: the link goes nowhere, nothing breaks | fixed |
+| 32 | Pilot 2 saucedemo RUN-34 | Tests naming a UI item ("'Open Menu → Dynamic Catalog' shows …") or opening /dynamic-catalog-spinner.html were held for "never opens the catalog page" (store-specific path list) | quoted UI names are not page claims; a page counts by its address or by the kind discovery gave it | fixed |
+| 33 | Pilot 2 saucedemo RUN-34 | Checkout step 2 never discovered: the form's submit was taken to be "Cancel" (the first plain button) instead of the "Continue" submit input | explicit submit controls win, in extraction and in the element mapping | fixed |
+| 34 | Pilot 2 saucedemo RUN-34 | **Signed-in pages marked public again**: the signed-out browser check stopped at the crawl's time budget, after the HTTP check had already cleared them; their tests would run signed out | the HTTP check can only add "needs login"; the browser check always finishes (bounded by count); unchecked pages keep "needs login" | fixed |
+| 35 | Pilot 2 saucedemo RUN-34 | **False High defect** "Reset App State empties the cart": discovery's own "Add to cart" click left the cart full for the next exploration path | each exploration path starts from the page's storage as it was on arrival | fixed |
+| 36 | Pilot 2 saucedemo RUN-34 | Load-time "defects" (12.8 s DOM ready) measured the test machine's connection (~10 KB/s), not the site | the audit measures the download speed of the page's larger files; below 200 KB/s timings are not judged (weight and request count still are) and the report says so | fixed |
 
 ## Scorecards
 

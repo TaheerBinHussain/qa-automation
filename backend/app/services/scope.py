@@ -9,6 +9,7 @@ from __future__ import annotations
 import ipaddress
 import re
 import socket
+import time
 from dataclasses import dataclass, field
 from fnmatch import fnmatch
 from urllib.parse import urlparse
@@ -73,10 +74,14 @@ def _ip_is_blocked(ip: ipaddress._BaseAddress, allow_private: bool) -> bool:
 
 
 def resolve_and_check(host: str, allow_private: bool) -> None:
-    try:
-        infos = socket.getaddrinfo(host, None)
-    except socket.gaierror as exc:
-        raise ScopeViolation(f"Host '{host}' could not be resolved") from exc
+    for attempt in range(3):  # a transient DNS failure (a flaky network) is not "outside the allowlist"
+        try:
+            infos = socket.getaddrinfo(host, None)
+            break
+        except socket.gaierror as exc:
+            if attempt == 2:
+                raise ScopeViolation(f"Host '{host}' could not be resolved (DNS lookup failed; check the network)") from exc
+            time.sleep(1.5)
     for info in infos:
         ip = ipaddress.ip_address(info[4][0])
         if _ip_is_blocked(ip, allow_private):
@@ -160,6 +165,20 @@ class Scope:
             self._resolved_ok.add(host)
         self.auto_allowed[host] = self.auto_allowed.get(host, 0) + 1
         return True
+
+    def explain(self, url: str) -> str:
+        """Why a URL is not allowed, in words: outside the allowlist, a blocked address, or a DNS failure."""
+        parsed = urlparse(url)
+        host = normalize_host(parsed.hostname or "")
+        if parsed.scheme not in _ALLOWED_SCHEMES or not host:
+            return f"{url} is not a web address the platform can test"
+        if not any(_host_matches(host, p) for p in self.allowed_domains):
+            return f"{host} is outside the target's allowed domains ({', '.join(self.allowed_domains)})"
+        try:
+            resolve_and_check(host, self.allow_private)
+        except ScopeViolation as exc:
+            return str(exc)
+        return ""
 
     def is_path_excluded(self, url: str) -> bool:
         path = urlparse(url).path or "/"

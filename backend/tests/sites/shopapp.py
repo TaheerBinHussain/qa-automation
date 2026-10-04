@@ -50,14 +50,16 @@ const views = {
   '/': () => `<h1>Sign in</h1><form id="login"><label for="user-name">Username</label><input id="user-name" name="user-name">
     <label for="password">Password</label><input id="password" name="password" type="password">
     <p id="err" role="alert"></p><button type="submit" id="login-button">Login</button></form>`,
-  '/inventory.html': () => `<h1>Products</h1><ul>${['Backpack', 'Bike Light', 'Onesie'].map((n, i) =>
+  '/inventory.html': () => `<h1>Products</h1><p id="badge">${cart().length ? 'Cart, ' + cart().length + ' items' : 'Cart, empty'}</p>
+    <button type="button" id="reset">Reset App State</button><ul>${['Backpack', 'Bike Light', 'Onesie'].map((n, i) =>
     `<li><span>${n}</span> <button type="button" data-item="${i}" class="add">Add to cart</button></li>`).join('')}</ul>`,
   '/cart.html': () => `<h1>Your cart</h1><p>${cart().length} item(s)</p>
     <button type="button" id="continue-shopping">Continue shopping</button> <button type="button" id="checkout">Checkout</button>`,
   '/checkout-step-one.html': () => `<h1>Your information</h1><form id="info"><label for="first-name">First name</label>
     <input id="first-name" name="firstName"><label for="last-name">Last name</label><input id="last-name" name="lastName">
     <span>Zip/Postal Code</span><input id="postal-code" name="postalCode">
-    <p id="err" role="alert"></p><button type="submit" id="continue">Continue</button></form>`,
+    <p id="err" role="alert"></p><button id="cancel-info">Cancel</button>
+    <input type="submit" id="continue" value="Continue"></form>`,
   '/checkout-step-two.html': () => `<h1>Overview</h1><p>Payment: test card. Total: $29.99</p>
     <button type="button" id="cancel">Cancel</button> <button type="button" id="finish">Finish</button>`,
   '/checkout-complete.html': () => `<h1>Thank you for your order</h1><button type="button" id="back-home">Back home</button>`,
@@ -73,8 +75,11 @@ if (path !== '/' && !authed) {
     if (!ok) { document.getElementById('err').textContent = 'Username and password do not match'; return; }
     localStorage.setItem('session', 'ok'); go('/inventory.html'); };
   document.querySelectorAll('.add').forEach(b => b.onclick = () => {
-    localStorage.setItem('cart', JSON.stringify(cart().concat([b.dataset.item]))); b.textContent = 'Remove'; });
+    localStorage.setItem('cart', JSON.stringify(cart().concat([b.dataset.item]))); b.textContent = 'Remove';
+    document.getElementById('badge').textContent = 'Cart, ' + cart().length + ' items'; });
   on('continue-shopping', () => go('/inventory.html'));
+  on('cancel-info', (e) => { e.preventDefault(); go('/cart.html'); });
+  on('reset', () => { localStorage.removeItem('cart'); document.getElementById('badge').textContent = 'Cart, empty'; });
   on('checkout', () => go('/checkout-step-one.html'));
   const info = document.getElementById('info');
   if (info) info.onsubmit = (e) => { e.preventDefault();

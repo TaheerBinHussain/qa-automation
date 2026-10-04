@@ -354,3 +354,42 @@ def test_slow_images_and_server_error_loads_are_not_judged():
         broken, perf = asyncio.run(main(base))
     assert len(broken) == 1 and "gone.png" in broken[0]
     assert perf == "not judged"
+
+
+@pytest.mark.browser
+def test_load_times_are_not_judged_on_a_slow_test_connection():
+    """Pilot 2 saucedemo: the test machine downloaded at ~10 KB/s and every page "missed" its load-time budget."""
+    import asyncio
+
+    from fastapi import FastAPI
+    from fastapi.responses import HTMLResponse, Response
+    from playwright.async_api import async_playwright
+
+    from app.services.execution import audits
+    from tests.sites.harness import serve
+
+    app = FastAPI()
+
+    @app.get("/app.js")
+    def js():
+        return Response("/*" + "x" * 120_000 + "*/", media_type="application/javascript")
+
+    @app.get("/", response_class=HTMLResponse)
+    def home():
+        return "<html><head><script src='/app.js'></script></head><body><h1>Shop</h1></body></html>"
+
+    async def main(base):
+        async with async_playwright() as pw:
+            b = await pw.chromium.launch()
+            p = await b.new_page()
+            cdp = await p.context.new_cdp_session(p)
+            await cdp.send("Network.emulateNetworkConditions", {"offline": False, "latency": 20,
+                                                                 "downloadThroughput": 40 * 1024, "uploadThroughput": 40 * 1024})
+            await p.goto(base + "/", wait_until="load")
+            ok, msg, details = await audits.audit_performance(p, "load_ms<=1000;dcl_ms<=1000", samples_n=1)
+            await b.close()
+            return ok, msg, details
+
+    with serve(app) as base:
+        ok, msg, details = asyncio.run(main(base))
+    assert ok and "not judged" in msg and details.get("timings_not_judged")

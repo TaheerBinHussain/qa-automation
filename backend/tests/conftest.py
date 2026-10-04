@@ -5,7 +5,10 @@ from pathlib import Path
 import pytest
 
 # Tests use a dedicated database and local object storage; never the dev/prod stores.
-os.environ.setdefault("DATABASE_URL", os.environ.get("TEST_DATABASE_URL", "postgresql+psycopg://qa:qa@localhost:5433/qa_test"))
+# Always the test database: never inherit DATABASE_URL (a shell, a .env or a container may point it at real data).
+os.environ["DATABASE_URL"] = os.environ.get("TEST_DATABASE_URL", "postgresql+psycopg://qa:qa@localhost:5433/qa_test")
+if not os.environ["DATABASE_URL"].rsplit("/", 1)[-1].split("?")[0].endswith("_test"):
+    raise RuntimeError("Refusing to run tests: the test database name must end in _test")
 os.environ.setdefault("STORAGE_BACKEND", "local")
 os.environ.setdefault("STORAGE_LOCAL_PATH", "/tmp/qa-platform-test-objects")
 os.environ.setdefault("LLM_PROVIDER", "heuristic")

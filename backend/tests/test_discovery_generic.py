@@ -310,3 +310,22 @@ def test_audits_give_no_verdict_on_a_server_error_page_and_dead_anchors_are_low(
 
 async def _done():
     return True
+
+
+def test_a_page_named_in_the_title_counts_by_its_kind_or_address_and_quoted_names_are_not_pages():
+    """Pilot 2 saucedemo: "'Open Menu → Dynamic Catalog' shows ..." and a test opening /dynamic-catalog-spinner.html
+    were held for "never opens the catalog page"."""
+    from app.services.generation.validator import ValidationReport, _check_title_matches_steps, build_index
+
+    m = {"pages": [{"page_key": "P1", "route": "/inventory.html", "url": "https://x.test/inventory.html",
+                    "page_kinds": ["catalog"], "elements": [], "forms": [], "states": []}]}
+    idx = build_index(m)
+    for title, visited in [("'Open Menu → Dynamic Catalog' shows 'Lazy Load'", ["/cart.html"]),
+                           ("Verify navigation to cart from dynamic catalog", ["/dynamic-catalog-spinner.html", "/cart.html"]),
+                           ("Navigate from the catalog to the cart", ["/inventory.html", "/cart.html"])]:
+        rep = ValidationReport()
+        _check_title_matches_steps({"title": title}, visited, idx, rep)
+        assert not rep.needs_review, title
+    rep = ValidationReport()
+    _check_title_matches_steps({"title": "Navigate from home to the catalog"}, ["/"], idx, rep)
+    assert rep.needs_review

@@ -87,8 +87,9 @@ def _create_run(db: Session, project: Project, p: Principal, tests: list[TestCas
         raise HTTPException(422, "No runnable tests selected (tests must be approved and enabled)")
     if not target.authorization_confirmed:
         raise HTTPException(409, "Testing authorization for this target has not been confirmed")
-    if not Scope(allowed_domains=target.allowed_domains).is_url_allowed(env.base_url):
-        raise HTTPException(422, "Environment base URL is outside the target allowlist")
+    sc = Scope(allowed_domains=target.allowed_domains)
+    if not sc.is_url_allowed(env.base_url):
+        raise HTTPException(422, f"Cannot start the run: {sc.explain(env.base_url) or 'the environment URL is not allowed'}")
     s = {**project.settings, **{k: v for k, v in (overrides or {}).items() if v is not None}}
     s["workers"] = min(int(s.get("workers", 2)), limits["max_workers"])
     profiles = coverage_profiles(s, env)

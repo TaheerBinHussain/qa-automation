@@ -214,7 +214,8 @@ EXTRACT_JS = r"""
     return (t === 'dialog' || r.getAttribute('role') === 'dialog' || r.getAttribute('aria-modal') === 'true') ? 'dialog' : t;
   };
   const formInfo = forms.map((f, i) => {
-    const submit = f.querySelector('button[type=submit], input[type=submit], button:not([type])');
+    // An explicit submit control wins over a plain <button> earlier in the form ("Cancel" before "Continue").
+    const submit = f.querySelector('button[type=submit], input[type=submit], input[type=image]') || f.querySelector('button:not([type])');
     const controls = Array.from(f.elements || []).filter(c => c.type !== 'hidden' && c.tagName !== 'BUTTON' && c.tagName !== 'FIELDSET');
     const txt = clean((f.innerText || '') + ' ' + (f.getAttribute('action') || '') + ' ' + (f.id || '') + ' ' + (f.getAttribute('name') || ''), 400);
     return {

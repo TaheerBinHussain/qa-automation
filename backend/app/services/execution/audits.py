@@ -90,6 +90,7 @@ TIMING_TOLERANCE = 0.05
 
 
 TIMING_KEYS = ("ttfb_ms", "dcl_ms", "load_ms", "lcp_ms")
+SLOW_LINK_KBPS = 200  # below this, page timings measure the test machine's connection, not the site
 
 
 async def _measure(page: Page) -> dict:
@@ -115,7 +116,11 @@ _MEASURE_JS = """() => new Promise(resolve => {
             res.forEach(r => { const t = r.initiatorType || 'other'; byType[t] = (byType[t] || 0) + (r.transferSize || r.encodedBodySize || 0); });
             const largest = res.map(r => ({url: r.name.slice(0, 160), kb: Math.round((r.transferSize || r.encodedBodySize || 0) / 1024)}))
                 .sort((a, b) => b.kb - a.kb).slice(0, 5);
-            resolve({resource_urls: res.map(r => r.name), doc_status: nav.responseStatus || 0,
+            // The tester's own connection: download speed of the larger files (a slow link is not a slow site).
+            const big = res.filter(r => (r.transferSize || 0) > 20000 && r.responseEnd > r.responseStart);
+            const bigMs = big.reduce((a, r) => a + (r.responseEnd - r.responseStart), 0);
+            const kbps = bigMs > 0 ? Math.round(big.reduce((a, r) => a + r.transferSize, 0) / 1024 / (bigMs / 1000)) : null;
+            resolve({resource_urls: res.map(r => r.name), doc_status: nav.responseStatus || 0, download_kbps: kbps,
                      ttfb_ms: Math.round(nav.responseStart || 0), dcl_ms: Math.round(nav.domContentLoadedEventEnd || 0),
                      load_ms: Math.round(nav.loadEventEnd || 0), lcp_ms: lcp === null ? null : Math.round(lcp),
                      weight_kb: Math.round(bytes / 1024), document_kb: Math.round(docBytes / 1024), requests: res.length + 1,
@@ -157,6 +162,9 @@ async def audit_performance(page: Page, budget: str | None, classifier=None, sam
         vals = sorted(v for v in (x.get(k) for x in samples) if v is not None)
         m[k] = vals[len(vals) // 2] if vals else None
     m["samples"] = len(samples)
+    speeds = sorted(x["download_kbps"] for x in samples if x.get("download_kbps"))
+    m["download_kbps"] = speeds[len(speeds) // 2] if speeds else None
+    slow_link = m["download_kbps"] is not None and m["download_kbps"] < SLOW_LINK_KBPS
     from app.services.execution.origin import FIRST_PARTY, PLATFORM, PLATFORM_TELEMETRY, OriginClassifier
 
     oc = classifier or OriginClassifier(page.url)
@@ -173,7 +181,7 @@ async def audit_performance(page: Page, budget: str | None, classifier=None, sam
     over, tolerated = [], []
     for k, limit in budgets.items():
         v = m.get(k)
-        if v is None or v <= limit:
+        if v is None or v <= limit or (slow_link and k in TIMING_KEYS):
             continue
         if k.endswith("_ms") and v <= limit * (1 + TIMING_TOLERANCE):
             tolerated.append({"metric": k, "value": v, "budget": limit})
@@ -187,14 +195,23 @@ async def audit_performance(page: Page, budget: str | None, classifier=None, sam
                         (" (within the 5% timing tolerance)" if k in tolerated_keys else "") +
                         (f"; plus {m['requests_platform']} platform and {m['requests_third_party']} third-party requests "
                          "(information)" if k == "requests" else ""),
-              "status": "failed" if k in over_keys else ("warning" if m.get(k) is None or k in tolerated_keys else "passed")}
+              "status": "failed" if k in over_keys else ("warning" if m.get(k) is None or k in tolerated_keys or
+                                                           (slow_link and k in TIMING_KEYS) else "passed")}
              for k, limit in budgets.items()]
+    if slow_link:
+        for i in items:
+            if any(i["name"].startswith(labels[k]) for k in TIMING_KEYS):
+                i["detail"] += f"; not judged: the test machine downloaded at {m['download_kbps']} KB/s"
     details = {"type": "performance", "metrics": m, "budget": budgets, "over_budget": over, "within_tolerance": tolerated,
                "checks": _checks(items)}
     if over:
         parts = [f"{labels[o['metric']]} {o['value']}{'KB' if o['metric'].endswith('kb') else ('ms' if o['metric'].endswith('ms') else '')}"
                  f" > budget {o['budget']}" for o in over]
         return False, "Performance budget exceeded: " + "; ".join(parts), details
+    if slow_link:
+        details["timings_not_judged"] = f"the test machine's connection downloaded at {m['download_kbps']} KB/s"
+        return True, (f"Timings not judged: the test machine's connection was slow ({m['download_kbps']} KB/s); page "
+                      f"weight {m.get('weight_kb')} KB and request count within budget"), details
     return True, f"Within budget (load {m.get('load_ms')} ms, LCP {m.get('lcp_ms')} ms, {m.get('weight_kb')} KB)", details
 
 
