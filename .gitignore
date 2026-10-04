@@ -16,3 +16,6 @@ node_modules/
 
 # Client reports (generated output, may contain client data)
 qa-report-*.pdf
+
+# Database backups (client data)
+backups/

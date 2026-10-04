@@ -36,7 +36,9 @@ class Settings(BaseSettings):
     rate_limit_api_per_minute: int = 600
 
     # --- Database / queue ---
-    database_url: str = "postgresql+psycopg://qa:qa@localhost:5433/qa"
+    # No default: a process that forgot to configure its database must fail, never fall back to the real one
+    # (2026-10-04: a test run that loaded settings before its conftest dropped the real database this way).
+    database_url: str = ""
     redis_url: str = "redis://localhost:6380/0"
     celery_always_eager: bool = False
 
@@ -143,7 +145,10 @@ class Settings(BaseSettings):
 
 @lru_cache
 def get_settings() -> Settings:
-    return Settings()
+    s = Settings()
+    if not s.database_url:
+        raise RuntimeError("DATABASE_URL is not set (environment or .env); refusing to guess a database")
+    return s
 
 
 settings = get_settings()

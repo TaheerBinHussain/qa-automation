@@ -48,11 +48,36 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-qa}
       POSTGRES_DB: qa
     ports: ["5433:5432"]
-    volumes: [pgdata:/var/lib/postgresql/data]
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      # First start of a new volume only: the tests' own role and database (no access to qa).
+      - ./infra/postgres/init:/docker-entrypoint-initdb.d:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U qa -d qa"]
       interval: 5s
       retries: 10
+
+  # A dump of the real database every day (and at start), kept on the host in ./backups for 14 days: a lost Docker
+  # volume or a dropped schema can always be restored (see Makefile: make backup / make restore-help).
+  db-backup:
+    image: postgres:16-alpine
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"  # the files in ./backups belong to the host user
+    environment:
+      PGPASSWORD: ${POSTGRES_PASSWORD:-qa}
+    volumes: ["./backups:/backups"]
+    depends_on:
+      postgres: {condition: service_healthy}
+    restart: unless-stopped
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        while true; do
+          f=/backups/qa-daily-$$(date +%Y%m%d-%H%M%S).dump
+          if pg_dump -h postgres -U qa -Fc qa > "$$f.tmp" && [ -s "$$f.tmp" ]; then mv "$$f.tmp" "$$f"; echo "backup $$f";
+          else rm -f "$$f.tmp"; echo "backup FAILED"; fi
+          find /backups -name 'qa-daily-*.dump' -mtime +14 -delete
+          sleep 86400
+        done
 
   redis:
     image: redis:7-alpine
