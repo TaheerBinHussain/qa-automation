@@ -276,6 +276,12 @@ class PlaywrightAdapter(ExecutionAdapter):
                     if s.screenshot_every_step or meta.get("screenshot"):
                         entry["screenshot"] = await _capture(page, ctx, test, attempt, i + 1)
                 except StepFailure as f:
+                    doc = telemetry.last_document_status
+                    if f.kind in ("assertion", "locator", "unverified", "action") and doc and (doc >= 500 or doc == 429):
+                        # The host answered with its own error page (overloaded, restarting): nothing on it is the
+                        # site's page, so a missing element or text says nothing about the site or the test.
+                        f = StepFailure(f"Site not answering normally (HTTP {doc}) when this step ran: {f}",
+                                        kind="environment", actual=f.actual, details=f.details)
                     if step.soft and is_check(step) and f.kind in ("assertion", "locator"):
                         # The expectation was never observed on the site: a mismatch is unverified, not a defect.
                         f = StepFailure(f"Unverified expectation (never observed during discovery): {f}", kind="unverified",

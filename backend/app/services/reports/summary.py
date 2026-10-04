@@ -163,6 +163,8 @@ def distinct_causes(rows: list[dict]) -> dict[str, dict]:
     for key, c in out.items():
         if key.startswith("http|rendered"):
             c["severity"] = "Low"  # visitors see the page; monitoring, bookmarks and link checkers see an error
+        elif key.startswith("links|#"):
+            c["severity"] = "Low"  # an in-page link to a section that does not exist: it goes nowhere, nothing breaks
     return out
 
 

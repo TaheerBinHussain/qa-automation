@@ -19,18 +19,20 @@ from tests.sites.kit import make_app, page
 
 SITE = "Quiet Garden Blog"
 NAV = [("/", "Home"), ("/category/news/", "News"), ("/deals/", "Deals"), ("/about/", "About"), ("/calendar/2026/10/01/", "Events"),
-       ("/members/", "Members")]
+       ("/members/", "Members"), ("/tips/", "Tips")]
 POSTS = {"hello-garden": "Hello, garden", "second-post": "Pruning roses in autumn", "third-post": "Composting basics"}
 THEME = "/wp-content/themes/quiet/theme.js"
 
 app = make_app(SITE)
 _lock = threading.Lock()
-_state = {"about_loads": 0, "fail_next_deals": False}
+_state = {"about_loads": 0, "fail_next_deals": False, "tips_down": False}
 
 
 def arm() -> None:
-    """Called after discovery: the next /api/deals request fails once."""
+    """Called after discovery: the next /api/deals request fails once, and /tips/ starts answering with the host's
+    "Application error" page (HTTP 503, no lang, an untitled frame), like an overloaded free-tier host."""
     _state["fail_next_deals"] = True
+    _state["tips_down"] = True
 
 
 def P(request, title, body, **kw):
@@ -135,6 +137,14 @@ def feed():
     return Response("<rss version='2.0'><channel><title>News</title></channel></rss>", media_type="application/rss+xml")
 
 
+@app.get("/tips/", response_class=HTMLResponse)
+def tips(request: Request):
+    if _state["tips_down"]:
+        return HTMLResponse("<html><head><title>Application Error</title></head><body><iframe src='about:blank' "
+                            "style='width:100%;height:90vh;border:0'></iframe></body></html>", status_code=503)
+    return P(request, "Garden tips", "<p>Water in the morning, mulch in the autumn.</p>")
+
+
 @app.get("/about/", response_class=HTMLResponse)
 def about(request: Request):
     with _lock:
@@ -162,12 +172,20 @@ def api_deals():
 
 
 EXPECT = Expect(defects=[Planted("script", "classList"), Planted("image", "missing-roses", "/blog/second-post/"),
-                         Planted("a11y", "link-name", "/category/news/"), Planted("text", "script")],
+                         Planted("a11y", "link-name", "/category/news/"), Planted("text", "script"),
+                         # /tips/ is down (503) for the whole run: a real dead page and a real broken link.
+                         Planted("http", "/tips/ answers HTTP 503"), Planted("link", "tips")],
                 verdicts=("ready", "caution", "blocked"))
 
 
 def extra_checks(run) -> list[str]:
     problems = []
+    # /tips/ answers the host's 503 error page during the run: the page being down is reported, but nothing on the
+    # error page itself is audited (no lang, untitled frame) and no test on it is blamed on the test.
+    problems += [f"{r['test_id']} on the host's error page became a test issue: {r['title']}" for r in run.rows
+                 if (r.get("url") or "").rstrip("/").endswith("/tips") and r["bucket"] == "test_issue"]
+    problems += [f"the host's error page was audited: {f['key']}" for f in run.insights["key_findings"]
+                 if any(p.rstrip("/").endswith("/tips") for p in f["pages"]) and not f["key"].startswith(("http|", "links|"))]
     crawl = run.app_map.get("crawl", {})
     if crawl.get("pages_found", 0) < 300:
         problems.append(f"the 300 sitemap posts should count as found, pages_found={crawl.get('pages_found')}")
@@ -189,7 +207,8 @@ def extra_checks(run) -> list[str]:
     elif len(script[0]["pages"]) < 4:
         problems.append(f"the site-wide theme error should list every page it appears on, got {script[0]['pages']}")
     for r in run.rows:
-        if r["bucket"] == "application_defect" and ("deals" in (r.get("url") or "") and "classList" not in r["error_message"]):
+        if r["bucket"] == "application_defect" and ("deals" in (r.get("url") or "") and "classList" not in r["error_message"]
+                                                    and "/tips/" not in r["error_message"]):
             problems.append(f"{r['test_id']} confirmed an intermittent API failure as a defect")
         if r["bucket"] == "application_defect" and "Banner rotation" in r["error_message"]:
             problems.append(f"{r['test_id']} failed on a flaky error")

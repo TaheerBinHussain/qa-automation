@@ -226,6 +226,16 @@ Predicted from the documentation above; the scorecards check each one.
 | 19 | saucedemo RUN-31 | The cart (an icon link without href) and the checkout steps (reached by buttons and a form) were not discovered | clickable links without href are explored; a form step is filled with sample values and submitted under the guard that blocks any data-changing request (never login, password, payment, search, newsletter or contact forms); screens reached by completing a step do not count as a deeper link level | fixed |
 | 20 | saucedemo RUN-31 | Font and CDN hosts were blocked; the user had to allow them one at a time and re-run discovery | loaded automatically in one pass (setting "Load fonts, styles, scripts and images from other hosts automatically", on by default); the report lists them | fixed |
 | 21 | the-internet RUN-29/30 | Passes that check less than their title claims | at validation: a "links"/"images" claim gets the matching audit; a step whose description contradicts its action is corrected (unchecked) or sent to review (404 via assert_http_ok, a non-address in assert_url); a claimed submission with no submit step goes to review; a test that checks only "no errors" is retitled | fixed |
+| 22 | Pilot 2 the-internet (discovery 1) | The host timed out: discovery mapped 0 pages but the job said "succeeded", the AI was still asked to analyse an empty map, and generation then said "run discovery first" | a discovery with no pages fails with a plain reason; no AI call on an empty map; generation repeats the reason | fixed |
+| 23 | Pilot 2 the-internet | A sleeping or overloaded host failed the very first page load and discovery gave up | the start page gets one more, longer try | fixed |
+| 24 | Pilot 2 RUN-32 | Images still downloading on a slow host were judged broken (avatar-blank.jpg, forkme png) | images still loading after the wait are "not judged" | fixed |
+| 25 | Pilot 2 RUN-32 | A 30 s performance "defect" measured the host's 503 error loads | loads answered with a server error are dropped; none left = no verdict (environment) | fixed |
+| 26 | Pilot 2 RUN-32 | Dead pages (/about/ 404) got regression tests of their own, duplicating the broken link on the page that links to them | no regression test for an error page | fixed |
+| 27 | Pilot 2 RUN-32 | "Verify there are no broken image links" was held for review (the word "broken") | negated phrases are ignored by the claim check | fixed |
+| 28 | Pilot 2 RUN-33 | Re-generating after a new discovery kept every older rule-based test (made with the old rules) | untouched rule-based tests the new discovery no longer produces are retired (disabled, reason recorded); people's and AI tests are never touched | fixed |
+| 29 | Pilot 2 RUN-33 | **False Critical**: accessibility scans audited the host's 503 error page ("frame has no title", "no lang") | no audit verdict on a page answered with 5xx/429 | fixed |
+| 30 | Pilot 2 RUN-33 | Steps on the host's error page failed with "element not found" and became test issues | a failure while the page answered 5xx/429 is an environment problem | fixed |
+| 31 | Pilot 2 RUN-33 | In-page links to missing sections (#edit, #home) reported as Medium | Low: the link goes nowhere, nothing breaks | fixed |
 
 ## Scorecards
 

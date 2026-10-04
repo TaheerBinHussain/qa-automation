@@ -920,3 +920,34 @@ def test_a_person_decides_a_needs_review_result_from_the_dashboard(client, app_m
     assert client.delete(f"/api/v1/results/{review['result_id']}/review", headers=h).status_code == 204
     again = next(o for o in client.get(f"/api/v1/runs/{run_id}/outcomes", headers=h).json() if o["result_id"] == review["result_id"])
     assert again["bucket"] == "needs_review" and again["review"] is None
+
+
+def test_rule_based_tests_a_new_discovery_no_longer_produces_are_retired(client, app_map):
+    """Pilot 2 (the-internet): re-generating kept every older rule-based test, e.g. regression tests for dead pages."""
+    from types import SimpleNamespace
+
+    from app.db.session import SessionLocal
+    from app.models import DiscoveryRun, TestCase
+    from app.services.generation.validator import ValidationReport
+    from app.workers.handlers import retire_outdated_rule_tests
+
+    h, pid, target, env, dr_id, org_id = _seed_project_with_map(client, app_map)
+    made = {}
+    for title in ("Regression guard: /about/ has no failing resources", "No broken links: Home", "Hand-written check"):
+        r = client.post(f"/api/v1/projects/{pid}/tests", headers=h, json={
+            "title": title, "expected_result": "No errors", "steps": [{"action": "goto", "value": "/"}, {"action": "assert_http_ok"}]})
+        assert r.status_code == 201, r.text
+        made[title] = r.json()["id"]
+    with SessionLocal() as db:
+        for title in ("Regression guard: /about/ has no failing resources", "No broken links: Home"):
+            db.get(TestCase, made[title]).origin = "heuristic"
+        db.commit()
+        rep = ValidationReport()
+        retired = retire_outdated_rule_tests(db, pid, [("c1", {"title": "No broken links: Home"}, rep, "heuristic", None)],
+                                             db.get(DiscoveryRun, dr_id))
+        db.commit()
+        state = {t: (db.get(TestCase, i).is_enabled, "outdated" in db.get(TestCase, i).tags) for t, i in made.items()}
+    assert len(retired) == 1
+    assert state["Regression guard: /about/ has no failing resources"] == (False, True)
+    assert state["No broken links: Home"] == (True, False)
+    assert state["Hand-written check"] == (True, False)  # a person's test is never retired

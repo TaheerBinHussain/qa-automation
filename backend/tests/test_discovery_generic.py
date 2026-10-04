@@ -287,3 +287,26 @@ def test_a_dead_page_gets_no_regression_test_of_its_own():
               "network_errors": [{"url": "https://x.test/about/", "status": 404}]}]
     titles = [t["title"] for t in generate_heuristic({"pages": pages}, has_credentials=False)]
     assert not any("/about/" in t for t in titles) and "No broken links: Menu" in titles
+
+
+def test_audits_give_no_verdict_on_a_server_error_page_and_dead_anchors_are_low():
+    """Pilot 2 RUN-33: accessibility scans judged Heroku's 503 page ("frame has no title", "no lang") as Critical."""
+    import asyncio
+    from types import SimpleNamespace
+
+    import pytest
+
+    from app.services.execution.actions import StepFailure, _run_audit
+    from app.services.reports.summary import distinct_causes
+
+    ctx = SimpleNamespace(page=None, telemetry=SimpleNamespace(last_document_status=503, wait_for_quiet=lambda *a, **k: _done()))
+    with pytest.raises(StepFailure) as e:
+        asyncio.run(_run_audit(ctx, "audit_accessibility", "serious"))
+    assert e.value.kind == "environment"
+    row = {"bucket": "application_defect", "test_id": "T", "priority": "P1", "severity": "High",
+           "audit": {"type": "links", "missing_anchors": [{"href": "#edit"}]}}
+    assert list(distinct_causes([row]).values())[0]["severity"] == "Low"
+
+
+async def _done():
+    return True

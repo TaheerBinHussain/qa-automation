@@ -331,6 +331,30 @@ def handle_generation(db: Session, job: Job) -> dict:
 # ---------------------------------------------------------------------------------------------------------------------
 # TEST_VALIDATION
 # ---------------------------------------------------------------------------------------------------------------------
+def retire_outdated_rule_tests(db: Session, project_id: str, rule_candidates: list, dr) -> list[str]:
+    """Rule-based tests nobody edited that a new discovery no longer produces (a page now known to be dead, a check the
+    platform now builds differently) are disabled, with the reason, instead of running forever as they were. Tests a
+    person wrote or edited, and AI tests, are never touched. Only when this generation ran the rule-based generator."""
+    from app.services.generation.validator import title_key
+
+    if dr is None or not rule_candidates:
+        return []
+    keys = {title_key(v[1].get("title", "")) for v in rule_candidates} | {v[2].dedupe_hash for v in rule_candidates}
+    out = []
+    for t in db.scalars(select(TestCase).where(TestCase.project_id == project_id, TestCase.deleted_at.is_(None),
+                                               TestCase.origin == "heuristic", TestCase.current_version == 1,
+                                               TestCase.is_enabled.is_(True))):
+        if title_key(t.title) in keys or t.dedupe_hash in keys:
+            continue
+        t.is_enabled = False
+        t.tags = list(dict.fromkeys(list(t.tags or []) + ["outdated"]))
+        t.validation_issues = list(t.validation_issues or []) + [
+            f"Retired: the discovery of {dr.created_at:%Y-%m-%d %H:%M} no longer produces this rule-based test "
+            "(the page or the rule changed). Enable it again to keep running it."]
+        out.append(t.test_key)
+    return out
+
+
 def handle_validation(db: Session, job: Job) -> dict:
     if job.output.get("created"):
         return job.output  # idempotent re-delivery
@@ -353,6 +377,7 @@ def handle_validation(db: Session, job: Job) -> dict:
         validated.append((f"cand-{i}", spec, rep, c["origin"], c.get("generation_id")))
     # Preference for dedup: higher confidence first, then priority.
     validated.sort(key=lambda v: (-v[2].confidence, PRIORITY_ORDER.get(v[2].priority, 2)))
+    retired = retire_outdated_rule_tests(db, project.id, [v for v in validated if v[3] == "heuristic"], dr)
     ex_hash, ex_titles = existing_hashes(db, project.id)
     existing = list(db.scalars(select(TestCase).where(TestCase.project_id == project.id, TestCase.deleted_at.is_(None))))
     ex_scenarios = {scenario_key({"category": t.category}, t.steps or [], indexes): t.test_key for t in existing}
@@ -403,7 +428,7 @@ def handle_validation(db: Session, job: Job) -> dict:
     audit(db, action="tests.validated", org_id=project.org_id, project_id=project.id, entity_type="job", entity_id=job.id,
           details={"created": len(created), "duplicates": len(duplicates), "over_condition_cap": len(over_cap),
                    "blocking_issues": blocked})
-    out = {"created": created, "duplicates": duplicates, "over_condition_cap": over_cap[:100], "blocking_issues": blocked,
+    out = {"created": created, "retired_outdated": retired, "duplicates": duplicates, "over_condition_cap": over_cap[:100], "blocking_issues": blocked,
            "over_ai_test_cap": over_ai_cap[:100], "ai_budget": payload.get("ai_budget"),
            "conflicts": payload.get("conflicts", [])[:50], "rejected": payload.get("rejected", [])[:50],
            "coverage_notes": payload.get("coverage_notes", [])[:20], "assumptions": payload.get("assumptions", [])[:20]}

@@ -594,6 +594,11 @@ async def _api_request(ctx: StepContext, step: TestStep, url: str, timeout: int)
 async def _run_audit(ctx: StepContext, action: str, value: str | None) -> dict:
     page = ctx.page
     await ctx.telemetry.wait_for_quiet(page, timeout_ms=4000)
+    doc = ctx.telemetry.last_document_status
+    if doc and (doc >= 500 or doc == 429):
+        # An overloaded host's error page ("Application error", no lang, an untitled frame) is not the site's page.
+        raise StepFailure(f"Site not answering normally: the page answered HTTP {doc}, so {action} was not judged",
+                          kind="environment", actual=f"HTTP {doc}")
     try:
         if action == "audit_accessibility":
             ok, msg, details = await audits.audit_accessibility(page, value)
