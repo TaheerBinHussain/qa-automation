@@ -95,9 +95,10 @@ class _Throttled:
         return self._value
 
 
-def scope_for(target: Target, env: Environment | None) -> Scope:
+def scope_for(target: Target, env: Environment | None, project_settings: dict | None = None) -> Scope:
     return Scope(allowed_domains=list(target.allowed_domains or []), excluded_paths=list(target.excluded_paths or []),
-                 allow_private=settings.allow_private_network_targets)
+                 allow_private=settings.allow_private_network_targets,
+                 allow_static_assets=bool((project_settings or {}).get("auto_allow_asset_hosts", True)))
 
 
 def _require_authorization(target: Target) -> None:
@@ -148,6 +149,7 @@ def handle_discovery(db: Session, job: Job) -> dict:
         browser=env.browser if env else "chromium", viewport=(env.viewport_width, env.viewport_height) if env else (1366, 768),
         auth=auth, allow_private=settings.allow_private_network_targets,
         origin_rules=(project.settings or {}).get("origin_rules") or {},
+        allow_static_assets=bool((project.settings or {}).get("auto_allow_asset_hosts", True)),
         overlays=(project.settings or {}).get("overlays") or {},
         samples_per_template=int((project.settings or {}).get("samples_per_template", 3)),
         max_seconds=int((project.settings or {}).get("discovery_max_seconds", 900)),
@@ -426,7 +428,7 @@ def handle_execution(db: Session, job: Job) -> dict:
     env = db.get(Environment, run.environment_id)
     target = db.get(Target, run.target_id)
     _require_authorization(target)
-    scope = scope_for(target, env)
+    scope = scope_for(target, env, project.settings)
     if not scope.is_url_allowed(env.base_url):
         raise NonRetryableError("Environment base URL is outside the target allowlist")
     cred = db.get(Credential, env.credential_id) if env.credential_id else None

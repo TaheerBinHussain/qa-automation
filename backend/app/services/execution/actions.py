@@ -212,6 +212,9 @@ class StepContext:
     last_api_response: dict | None = None
     overlays: OverlayPolicy | None = None
     overlays_seen: list = field(default_factory=list)
+    # Page-load and regression tests report "answers HTTP 404 although the app shows the page"; other tests (layout,
+    # navigation) go on to check what they are for.
+    reports_hosting_status: bool = True
 
 
 async def execute_step(ctx: StepContext, step: TestStep) -> dict:
@@ -351,6 +354,16 @@ async def execute_step(ctx: StepContext, step: TestStep) -> dict:
     if a == "assert_http_ok":
         await ctx.telemetry.wait_for_quiet(page)
         rate_limited, problems = ctx.telemetry.page_load_problems()
+        doc = ctx.telemetry.last_document_status
+        if problems and problems[0].startswith("main document returned HTTP") and await _app_shows_page(page):
+            # Served with an error status, but the app shows the page (a single-page app on a static host): one site-
+            # wide hosting finding, not a broken page.
+            if len(problems) == 1 and not ctx.reports_hosting_status:
+                return meta
+            if len(problems) == 1:
+                raise StepFailure(f"HTTP error observed: the page answers HTTP {doc} when opened directly, although the "
+                                  "app shows it", kind="application", actual=problems[0])
+            problems = problems[1:]
         if problems:
             raise StepFailure(f"HTTP error observed: {problems[0]}", kind="application", actual="; ".join(problems[:3]))
         if rate_limited:
@@ -476,6 +489,8 @@ async def execute_step(ctx: StepContext, step: TestStep) -> dict:
             await expect(el).to_be_disabled(timeout=timeout)
         elif a == "assert_checked":
             await expect(el).to_be_checked(timeout=timeout)
+        elif a == "assert_unchecked":
+            await expect(el).not_to_be_checked(timeout=timeout)
         elif a == "assert_attribute":
             name, _, expected = (value or "").partition("=")
             expected = expected.strip()
@@ -619,6 +634,19 @@ def _first_line(exc: BaseException) -> str:
     msg = str(exc).strip()
     lines = [l for l in msg.splitlines() if l.strip() and not l.strip().startswith("=")]
     return (lines[0] if lines else msg)[:500]
+
+
+async def _app_shows_page(page) -> bool:
+    """At least five visible controls and no not-found / error wording in the title or main heading."""
+    try:
+        return await page.evaluate("""() => {
+          const shown = e => e.offsetParent !== null || getComputedStyle(e).position === 'fixed';
+          const controls = Array.from(document.querySelectorAll('a, button, input, select, textarea, [role=button]')).filter(shown);
+          const head = document.title + ' ' + Array.from(document.querySelectorAll('h1, h2')).slice(0, 3).map(h => h.innerText).join(' ');
+          return controls.length >= 5 && !/\\b(404|not found|does not exist|no longer available|error)\\b/i.test(head);
+        }""")
+    except Exception:
+        return False
 
 
 INTERACTIONS = {"click", "dblclick", "fill", "clear", "type", "select_option", "check", "uncheck", "press", "hover"}

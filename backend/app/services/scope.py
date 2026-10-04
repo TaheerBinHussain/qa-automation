@@ -118,6 +118,11 @@ class Scope:
     excluded_paths: list[str] = field(default_factory=list)
     allow_private: bool = settings.allow_private_network_targets
     blocked: list[dict] = field(default_factory=list)
+    # Static assets (fonts, stylesheets, scripts, images, media) a page loads from other hosts are fetched the way any
+    # visitor's browser fetches them: GET only, never tracking hosts, never private addresses. Navigation and data
+    # requests (fetch/XHR/forms) to hosts outside the allowlist stay blocked. Project setting auto_allow_asset_hosts.
+    allow_static_assets: bool = True
+    auto_allowed: dict[str, int] = field(default_factory=dict)
     _resolved_ok: set[str] = field(default_factory=set)
 
     def is_url_allowed(self, url: str) -> bool:
@@ -135,6 +140,25 @@ class Scope:
             except ScopeViolation:
                 return False
             self._resolved_ok.add(host)
+        return True
+
+    def is_request_allowed(self, url: str, resource_type: str = "", method: str = "GET") -> bool:
+        """A browser request: in scope, or a static asset the page needs from another host (see allow_static_assets)."""
+        if self.is_url_allowed(url):
+            return True
+        if not (self.allow_static_assets and method.upper() == "GET" and resource_type in ASSET_TYPES):
+            return False
+        parsed = urlparse(url)
+        host = normalize_host(parsed.hostname or "")
+        if parsed.scheme not in ("http", "https") or not host or TRACKING_HOST.search(host):
+            return False
+        if host not in self._resolved_ok:
+            try:
+                resolve_and_check(host, self.allow_private)
+            except ScopeViolation:
+                return False
+            self._resolved_ok.add(host)
+        self.auto_allowed[host] = self.auto_allowed.get(host, 0) + 1
         return True
 
     def is_path_excluded(self, url: str) -> bool:

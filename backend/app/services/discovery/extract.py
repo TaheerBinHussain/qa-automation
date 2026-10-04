@@ -145,7 +145,10 @@ EXTRACT_JS = r"""
     return '/' + segs.join('/');
   };
 
-  const selectors = 'a[href], button, input:not([type=hidden]), select, textarea, [role=button], [role=link], [role=checkbox], [role=radio], [role=tab], [role=menuitem], [role=combobox], [role=switch], [role=textbox], [contenteditable=true], summary';
+  const selectors = 'a[href], button, input:not([type=hidden]), select, textarea, [role=button], [role=link], [role=checkbox], [role=radio], [role=tab], [role=menuitem], [role=combobox], [role=switch], [role=textbox], [contenteditable=true], summary, a:not([href]), [onclick]';
+  // Icon links and click handlers without href or role (a cart icon `<a class="cart">`): kept when they look clickable.
+  const looksClickable = (el) => el.hasAttribute('onclick') || el.tabIndex >= 0 || getComputedStyle(el).cursor === 'pointer'
+    || TESTID_ATTRS.some(a => el.hasAttribute(a));
   // Elements inside open shadow roots (web components) are collected too; role/label/text locators reach them.
   const deepAll = (root, sel, out = []) => {
     out.push(...root.querySelectorAll(sel));
@@ -160,6 +163,10 @@ EXTRACT_JS = r"""
   for (const el of nodes) {
     if (elements.length >= MAX_ELEMENTS) break;
     const tag = el.tagName.toLowerCase();
+    if ((tag === 'a' && !el.hasAttribute('href') && !el.getAttribute('role')) || (tag !== 'a' && el.matches('[onclick]')
+        && !el.matches(selectors.replace(', a:not([href]), [onclick]', '')))) {
+      if (!looksClickable(el)) continue;
+    }
     const visible = isVisible(el) && !(isTiny(el) && tag !== 'input');
     const type = (el.getAttribute('type') || (tag === 'input' ? 'text' : '')).toLowerCase();
     if (!visible && !(tag === 'input' && ['checkbox', 'radio', 'file'].includes(type))) continue;
@@ -173,7 +180,7 @@ EXTRACT_JS = r"""
     for (const a of TESTID_ATTRS) { if (el.getAttribute(a)) { testId = el.getAttribute(a); testIdAttr = a; break; } }
     let etype = 'other';
     if (tag === 'a') etype = 'link';
-    else if (tag === 'button' || role === 'button') etype = 'button';
+    else if (tag === 'button' || role === 'button' || el.matches('[onclick]')) etype = 'button';
     else if (tag === 'select') etype = 'dropdown';
     else if (tag === 'textarea') etype = 'textarea';
     else if (tag === 'input') etype = ({checkbox: 'checkbox', radio: 'radio', file: 'file_upload', submit: 'button', button: 'button', reset: 'button', image: 'button'})[type] || 'input';

@@ -557,6 +557,14 @@ def discovery_notes(app_map: dict) -> list[str]:
     if gone:
         out.append(f"{len(gone)} page(s) could not be loaded during discovery ({gone[0]['reason']}), so they were not tested: "
                    f"{', '.join(g['url'].split('://', 1)[-1].split('/', 1)[-1] or '/' for g in gone[:5])}.")
+    assets = app_map.get("asset_hosts_auto_allowed") or []
+    if assets:
+        out.append(f"Static files (fonts, styles, scripts, images) were loaded from {len(assets)} other host(s) the way a "
+                   f"visitor's browser loads them: {', '.join(a['host'] for a in assets[:5])}. Nothing else was sent to them.")
+    held = [h for h in app_map.get("blocked_hosts") or [] if h.get("recommendation") == "allow"]
+    if held:
+        out.append(f"The platform blocked {len(held)} host(s) the site loads files from ({', '.join(h['host'] for h in held[:5])}); "
+                   "pages may look or behave differently, and errors caused by the blocking are not counted against the site.")
     prot = app_map.get("protected_pages") or []
     if prot:
         out.append(f"{len(prot)} page(s) need a login the project has no credentials for (HTTP authentication), so they "

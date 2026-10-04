@@ -197,3 +197,76 @@ def test_pages_linking_to_a_page_discovery_found_broken_are_checked_first():
     linked = [t["target_url"] for t in generate_heuristic({"pages": pages}, has_credentials=False, max_tests=500)
               if audit_kind(t) == "links"]
     assert linked[0] == f"/{names[-1]}" and len(linked) == 60
+
+
+# ---------------------------------------------------------------- found by the pilot (RUN-2026-000031, saucedemo)
+def test_static_files_from_other_hosts_load_but_nothing_else_is_sent():
+    from app.services.scope import Scope
+
+    s = Scope(allowed_domains=["shop.test"], allow_private=True)
+    assert s.is_request_allowed("http://127.0.0.2/font.woff2", "font", "GET")
+    assert s.is_request_allowed("http://127.0.0.2/ui.js", "script", "GET")
+    assert not s.is_request_allowed("http://127.0.0.2/api/events", "fetch", "GET")  # data requests stay blocked
+    assert not s.is_request_allowed("http://127.0.0.2/upload", "image", "POST")
+    assert not s.is_request_allowed("http://127.0.0.2/page", "document", "GET")  # never a page visit
+    assert not s.is_request_allowed("https://www.googletagmanager.com/gtm.js", "script", "GET")  # trackers stay blocked
+    assert s.auto_allowed == {"127.0.0.2": 2}
+    off = Scope(allowed_domains=["shop.test"], allow_private=True, allow_static_assets=False)
+    assert not off.is_request_allowed("http://127.0.0.2/font.woff2", "font", "GET")
+
+
+def test_errors_after_a_script_the_platform_blocked_do_not_count():
+    """RUN-2026-000030: "tinymce is not defined" because the platform blocked the TinyMCE CDN."""
+    from app.services.execution.browser import PageTelemetry
+    from app.services.execution.origin import OriginClassifier
+
+    t = PageTelemetry(classifier=OriginClassifier("https://x.test/"))
+    t.console.append({"type": "pageerror", "text": "tinymce is not defined", "t_ms": 5, "page": "https://x.test/tinymce",
+                      "stack": "at init (https://x.test/tinymce:9:3)"})
+    t.console.append({"type": "pageerror", "text": "boom", "t_ms": 6, "page": "https://x.test/other",
+                      "stack": "at f (https://x.test/app.js:1:1)"})
+    t.blocked_scripts.append({"url": "https://cdn.tiny.cloud/tinymce.min.js", "page": "https://x.test/tinymce"})
+    assert [c["text"] for c in t.console_errors()] == ["boom"]
+    assert any(o.get("cause") for o in t.observations())
+
+
+def test_titles_must_match_what_the_steps_check():
+    from app.services.generation.validator import ValidationReport, _check_claims
+
+    def run(title, steps):
+        spec, rep = {"title": title, "steps": steps}, ValidationReport()
+        _check_claims(spec, steps, rep)
+        return spec, rep
+
+    go = {"action": "goto", "value": "/p"}
+    spec, rep = run("Verify links on Disappearing Elements page", [go, {"action": "assert_visible", "description": "About"}])
+    assert spec["steps"][-1]["action"] == "audit_links"
+    spec, rep = run("Verify broken images handling", [go, {"action": "assert_text", "value": "Broken Images"}])
+    assert spec["steps"][-1]["action"] == "audit_images"
+    spec, rep = run("Page 'Broken Images' loads without errors", [go, {"action": "assert_http_ok"}])
+    assert len(spec["steps"]) == 2 and spec["title"].startswith("Page")  # a page name is not a claim
+    spec, rep = run("Verify checkbox form submission", [go, {"action": "check"}, {"action": "assert_checked"}])
+    assert rep.needs_review
+    spec, rep = run("Submit form F-004 on /upload with valid data",
+                    [go, {"action": "click", "description": "Submit the form"}, {"action": "assert_http_ok"}])
+    assert spec["title"].endswith("no errors (outcome not checked)")
+    steps = [go, {"action": "uncheck"}, {"action": "assert_disabled", "description": "Verify the first checkbox is unchecked"}]
+    run("Verify checkbox state change", steps)
+    assert steps[-1]["action"] == "assert_unchecked"
+    _, rep = run("Verify broken image links", [go, {"action": "assert_http_ok", "description": "asdf.jpg returns a 404 error"},
+                                               {"action": "audit_images"}])
+    assert rep.needs_review
+    _, rep = run("Verify link navigation", [go, {"action": "click"}, {"action": "assert_url", "value": "Elemental Selenium"}])
+    assert rep.needs_review
+
+
+def test_pages_served_with_404_that_the_app_shows_are_one_low_finding():
+    from app.services.discovery.crawlcontrol import is_error_page
+    from app.services.reports.summary import defect_causes, distinct_causes
+
+    assert not is_error_page({"status_code": 404, "app_rendered": True}) and is_error_page({"status_code": 404})
+    msg = "HTTP error observed: the page answers HTTP 404 when opened directly, although the app shows it"
+    rows = [{"bucket": "application_defect", "test_id": f"T{i}", "url": f"https://x.test/{p}", "error_message": msg,
+             "priority": "P1", "severity": "High"} for i, p in enumerate(["cart.html", "inventory.html"])]
+    assert len({k for r in rows for k, _ in defect_causes(r)}) == 1
+    assert list(distinct_causes(rows).values())[0]["severity"] == "Low"

@@ -50,8 +50,8 @@ BROWSER_ACTIONS = {
     "upload_file", "wait_for", "wait_for_url", "wait", "go_back", "go_forward", "reload", "set_viewport",
     "clear_cookies", "scroll_into_view", "screenshot",
     "assert_visible", "assert_hidden", "assert_text", "assert_not_text", "assert_url", "assert_title",
-    "assert_value", "assert_enabled", "assert_disabled", "assert_checked", "assert_count", "assert_attribute",
-    "assert_no_console_errors", "assert_http_ok", "assert_validation_message",
+    "assert_value", "assert_enabled", "assert_disabled", "assert_checked", "assert_unchecked", "assert_count",
+    "assert_attribute", "assert_no_console_errors", "assert_http_ok", "assert_validation_message",
     # security: the test's own probe payload sets window.__qa_xss; this checks it never ran
     "assert_no_script_execution",
     # read-only quality audits
@@ -65,7 +65,7 @@ ALL_ACTIONS = BROWSER_ACTIONS | API_ACTIONS
 LOCATOR_REQUIRED = {
     "click", "dblclick", "fill", "clear", "type", "select_option", "check", "uncheck", "hover", "upload_file",
     "wait_for", "scroll_into_view", "assert_visible", "assert_hidden", "assert_value", "assert_enabled",
-    "assert_disabled", "assert_checked", "assert_count", "assert_attribute", "assert_in_viewport",
+    "assert_disabled", "assert_checked", "assert_unchecked", "assert_count", "assert_attribute", "assert_in_viewport",
 }
 VALUE_REQUIRED = {"goto", "fill", "type", "select_option", "press", "wait_for_url", "assert_url", "assert_title",
                   "upload_file", "api_request"}

@@ -108,6 +108,9 @@ def defect_causes(row: dict) -> list[tuple[str, str]]:
     if m:
         text = re.sub(r"\d+", "#", m.group(1).strip())[:160]
         return [(f"script|{text}", f"Uncaught script error: {m.group(1).strip()[:160]}")]
+    m = _RENDERED_ERR.search(msg)
+    if m:  # one hosting behaviour, however many pages show it
+        return [(f"http|rendered {m.group(1)}", f"Pages answer HTTP {m.group(1)} when opened directly, although the app shows them")]
     m = _DOC_ERR.search(msg)
     if m:
         from urllib.parse import urlparse
@@ -139,6 +142,7 @@ def defect_causes(row: dict) -> list[tuple[str, str]]:
 
 
 _DOC_ERR = re.compile(r"main document returned HTTP (\d{3})")
+_RENDERED_ERR = re.compile(r"answers HTTP (\d{3}) when opened directly")
 _SCRIPT_ERR = re.compile(r"uncaught first-party script error\(s\): (.+)$", re.S)
 _HTTP_ERR = re.compile(r"HTTP error observed: (GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)?\s*(?:https?://[^/\s]+)?(\S+?)\s*->\s*(\S+)")
 
@@ -156,6 +160,9 @@ def distinct_causes(rows: list[dict]) -> dict[str, dict]:
             sev = r.get("base_severity", r["severity"])
             if _ORDER.index(sev) > (_ORDER.index(c["severity"]) if c["severity"] else -1):
                 c["severity"] = sev
+    for key, c in out.items():
+        if key.startswith("http|rendered"):
+            c["severity"] = "Low"  # visitors see the page; monitoring, bookmarks and link checkers see an error
     return out
 
 

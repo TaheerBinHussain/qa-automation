@@ -33,7 +33,7 @@ from app.core.redaction import redact_text
 from app.schemas.domain import APP_MAP_SCHEMA_VERSION
 from app.services.discovery.extract import EXTRACT_JS, PROBE_VALIDATION_JS
 from app.services.discovery.sitekind import site_profile
-from app.services.discovery.crawlcontrol import TrapGuard, canonical_url, parse_sitemap, sitemap_urls_from_robots
+from app.services.discovery.crawlcontrol import NOT_FOUND_TEXT, TrapGuard, canonical_url, parse_sitemap, sitemap_urls_from_robots
 from app.services.execution.access import detect_wall
 from app.services.execution.baseline import console_signature, learn as learn_baseline, request_signature, \
     signatures as baseline_signatures
@@ -78,6 +78,7 @@ class DiscoveryConfig:
     explore_interactions: bool = True
     max_interactions: int = 24  # safe clicks per page to reveal dynamic UI (menus, modals, carts, tabs)
     origin_rules: dict = field(default_factory=dict)  # project.settings["origin_rules"], see execution/origin.py
+    allow_static_assets: bool = True  # fonts, styles, scripts, images from other hosts (see Scope.allow_static_assets)
     # Pause before every page load and exploration reload (production targets: see execution/safety.py).
     page_delay_ms: int = 0
     # Crawl control (crawlcontrol.py): visit a few pages per template, stop after the time budget, seed from sitemaps.
@@ -318,7 +319,7 @@ class Crawler:
                  screenshot_sink: ScreenshotSink | None = None) -> None:
         self.cfg = config
         self.scope = Scope(allowed_domains=config.allowed_domains, excluded_paths=config.excluded_paths,
-                           allow_private=config.allow_private)
+                           allow_private=config.allow_private, allow_static_assets=config.allow_static_assets)
         self.progress = progress
         self.cancelled = cancelled or (lambda: False)
         self.screenshot_sink = screenshot_sink
@@ -536,6 +537,8 @@ class Crawler:
             "api_endpoints": list(api_endpoints.values()),
             "blocked_requests": self.scope.blocked[:200],
             "blocked_hosts": summarize_blocked(self.scope.blocked),
+            "asset_hosts_auto_allowed": [{"host": h, "count": n} for h, n in sorted(self.scope.auto_allowed.items(),
+                                                                                   key=lambda x: -x[1])],
             "skipped_links": skipped,
             "errors": self.errors,
             "platform": self.origins.platform,
@@ -587,6 +590,30 @@ class Crawler:
                                        "redirect": route_of(urljoin(p["url"], location)) if location else ""}
                 except Exception as exc:
                     p["auth_check"] = {"method": "anonymous_http", "error": str(exc)[:200]}
+            # Apps that check the session in the browser answer the same HTML to everyone and then send a signed-out
+            # visitor to the login screen (or show it in place). Open each remaining page as a signed-out visitor.
+            unsure = [p for p in pages if p.get("discovered_in") == "authenticated" and not p.get("requires_auth")][:40]
+            if unsure:
+                page = await context.new_page()
+                try:
+                    for p in unsure:
+                        if time.monotonic() > self.deadline + 120:
+                            break
+                        try:
+                            await page.goto(p["url"], wait_until="domcontentloaded", timeout=15000)
+                            await wait_for_stable(page, 300, 4000)
+                            moved = route_of(page.url) != route_of(p["url"])
+                            login_shown = await page.evaluate(
+                                "() => Array.from(document.querySelectorAll('input[type=password]')).some(e => e.offsetParent)")
+                            had_login = bool((p.get("signals") or {}).get("password_fields"))
+                            if moved or (login_shown and not had_login):
+                                p["requires_auth"] = True
+                                p["auth_check"] = {**p.get("auth_check", {}), "method": "anonymous_browser",
+                                                   "redirect": route_of(page.url) if moved else "", "login_shown": login_shown}
+                        except Exception:
+                            continue
+                finally:
+                    await page.close()
         finally:
             await context.close()
 
@@ -660,7 +687,7 @@ class Crawler:
                     navigation.append({"from": parent, "to": info["page_key"], "via": "link"})
             if depth < self.cfg.max_depth:
                 # Client-side routes reached by clicking (single-page apps) are pages too.
-                spa_routes = [{"href": urljoin(final, st["navigates_to"]), "internal": True}
+                spa_routes = [{"href": urljoin(final, st["navigates_to"]), "internal": True, "via_action": True}
                               for st in info.get("states", []) if st.get("effect") == "navigation" and st.get("navigates_to")]
                 frames = [{"href": f["src"], "internal": True} for f in info.get("frames", []) if f.get("same_site")]
                 self.frame_srcs.update(normalize_url(f["href"]) for f in frames)
@@ -669,7 +696,9 @@ class Crawler:
                         nxt = normalize_url(link["href"])
                         self.traps.see(nxt)
                         if nxt not in visited:
-                            queue.append((nxt, depth + 1, recorded.get(final)))
+                            # A page reached by completing a step (cart -> checkout -> overview -> done) is the next
+                            # screen of one flow, not a level deeper in the site's link structure.
+                            queue.append((nxt, depth + (0 if link.get("via_action") else 1), recorded.get(final)))
 
     async def _pace(self) -> None:
         if self.cfg.page_delay_ms > 0:
@@ -798,6 +827,11 @@ class Crawler:
             "title": extracted.get("title", "")[:300],
             "depth": depth,
             "status_code": status,
+            # The server answers an error status but the app shows a real page (single-page apps served from a static
+            # host): a page to test, not an error page. The status itself is reported once (generation/heuristic).
+            "app_rendered": bool(status and status >= 400 and not NOT_FOUND_TEXT.search(
+                " ".join([extracted.get("title", "")] + [h.get("text", "") for h in extracted.get("headings", [])[:3]]))
+                and sum(1 for e in elements if e.get("visible")) >= 5),
             "headings": extracted.get("headings", []),
             "hidden_texts": extracted.get("hidden_texts", []),
             # Public page content is kept exact (tests assert it); secrets are still removed.
@@ -833,7 +867,69 @@ class Crawler:
                 info["states"] = await self._explore_states(page, final_url, info)
             except Exception as exc:
                 self.errors.append({"stage": "interaction_exploration", "url": url, "error": redact_text(str(exc))[:300]})
+            try:
+                info["states"] += await self._explore_forms(page, final_url, info)
+            except Exception as exc:
+                self.errors.append({"stage": "form_exploration", "url": url, "error": redact_text(str(exc))[:300]})
         return info
+
+    # Sample values for filling a form during discovery; nothing is sent (see _explore_forms).
+    _SAMPLE = [(re.compile(r"e-?mail", re.I), "qa.discovery@example.com"), (re.compile(r"zip|postal|postcode|plz", re.I), "10001"),
+               (re.compile(r"phone|tel", re.I), "5550100"), (re.compile(r"first", re.I), "Quinn"),
+               (re.compile(r"last|surname|family", re.I), "Tester"), (re.compile(r"city|town", re.I), "Springfield"),
+               (re.compile(r"address|street", re.I), "1 Test Street"), (re.compile(r"name", re.I), "Quinn Tester")]
+
+    async def _explore_forms(self, page: Page, url: str, info: dict) -> list[dict]:
+        """Pages reached only by completing a step (checkout step 1 -> step 2): fill a form with sample values and submit it
+        while the mutation guard is on. Any request that would change data is aborted (the form is then marked as data-
+        changing); only client-side or GET navigation can happen. Login, password, payment, search and destructive forms
+        are never submitted."""
+        from app.services.execution.safety import _PAYMENT_FIELD
+
+        by_key = {e["element_key"]: e for e in info["elements"]}
+        states: list[dict] = []
+        for f in info.get("forms", [])[:6]:
+            fields = [by_key[k] for k in f.get("fields", []) if k in by_key]
+            submit = by_key.get(f.get("submit_element_key") or "")
+            if not submit or not f.get("visible", True) or f.get("has_password") or f.get("is_destructive") or \
+                    f.get("purpose") in ("login", "registration", "search", "filter", "add_to_cart", "newsletter", "contact") or \
+                    any(_PAYMENT_FIELD.search(" ".join(str(e.get(x) or "") for x in ("field_name", "label", "placeholder",
+                                                                                     "accessible_name"))) for e in fields):
+                continue
+            if len(states) >= 2:
+                break
+            await self._pace()
+            await page.goto("about:blank")
+            await page.goto(url, wait_until="domcontentloaded", timeout=self.cfg.page_timeout_ms)
+            await wait_for_stable(page)
+            await handle_overlays(page, self.overlay_policy)
+            self._guard_on, self._guard_trigger = True, (f.get("submit_name") or "form")[:80]
+            mutations_before = self._mutations_seen
+            try:
+                for e in fields:
+                    if e["element_type"] not in ("input", "textarea") or e.get("input_type") in ("checkbox", "radio", "file"):
+                        continue
+                    hint = " ".join(str(e.get(x) or "") for x in ("field_name", "label", "placeholder", "accessible_name",
+                                                                  "input_type"))
+                    value = next((v for rx, v in self._SAMPLE if rx.search(hint)), "Test")
+                    if e.get("input_type") == "number":
+                        value = "1"
+                    await page.locator(e["css"]).first.fill(value, timeout=3000)
+                await page.locator(submit["css"]).first.click(timeout=3000)
+                await page.wait_for_timeout(1200)
+            except Exception:
+                continue
+            finally:
+                self._guard_on = False
+            if self._mutations_seen > mutations_before:
+                f["changes_data"] = True
+                submit["changes_data"] = True
+                continue
+            if normalize_url(page.url) != normalize_url(url):
+                states.append({"state_key": f"S-F{len(states) + 1}", "trigger_path": [submit["element_key"]],
+                               "effect": "navigation", "via_form": f.get("form_key"), "trigger_name": submit["accessible_name"][:80],
+                               "navigates_to": route_of(page.url)})
+        return states
 
     async def _plain_load(self, page: Page, url: str) -> set[str] | None:
         """Load the page again without interacting and return the signatures of what failed (None if it failed)."""
@@ -881,7 +977,8 @@ class Crawler:
         if e["element_type"] == "button" and not e.get("form_key"):
             return True
         href = e.get("href") or ""
-        return e["element_type"] == "link" and (href.endswith("#") or href.startswith("javascript:"))
+        # No href, "#" or javascript: = the page's script decides where it goes (cart icons, "View details" cards).
+        return e["element_type"] == "link" and (not href or href.endswith("#") or href.startswith("javascript:"))
 
     async def _explore_states(self, page: Page, url: str, info: dict) -> list[dict]:
         """Click safe, non-submitting controls (fresh page each time) and record what they reveal or change.

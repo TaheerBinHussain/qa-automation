@@ -144,3 +144,11 @@ def parse_sitemap(xml_text: str) -> tuple[list[str], list[str]]:
 
 def sitemap_urls_from_robots(robots_text: str) -> list[str]:
     return [m.group(1).strip() for m in re.finditer(r"(?im)^\s*sitemap:\s*(\S+)", robots_text or "")]
+
+
+NOT_FOUND_TEXT = re.compile(r"\b(404|not found|page not found|does not exist|no longer available|error)\b", re.I)
+
+
+def is_error_page(p: dict) -> bool:
+    """A page that answered an error status and shows an error (not an app page served with the wrong status)."""
+    return (p.get("status_code") or 200) >= 400 and not p.get("app_rendered")

@@ -11,7 +11,7 @@ import { Badge, Button, Card, Field, Input, Json, Select, Spinner, StatusBadge, 
 const ACTIONS = ["goto", "click", "dblclick", "fill", "clear", "type", "select_option", "check", "uncheck", "press", "hover", "upload_file",
   "wait_for", "wait_for_url", "wait", "go_back", "go_forward", "reload", "set_viewport", "clear_cookies", "scroll_into_view", "screenshot",
   "assert_visible", "assert_hidden", "assert_text", "assert_not_text", "assert_url", "assert_title", "assert_value", "assert_enabled",
-  "assert_disabled", "assert_checked", "assert_count", "assert_attribute", "assert_no_console_errors", "assert_http_ok",
+  "assert_disabled", "assert_checked", "assert_unchecked", "assert_count", "assert_attribute", "assert_no_console_errors", "assert_http_ok",
   "assert_validation_message", "api_request", "audit_accessibility", "audit_performance", "audit_seo", "audit_security", "audit_links",
   "audit_images", "audit_keyboard", "assert_no_horizontal_scroll", "assert_in_viewport"];
 const STRATS = ["", "testid", "role", "label", "placeholder", "text", "alt", "title", "css", "xpath"];

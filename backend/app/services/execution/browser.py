@@ -102,7 +102,7 @@ async def new_isolated_context(
 
     async def _guard(route: Route, request: Request) -> None:
         url = request.url
-        if scope.is_url_allowed(url):
+        if scope.is_request_allowed(url, request.resource_type, request.method):
             await route.continue_()
         else:
             scope.record_block(url, request.resource_type)
@@ -185,6 +185,8 @@ class PageTelemetry:
     # stable ones count only when `report_baseline` (page-load and regression-guard tests).
     baseline: Any = None
     report_baseline: bool = False
+    # Scripts the platform itself blocked; a page error on that page may be their consequence, not the site's fault.
+    blocked_scripts: list[dict] = field(default_factory=list)
     _page: Any = None
     _t0: float = field(default_factory=time.monotonic)
 
@@ -288,6 +290,8 @@ class PageTelemetry:
         self._on_request_done(req)
         failure = req.failure or ""
         if "blockedbyclient" in str(failure).lower() or "ERR_BLOCKED_BY_CLIENT" in str(failure):
+            if req.resource_type == "script":
+                self.blocked_scripts.append({"url": self._clean(req.url)[:300], "page": self._where()})
             return  # recorded separately as scope blocks
         if len(self.requests_failed) < _MAX_ENTRIES:
             self.requests_failed.append({"method": req.method, "url": self._clean(_strip_query_secrets(req.url)),
@@ -323,7 +327,13 @@ class PageTelemetry:
         """Uncaught exceptions from first-party scripts. Console messages and other origins are observations."""
         real_fetch_failure = any(n.get("resource_type") in ("fetch", "xhr") for n in self.network_failures)
         return [c for c in self.classified_console() if c["type"] == "pageerror" and c["origin"] == FIRST_PARTY
-                and (real_fetch_failure or not FETCH_FAILED.search(c.get("text", ""))) and self._counts(c, "console")]
+                and (real_fetch_failure or not FETCH_FAILED.search(c.get("text", ""))) and self._counts(c, "console")
+                and not self._after_blocked_script(c)]
+
+    def _after_blocked_script(self, c: dict) -> bool:
+        """The platform blocked a script on this page: the error ("tinymce is not defined") may be its consequence."""
+        page = (c.get("page") or "").split("#")[0]
+        return any(not b["page"] or not page or b["page"].split("#")[0] == page for b in self.blocked_scripts)
 
     def observations(self, limit: int = 200) -> list[dict]:
         """Everything recorded that does not count against the site, labelled with its origin."""
@@ -342,7 +352,9 @@ class PageTelemetry:
                 continue  # third-party warnings carry no signal at all
             base = self._baseline_status(c, "console")
             out.append({"kind": "console", "origin": c["origin"], "type": c["type"], "text": c.get("text", "")[:500],
-                        "url": c.get("url", ""), **({"baseline": base} if base else {})})
+                        "url": c.get("url", ""), **({"baseline": base} if base else {}),
+                        **({"cause": "the platform blocked a script on this page"}
+                           if c["type"] == "pageerror" and self._after_blocked_script(c) else {})})
         return out[:limit]
 
     def noise_summary(self) -> dict[str, int]:

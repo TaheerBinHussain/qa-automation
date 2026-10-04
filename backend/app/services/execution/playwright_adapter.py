@@ -212,7 +212,7 @@ class PlaywrightAdapter(ExecutionAdapter):
             elif uses_session and not own_login:
                 auth_for_ctx = AuthConfig(auth_type="storage_state", storage_state=ctx.auth_storage_state)
         scope = Scope(allowed_domains=ctx.scope.allowed_domains, excluded_paths=ctx.scope.excluded_paths,
-                      allow_private=ctx.scope.allow_private)
+                      allow_private=ctx.scope.allow_private, allow_static_assets=ctx.scope.allow_static_assets)
         scope._resolved_ok = set(ctx.scope._resolved_ok)
         secrets = ctx.auth.secret_values() if ctx.auth else []
 
@@ -251,7 +251,8 @@ class PlaywrightAdapter(ExecutionAdapter):
                            test_email=s.test_email)
         sctx = StepContext(page=page, scope=scope, telemetry=telemetry, data=data,
                            step_timeout_ms=s.step_timeout_ms, nav_timeout_ms=s.navigation_timeout_ms,
-                           overlays=OverlayPolicy.from_settings(s.overlays))
+                           overlays=OverlayPolicy.from_settings(s.overlays),
+                           reports_hosting_status="smoke" in (test.tags or []) or test.category == "regression")
         failure: StepFailure | None = None
         failed_index: int | None = None
         step_results: list[dict] = []

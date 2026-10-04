@@ -52,6 +52,9 @@ If you see "Plan limit reached: 5 active projects", archive a project you no lon
 - **Pages sampled per page template** (default 3) and **Discovery time limit (seconds)** (default 900).
 - **Cookie banners**: "Reject cookies (default)" or "Accept cookies".
 - **Confirm age gates**: only for adult-content sites.
+- **Load fonts, styles, scripts and images from other hosts automatically** (on by default): CDN and font hosts work
+  without adding them to the allowlist. Download only; page visits, data requests and trackers to other hosts stay
+  blocked. The report lists the hosts used. Turn it off only if the client forbids any other host.
 - **Extra popup buttons to click**: a CSS selector for a popup the platform does not recognise.
 - **Also the site's own hosts** / **Always third-party hosts**: adjust what counts as the site's own errors.
 - Click **Save**.

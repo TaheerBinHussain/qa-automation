@@ -10,6 +10,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from app.services.discovery.crawlcontrol import is_error_page
+
 HEURISTIC_VERSION = "hg-1.2"
 FORM_LABELS = {"newsletter": "newsletter signup form", "contact": "contact form", "search": "search", "login": "login",
                "registration": "registration", "add_to_cart": "add-to-cart form", "filter": "filter controls"}
@@ -176,7 +178,7 @@ class _Builder:
     # ---------------------------------------------------------------------------------
     def smoke(self) -> None:
         for p in self.representative:
-            if (p.get("status_code") or 200) >= 400:
+            if is_error_page(p):
                 continue  # an error page reached through a broken link; reported by the links audit
             title = _short_title(p)
             steps = [_step("goto", f"Open {p['route']}", value=p["route"]), _step("assert_http_ok", "Page loads without HTTP errors")]
@@ -592,10 +594,10 @@ class _Builder:
         images and links differ from post to post. Error pages and frames excluded."""
         from app.services.discovery.crawlcontrol import canonical_url, url_template
 
-        broken = {canonical_url(p["url"]) for p in self.pages if p.get("url") and (p.get("status_code") or 200) >= 400}
+        broken = {canonical_url(p["url"]) for p in self.pages if p.get("url") and is_error_page(p)}
         seen, leads, first, rest = set(), [], [], []
         for p in self.pages:
-            if p.get("soft_404") or p.get("embedded") or (p.get("status_code") or 200) >= 400:
+            if p.get("soft_404") or p.get("embedded") or is_error_page(p):
                 continue
             tpl = url_template(p.get("url") or p["route"])
             if any(canonical_url(lk.get("href") or "") in broken for lk in p.get("links") or [] if lk.get("internal")):

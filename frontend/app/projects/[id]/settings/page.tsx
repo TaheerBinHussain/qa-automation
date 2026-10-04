@@ -30,6 +30,7 @@ export default function ProjectSettings() {
   const [disc, setDisc] = useState<Record<string, any>>({
     samples_per_template: project.settings?.samples_per_template ?? 3, discovery_max_seconds: project.settings?.discovery_max_seconds ?? 900,
     cookie_choice: project.settings?.overlays?.cookie_choice ?? "reject", confirm_age_gate: !!project.settings?.overlays?.confirm_age_gate,
+    auto_allow_asset_hosts: project.settings?.auto_allow_asset_hosts !== false,
     click_selectors: (project.settings?.overlays?.click_selectors ?? []).join("\n"),
     first_party_hosts: (project.settings?.origin_rules?.first_party_hosts ?? []).join("\n"),
     third_party_hosts: (project.settings?.origin_rules?.third_party_hosts ?? []).join("\n") });
@@ -119,6 +120,7 @@ export default function ProjectSettings() {
       <Card title="Discovery & popups" actions={editable && <Button variant="primary" busy={busy === "disc"} onClick={() => run("disc", async () => {
         await api(`/projects/${project.id}`, { method: "PATCH", body: { settings: {
           samples_per_template: disc.samples_per_template, discovery_max_seconds: disc.discovery_max_seconds,
+          auto_allow_asset_hosts: disc.auto_allow_asset_hosts,
           overlays: { dismiss: true, cookie_choice: disc.cookie_choice, confirm_age_gate: disc.confirm_age_gate, click_selectors: lines(disc.click_selectors) },
           origin_rules: { ...(project.settings?.origin_rules ?? {}), first_party_hosts: lines(disc.first_party_hosts), third_party_hosts: lines(disc.third_party_hosts) } } } });
         reload();
@@ -128,6 +130,7 @@ export default function ProjectSettings() {
           <Field label="Discovery time limit (seconds)"><Input type="number" min={60} max={7200} value={disc.discovery_max_seconds} onChange={(e) => setDisc({ ...disc, discovery_max_seconds: +e.target.value || 900 })} /></Field>
           <Field label="Cookie banners"><Select value={disc.cookie_choice} onChange={(e) => setDisc({ ...disc, cookie_choice: e.target.value })}>
             <option value="reject">Reject cookies (default)</option><option value="accept">Accept cookies</option></Select></Field>
+          <div className="md:col-span-3"><Check label="Load fonts, styles, scripts and images from other hosts automatically" hint="Like a visitor's browser: download only (GET), never tracking hosts. Page visits and data sent to other hosts stay blocked." checked={disc.auto_allow_asset_hosts} onChange={(v) => setDisc({ ...disc, auto_allow_asset_hosts: v })} /></div>
           <div className="md:col-span-3"><Check label="Confirm age gates (only for sites whose content is for adults, e.g. alcohol)" checked={disc.confirm_age_gate} onChange={(v) => setDisc({ ...disc, confirm_age_gate: v })} /></div>
           <Field label="Extra popup buttons to click (CSS selector, one per line)" hint="For a popup the platform does not recognise, e.g. #close-promo"><Textarea rows={3} value={disc.click_selectors} onChange={(e) => setDisc({ ...disc, click_selectors: e.target.value })} /></Field>
           <Field label="Also the site's own hosts (one per line)" hint="e.g. a CDN that serves your files: assets.example-cdn.com. Their errors count as the site's."><Textarea rows={3} value={disc.first_party_hosts} onChange={(e) => setDisc({ ...disc, first_party_hosts: e.target.value })} /></Field>

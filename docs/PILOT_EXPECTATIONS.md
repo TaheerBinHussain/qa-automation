@@ -220,6 +220,12 @@ Predicted from the documentation above; the scorecards check each one.
 | 13 | the-internet RUN-30 | The limit of 8 tests per test condition also cut the per-page audits, so at most 8 pages could get link checks | rule-based page audits are bounded by the generator (60 pages), not by that limit | fixed |
 | 14 | the-internet RUN-30 | Link checks covered the first 30 pages in discovery order; `/status_codes` was 39th; pages linking to the 404s discovery itself reached were not preferred | pages linking to a page discovery found broken come first; limit 60 | fixed |
 | 15 | the-internet RUN-30 | An AI test "no console errors on /javascript_error" passed: the page's own error was treated as background noise because discovery had already seen it | a test that only opens pages and checks them reports the errors a page always has, like the built-in page-load tests | fixed |
+| 16 | the-internet RUN-30 | False defect "tinymce is not defined": the platform blocked the TinyMCE script from its CDN | static files from other hosts load automatically (GET only, no trackers); a script error on a page where the platform blocked a script is not counted | fixed |
+| 17 | saucedemo RUN-31 | **Logged-in pages were marked as public** (the app checks the session in the browser, the server answers everyone the same), so every test ran signed out on the login screen; their passes checked the login page | each page found while signed in is also opened as a signed-out visitor; sent to the login screen = needs login | fixed |
+| 18 | saucedemo RUN-31 | App pages served with HTTP 404 (static host) were treated as error pages: no page-load, link or image checks | pages the app clearly shows are tested; the 404 status is one Low finding for the site | fixed |
+| 19 | saucedemo RUN-31 | The cart (an icon link without href) and the checkout steps (reached by buttons and a form) were not discovered | clickable links without href are explored; a form step is filled with sample values and submitted under the guard that blocks any data-changing request (never login, password, payment, search, newsletter or contact forms); screens reached by completing a step do not count as a deeper link level | fixed |
+| 20 | saucedemo RUN-31 | Font and CDN hosts were blocked; the user had to allow them one at a time and re-run discovery | loaded automatically in one pass (setting "Load fonts, styles, scripts and images from other hosts automatically", on by default); the report lists them | fixed |
+| 21 | the-internet RUN-29/30 | Passes that check less than their title claims | at validation: a "links"/"images" claim gets the matching audit; a step whose description contradicts its action is corrected (unchecked) or sent to review (404 via assert_http_ok, a non-address in assert_url); a claimed submission with no submit step goes to review; a test that checks only "no errors" is retitled | fixed |
 
 ## Scorecards
 
@@ -258,3 +264,17 @@ Predicted from the documentation above; the scorecards check each one.
   forgot-password correctly skipped (fix 5 confirmed).
 - Time: discovery 15.2 min (budget reached), generation 4 min, run 5.7 min, analysis + report 18 s.
   AI: 14 calls, ~92k tokens, $0.0214.
+
+### saucedemo standard_user – RUN-2026-000031 (before fixes 17–20)
+- 60 tests: 37 passed, 8 defect tests (4 causes), 7 test issues, 4 skipped (login attempts, safe mode). Score 83 C.
+- **Not a valid run**: the inventory and product pages were not known to need login, so every test ran signed out
+  and ended on the login screen (bug 17). The 37 passes for inventory/product pages checked the login page.
+- Findings: missing nosniff and clickjacking headers (real, server headers); no `<h1>` (real: saucedemo has none);
+  no visible keyboard focus on the login page (real, check by hand).
+- Test issues 7: all caused by bug 17 (inventory controls not found on the login screen). Not fair to the tests.
+- Not tested: cart and checkout were never discovered (bug 19), so missing from the map entirely.
+- From the blocked font host (fonts.gstatic.com, 213 requests) and error reporting (events.backtrace.io, 134): no
+  finding. Fonts only change how text is drawn (fallback font); layout and contrast passes were measured with the
+  fallback font. Error reporting is a third-party data request and stays blocked.
+- Site changed: nothing (no logins during the run, no forms submitted).
+- Time: discovery 2 runs (user re-ran after allowing hosts), run 2.1 min. AI: 7 calls, ~65k tokens, $0.0142.

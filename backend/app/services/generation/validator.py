@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import unquote_plus, parse_qsl, urljoin, urlparse
 
+from app.services.discovery.crawlcontrol import is_error_page
 from app.services.discovery.sitekind import assumes_store
 from app.services.scope import Scope
 
@@ -398,7 +399,7 @@ def validate_test(spec: dict, app_map: dict, scope: Scope, base_url: str, *, ind
                 visited.append(_path(raw if raw.startswith("/") else "/" + raw))
             # Expecting a login redirect on a page discovery loaded publicly contradicts what was observed.
             if (current is not None and LOGIN_URL.search(raw) and not LOGIN_URL.search(current.get("route", ""))
-                    and not idx.is_protected(current.get("route", "")) and (current.get("status_code") or 200) < 400
+                    and not idx.is_protected(current.get("route", "")) and not is_error_page(current)
                     and not any(st.get("action") in ("click", "press") for st in steps[:i - 1])):
                 rep.review(f"Step {i} expects a redirect to login from {current.get('route')}, but discovery loaded that "
                            "page publicly without signing in", hypothesis=True)
@@ -476,6 +477,7 @@ def validate_test(spec: dict, app_map: dict, scope: Scope, base_url: str, *, ind
     if spec.get("is_destructive"):
         rep.is_destructive = True
 
+    _check_claims(spec, steps, rep)
     inferred = list(dict.fromkeys(inferred))
     rep.inferred_items = inferred
     # Confidence: penalize inferred elements and structural issues, never raise above the AI's own estimate.
@@ -501,6 +503,67 @@ def validate_test(spec: dict, app_map: dict, scope: Scope, base_url: str, *, ind
                                                                  tags=list(spec.get("tags") or [])))]
     spec["tags"] = [t for t in dict.fromkeys(list(spec.get("tags") or []) + rep.tags + effects)]
     return spec, rep
+
+
+_UNCHECKED = re.compile(r"\b(un-?checked|not checked|unticked|not ticked|deselected|unselected|not selected)\b", re.I)
+_CHECKED = re.compile(r"\b(checked|ticked|selected)\b", re.I)
+_EXPECTS_FAILURE = re.compile(r"\b(404|4\d\d|5\d\d|broken|fails? to load|not found|error (code|status|response))\b", re.I)
+_SMOKE_CLAIM = re.compile(r"\b(loads?|loaded|without errors?|console|no errors?|smoke)\b", re.I)
+_PRESENCE = re.compile(r"\b(presen(ce|t)|shown|displayed|visible|appears?|exists?)\b", re.I)
+_SUBMIT_WORD = re.compile(r"\b(submit|send|save|continue|sign up|register|subscribe|upload|confirm|place order|finish)\b", re.I)
+
+
+def _claim_text(title: str) -> str:
+    """What the title claims to check, without page names ('Broken Images', "Links") and "Audit: page" suffixes."""
+    return re.sub(r"'[^']*'|\"[^\"]*\"|\s:\s.*$|:\s.*$", " ", title or "")
+
+
+def _check_claims(spec: dict, steps: list[dict], rep: ValidationReport) -> None:
+    """A test must check what its title claims (RUN-2026-000029/30: "Verify broken images handling" checked only the
+    text, "links on Disappearing Elements" only their visibility, "checkbox form submission" submitted nothing).
+    Step descriptions that contradict their action are corrected or sent to review; claims the steps do not check are
+    strengthened with the matching audit, or the test is retitled to what it really checks."""
+    for i, st in enumerate(steps, start=1):
+        a, desc, value = st.get("action"), str(st.get("description") or ""), str(st.get("value") or "")
+        if a in ("assert_disabled", "assert_enabled", "assert_checked") and _UNCHECKED.search(desc) and "disabl" not in desc.lower():
+            st["action"] = "assert_unchecked"
+            rep.issues.append(f"Step {i}: auto-corrected {a} to assert_unchecked ('{desc[:60]}')")
+        elif a in ("assert_disabled", "assert_enabled") and _CHECKED.search(desc) and not re.search(r"disabl|enabl", desc, re.I):
+            st["action"] = "assert_checked"
+            rep.issues.append(f"Step {i}: auto-corrected {a} to assert_checked ('{desc[:60]}')")
+        elif a == "assert_http_ok" and _EXPECTS_FAILURE.search(desc):
+            rep.review(f"Step {i} says it checks for an error ('{desc[:60]}'), but assert_http_ok checks that there is none")
+        elif a == "assert_url" and value and not value.startswith("/") and not re.search(r"[./?#=]", value) and \
+                (" " in value.strip() or value[:1].isupper()):
+            rep.review(f"Step {i}: assert_url expects '{value[:40]}', which is not part of a web address")
+    title = spec.get("title") or ""
+    claim = _claim_text(title)
+    actions = [s.get("action") for s in steps]
+    checks = [a for a in actions if str(a).startswith(("assert_", "audit_"))]
+    if not checks:
+        return
+    has_goto = "goto" in actions
+    acted = any(a in ("click", "dblclick", "press") for a in actions)
+    added = []
+    if has_goto and re.search(r"\blinks?\b", claim, re.I) and not _PRESENCE.search(claim) and not acted and \
+            "audit_links" not in actions:
+        steps.append({"action": "audit_links", "description": "Every link on the page works", "value": None})
+        added.append("links")
+    if has_goto and re.search(r"\bimages?\b", claim, re.I) and not _PRESENCE.search(claim) and "audit_images" not in actions:
+        steps.append({"action": "audit_images", "description": "Every image loads", "value": None})
+        added.append("images")
+    if added:
+        rep.issues.append(f"Strengthened: the title claims {' and '.join(added)}, so the matching audit was added")
+        return
+    if re.search(r"\bsubmi(t|ssion|tting)\b", claim, re.I) and not any(
+            a in ("click", "press") and _SUBMIT_WORD.search(str(s.get("description") or "") + " " +
+                                                           str((s.get("locator") or {}).get("value") or ""))
+            or a in ("upload_file",) for s, a in zip(steps, actions)):
+        rep.review("The title claims a form submission, but no step submits a form")
+        return
+    if set(checks) <= {"assert_http_ok", "assert_no_console_errors"} and not _SMOKE_CLAIM.search(claim):
+        spec["title"] = f"{title.rstrip('. ')}: no errors (outcome not checked)"[:200]
+        rep.issues.append("Retitled: the steps only check that nothing failed, not the outcome the title described")
 
 
 def _fix_assertion_shape(s: dict, i: int, rep: ValidationReport) -> None:
