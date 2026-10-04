@@ -127,6 +127,15 @@ services:
     depends_on: [api]
 
   # Intentionally-buggy sample shop used to demonstrate the full pipeline end-to-end.
+  # OWASP Juice Shop for the pilot (deliberately insecure; local only, never exposed beyond this machine).
+  # Start with: docker-compose --profile pilot up -d juice-shop
+  # Test it at http://juice-shop:3000 (address seen by the platform); open it yourself at http://localhost:3001.
+  juice-shop:
+    image: bkimminich/juice-shop:latest
+    profiles: ["pilot"]
+    ports: ["127.0.0.1:3001:3000"]
+    restart: "no"
+
   demo-app:
     build: ./demo-app
     ports: ["8088:8088"]

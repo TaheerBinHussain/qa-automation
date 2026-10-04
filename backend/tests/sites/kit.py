@@ -15,6 +15,7 @@ from fastapi.responses import HTMLResponse, PlainTextResponse, Response
 
 CSS = """
 body{font-family:Arial,sans-serif;margin:0;color:#1a1a1a;background:#fff;line-height:1.5}
+nav{display:flex;flex-wrap:wrap;gap:4px 0} form{max-width:100%} input{max-width:100%}
 header,footer{background:#f2f2f2;padding:12px 20px} main{padding:20px;max-width:900px}
 nav a{margin-inline-end:14px;color:#0645ad} a{color:#0645ad}
 .skip{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}

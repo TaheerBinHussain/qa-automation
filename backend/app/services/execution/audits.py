@@ -330,7 +330,7 @@ async def audit_links(page: Page, scope: Scope, limit: str | None) -> AuditResul
         href: a.href, raw: a.getAttribute('href'), text: (a.innerText || a.getAttribute('aria-label') || '').trim().slice(0, 60)}))""")
     anchors = set(await page.evaluate("() => Array.from(document.querySelectorAll('[id],[name]')).map(e => e.id || e.getAttribute('name'))"))
     checked: dict[str, int | str] = {}
-    broken, malformed, missing_anchor, external = [], [], [], []
+    broken, malformed, missing_anchor, external, needs_login = [], [], [], [], []
     base = page.url.split("#")[0]
     for l in links:
         raw, href = l["raw"] or "", l["href"]
@@ -365,7 +365,9 @@ async def audit_links(page: Page, scope: Scope, limit: str | None) -> AuditResul
         try:
             r = await page.context.request.get(target, timeout=15000, max_redirects=5)
             checked[target] = r.status
-            if r.status >= 400:
+            if r.status in (401, 403, 407):
+                needs_login.append({"href": target, "text": l["text"], "status": r.status})  # protected, not broken
+            elif r.status >= 400:
                 broken.append({"href": target, "text": l["text"], "status": r.status})
             elif soft404 and "html" in (r.headers.get("content-type") or ""):
                 m = re.search(r"<title[^>]*>(.*?)</title>", (await r.text())[:20000], re.I | re.S)
@@ -382,7 +384,9 @@ async def audit_links(page: Page, scope: Scope, limit: str | None) -> AuditResul
              for l in links if not (l["href"] or "").startswith("javascript:")]
     details = {"type": "links", "checks": _checks(items), "total_links": len(links), "checked": len(checked), "broken": broken,
                "malformed": malformed, "missing_anchors": missing_anchor,
-               "external_not_checked": external[:30], "note": "External links are listed but not requested (outside testing scope)."}
+               "external_not_checked": external[:30], "needs_login": needs_login[:30],
+               "note": "External links are listed but not requested (outside testing scope). Links answering 401/403 need a "
+                       "login and are not counted as broken."}
     problems = broken + malformed + missing_anchor
     if problems:
         parts = []

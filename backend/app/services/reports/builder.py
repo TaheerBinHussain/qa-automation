@@ -553,6 +553,10 @@ def discovery_notes(app_map: dict) -> list[str]:
     elif access.get("pages_blocked"):
         out.append(f"{access['pages_blocked']} page(s) were behind bot protection or a CAPTCHA and could not be evaluated "
                    f"({access.get('reason')}).")
+    prot = app_map.get("protected_pages") or []
+    if prot:
+        out.append(f"{len(prot)} page(s) need a login the project has no credentials for (HTTP authentication), so they "
+                   f"were not tested: {', '.join(p['url'].split('://', 1)[-1].split('/', 1)[-1] or '/' for p in prot[:5])}.")
     auth = app_map.get("authentication") or {}
     if auth.get("status") == "failed":
         out.append(f"Protected area: not tested. {auth.get('reason') or 'Signing in with the test account failed.'}")

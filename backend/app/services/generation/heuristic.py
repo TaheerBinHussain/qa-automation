@@ -29,6 +29,11 @@ def _primary_and_fallbacks(el: dict) -> tuple[dict, list[dict]]:
     return ordered[0], ordered[1:4]
 
 
+# A harmless marker, in a form that runs in every HTML context it might be reflected into: inside text inserted as
+# HTML (innerHTML never runs <script> tags, but does fire onerror), in a closed attribute, and as a plain script.
+XSS_PROBE = "\"'><img src=x onerror=window.__qa_xss=1><script>window.__qa_xss=1</script>"
+
+
 def _step(action: str, description: str, el: dict | None = None, value: str | None = None, locator: dict | None = None,
           **extra) -> dict:
     s: dict[str, Any] = {"action": action, "description": description}
@@ -473,7 +478,7 @@ class _Builder:
                  source=src, target_url=route, expected_result="Special characters are handled safely without server errors.",
                  risk="Injection-style input causes crashes or data exposure.", confidence=0.8)
         self.add(title="Search input with script tag is rendered inert", category="security", priority="P1",
-                 steps=run("<script>window.__qa_xss=1</script>") + [
+                 steps=run(XSS_PROBE) + [
                      _step("assert_no_script_execution", "The injected script did not run (direct XSS check)"),
                      _step("assert_http_ok", "No server error")],
                  source=src, target_url=route, expected_result="Input is escaped and not executed.",

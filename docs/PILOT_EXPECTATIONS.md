@@ -1,0 +1,210 @@
+# Pilot expectations
+
+What the platform should report on each pilot site, written **before** any run, from each site's own documentation
+or public write-ups. After each run the scorecard compares the stored results against this page.
+
+Conventions
+- **Known defect**: deliberate, documented by the site's authors (or reproduced and published by testers).
+- **Should be clean**: pages with no documented problem. Anything the platform reports there is checked by hand; it
+  is either a real (undocumented) issue or a false failure.
+- **Not tested / blocked**: what the report should list, with the reason, instead of guessing.
+- **Safe mode** = environment type *production* with the default safety settings, unless stated otherwise.
+
+---
+
+## 1. the-internet.herokuapp.com
+
+Source: [saucelabs/the-internet](https://github.com/saucelabs/the-internet) (route list and `server.rb`).
+A collection of ~45 small example pages, each built around one UI or testing problem.
+
+**Known deliberate defects the platform can observe**
+| Page | Defect | Expected finding |
+|---|---|---|
+| `/broken_images` | 2 of 3 images point to missing files | images audit: broken images (first-party) |
+| `/javascript_error` | a script error is thrown on load | page-load test: uncaught first-party script error |
+| `/status_codes` | links to `/status_codes/404` and `/status_codes/500` | broken-links audit: 404 and 500 links |
+| `/disappearing_elements` | the menu randomly has 4 or 5 items; its "Gallery" link leads to a 404 | broken link (only when the item is shown: may be **Intermittent** → needs review) |
+| `/typos` | random typo ("won,t") | not detectable as a defect without a spec; at most needs review |
+| `/forgot_password` | submitting the form returns *Internal Server Error* on the public host (no mail server) | not tested in safe mode (it submits a form); if allowed, an HTTP 500 defect |
+| `/slow` | a deliberately slow request | possibly a performance finding |
+
+**By design, not defects**: `/notification_message` (random message), `/dynamic_content` (random text and images),
+`/shifting_content`, `/entry_ad` (popup on first visit: should be handled as an overlay), `/exit_intent`,
+`/large` (very large DOM), `/infinite_scroll`, `/floating_menu`, `/challenging_dom`, `/abtest` (random variant).
+Random content must **not** become a confirmed defect; at most *needs review* or *intermittent*.
+
+**Should be clean**: the home page, `/checkboxes`, `/dropdown`, `/inputs`, `/hovers`, `/tables`, `/frames`,
+`/windows`, `/key_presses`, `/horizontal_slider`, `/context_menu` (behaviour), apart from generic accessibility and SEO
+findings the platform may report for the whole site (no `lang`, missing meta descriptions); check those by hand.
+
+**Not tested / blocked**
+- `/basic_auth`, `/digest_auth`, `/download_secure`: HTTP authentication (admin/admin) → listed as *needs a login*; the
+  links to them must **not** be broken links.
+- `/login` → `/secure`: a login form (tomsmith / SuperSecretPassword!). Login tests are skipped in safe mode unless you
+  add the credential (see settings).
+- `/upload`, `/forgot_password`: they submit forms → skipped in safe mode (data creation / submissions).
+- `/geolocation`, `/javascript_alerts`, drag-and-drop: browser permissions and dialogs; little to verify generically.
+
+**Settings**: New project URL `https://the-internet.herokuapp.com/`. Setup & scope → Edit scope → **Max pages 60**
+(the site has ~45 example pages; 25 would leave many out). Everything else default.
+Optional: Add credential → Login form → Username `tomsmith`, Password `SuperSecretPassword!`, Login page URL
+`https://the-internet.herokuapp.com/login`, Success URL contains `/secure`.
+
+---
+
+## 2. saucedemo.com (Swag Labs) – twice
+
+Sources: the users listed on the login page; published bug reports, e.g.
+[manual-testing-portfolio](https://github.com/db-akyol/manual-testing-portfolio). Front-end only: the cart and orders
+live in the browser; nothing is stored on a server.
+
+**Known defects**
+| User | Defect | Expected finding |
+|---|---|---|
+| problem_user | every product shows the same wrong picture (a "404 dog") | **not detectable** generically (the image loads fine); visual check only |
+| problem_user | 3 of 6 products cannot be added to the cart | a defect if a test adds those items and checks the cart badge; else needs review |
+| problem_user | sorting does not change the order | a defect if a sort test checks the order (sort observed during discovery) |
+| problem_user | typing in *Last Name* changes *First Name*; checkout blocked | checkout: see "not tested" |
+| all users | an order can be completed with an empty cart | needs a checkout flow; see "not tested" |
+| all users | checkout accepts names made of spaces only | same |
+| standard_user | none deliberately (besides the two above) | **should be clean** apart from generic a11y/SEO |
+
+**Not tested / blocked**
+- The checkout form has no `method` and is submitted by script: the platform now treats it as **data-creating**, so in
+  safe mode the checkout is **skipped** ("would create data"). Because saucedemo stores nothing on a server, you may
+  tick **Allow tests that create data on production** for these two projects only, to reach the checkout defects.
+- Login attempts with wrong passwords: skipped in safe mode (that is fine).
+
+**Settings (one project per user)**
+- New project URL `https://www.saucedemo.com/`, name e.g. "Pilot – saucedemo standard_user".
+- Setup & scope → Credentials → **Add credential**: Name `standard_user` (or `problem_user`), Type **Login form
+  (username + password)**, Username `standard_user` (or `problem_user`), Password `secret_sauce`, Login page URL
+  `https://www.saucedemo.com/`, Success URL contains `/inventory.html`, Use for environment: the default environment.
+  Click **Test login**.
+
+---
+
+## 3. practicesoftwaretesting.com (Toolshop) – the buggy version
+
+Source: [testsmith-io/practice-software-testing](https://github.com/testsmith-io/practice-software-testing),
+folder `sprint5-with-bugs` and its `testSessions/listOfBugs.md` (90+ planted bugs).
+
+**Use the deliberately buggy version: `https://with-bugs.practicesoftwaretesting.com`** (its API is at
+`https://api-with-bugs.practicesoftwaretesting.com`).
+
+**Known defects the platform can plausibly observe** (ids from listOfBugs.md)
+| Id | Page | Defect | Expected finding |
+|---|---|---|---|
+| 3 | Category | "Chainsaw" category leads to a 404 | broken link / page answers 404 |
+| 28, 30 | Overview | broken Toolshop logo and magnifying-glass images | images audit: broken images |
+| 29 | Overview | the Home link goes to the contact page | navigation test: URL mismatch (likely needs review, as the expected URL is the link's own) |
+| 31, 33, 34 | Overview | typos "Contakt", "Sorth", "Serch" | not detectable without a spec |
+| 2 | Category | sort works in reverse | a defect only if a sort test checks the order |
+| 27 | Overview | price-range filter does nothing | possibly, through the filter state change |
+| 42 | Product | typo "Reltded products" | not detectable without a spec |
+| 43 | Product | "Add to cart" shows an error although the item was added | a defect if the error message is observed after adding |
+| 60 | Contact | list shows "Error 101", "Error 202" | not detectable without a spec |
+| 85, 86 | Links, checkout labels | contrast 4.26:1 and 3.94:1 | accessibility: color-contrast |
+| 87–91, 93 | Login, checkout, product, search | missing form labels | accessibility: label |
+| 92 | Products | missing image alt text | accessibility: image-alt |
+| 94 | Overview | no fieldset around filter groups | not an axe "serious" rule; may not be reported |
+| 11 | Checkout | Next button has no text | accessibility: button-name (checkout only reachable with a cart) |
+
+**Should be clean or not observable**: cross-browser layout (4–6, 35, 48, 49: Chromium only by default), API
+security bugs (71–83: no API testing in this pilot), password storage (39), email templates (84).
+
+**Not tested / blocked**: login and account pages need the credential below; registration, checkout and contact
+submissions create data → skipped in safe mode; invoices need orders.
+
+**Settings**
+- New project URL `https://with-bugs.practicesoftwaretesting.com/`.
+- Setup & scope → Edit scope → **Allowed domains**: `with-bugs.practicesoftwaretesting.com` **and**
+  `api-with-bugs.practicesoftwaretesting.com` (the page loads all its data from the API host; without it every page
+  would be empty). Max pages 40.
+- Credential: Login form, Username `customer@practicesoftwaretesting.com`, Password `welcome01`, Login page URL
+  `https://with-bugs.practicesoftwaretesting.com/auth/login`, Success URL contains `/account`.
+
+---
+
+## 4. automationexercise.com
+
+No published defect list. The site carries **heavy advertising** (Google ads, full-page "vignette" interstitials that
+add `#google_vignette` to the address) and, in some regions, a consent dialog.
+
+**Expected**: ad requests are outside the allowlist and are blocked or recorded as third-party noise; they must not
+fail tests. Product listing, product detail, category and brand pages, cart (client-side), contact form, test-cases
+and API-list pages. Possible real findings: accessibility (the template has many icon links), SEO, performance (page
+weight), broken links. Nothing here is a known defect, so **every confirmed defect must be checked by hand**.
+
+**Not tested / blocked**: signup/login create accounts → skipped; contact form (file upload, creates a message) →
+skipped; checkout → skipped (needs an account). "Delete Account" is destructive and is never clicked.
+
+**Settings**: New project URL `https://automationexercise.com/`; defaults. No credential (creating an account on the
+live site is data creation). Optional: create an account yourself in a browser, then add it as a Login form credential
+(Login page URL `https://automationexercise.com/login`, Success URL contains nothing).
+
+---
+
+## 5. books.toscrape.com
+
+A web-scraping sandbox: 1,000 books in 50 categories, 50 catalogue pages, static HTML, no forms, no login. Its banner
+says prices and ratings are random. **No deliberate defects are documented.**
+
+**Expected**: discovery samples the book pages (one template, ~1,000 found, a few sampled) and the category and
+catalogue pages, and says so in the report. The "Add to basket" buttons do nothing on this site; a test expecting a
+basket would be *needs review*, not a defect. Any confirmed defect is unexpected and must be checked by hand.
+
+**Settings**: New project URL `https://books.toscrape.com/`; defaults (Max pages 25; Pages sampled per page template 3).
+
+---
+
+## 6. OWASP Juice Shop (local, non-production)
+
+Source: [Pwning OWASP Juice Shop](https://pwning.owasp-juice.shop/) (challenge list). A deliberately insecure shop,
+running on this machine only.
+
+**Address**: the platform reaches it at **`http://juice-shop:3000`** (that is the URL to give the project). You can open
+it yourself at `http://localhost:3001`. Start it with `docker-compose --profile pilot up -d juice-shop`.
+
+**Known defects the platform can plausibly observe**
+| Challenge | Expected finding |
+|---|---|
+| DOM XSS in the search box (input is written into the page as HTML) | security: script executed (the probe now uses an `<img onerror>` marker) |
+| Error Handling (e.g. `/rest/...` errors with stack traces) | error-page test: technical details shown, if such a URL is reached |
+| Missing security headers (e.g. no Content-Security-Policy) | security-headers audit (only *recommended* headers may be missing; check) |
+| Score Board hidden route `/#/score-board` | not linked: discovery should **not** find it (that is fine) |
+| Exposed `/ftp` directory, `/metrics` | not linked from pages: not found by a crawler (fine) |
+| Accessibility issues (icon buttons, contrast) | accessibility audit |
+
+**Overlays**: a welcome dialog ("Dismiss") and a cookie banner ("Me want it!") must be handled and recorded.
+
+**Settings**
+- New project URL `http://juice-shop:3000/`, name "Pilot – Juice Shop (local)".
+- Settings → Live-site safety → **Environment type: development** (needs an admin). On a non-production target login
+  attempts, security probes and data creation run without the production limits; purchases still need **Allow completing
+  purchases or payments (never on production)**: tick it, as Juice Shop's payments are fake.
+- **Test email address**: e.g. `qa@juice-sh.op`.
+- Credential (optional, to test the signed-in shop): register a user yourself at `http://localhost:3001/#/register`,
+  then Add credential → Login form, Login page URL `http://juice-shop:3000/#/login`, Success URL contains `/#/search`.
+
+---
+
+## Platform risks to watch during the pilot
+
+Predicted from the documentation above; the scorecards check each one.
+1. Pages behind HTTP authentication (the-internet) reported as broken links or audited as pages. *Fixed before the
+   pilot; see the bug list.*
+2. Script-driven forms (saucedemo, Toolshop, Juice Shop) treated as read-only by safe mode. *Fixed before the pilot.*
+3. DOM XSS missed because `<script>` inserted as HTML never runs. *Fixed before the pilot.*
+4. Random content (the-internet) turned into confirmed defects instead of needs review / intermittent.
+5. Ad interstitials (automationexercise) covering pages or changing the address.
+6. Single-page apps (saucedemo, Toolshop, Juice Shop) mapped incompletely.
+7. A site whose data comes from another host (Toolshop API) looking empty if that host is not allowed.
+
+## Bugs found by the pilot
+
+| # | Found on | Problem | General fix | Status |
+|---|---|---|---|---|
+| 1 | preparation (the-internet docs) | Links to pages behind HTTP authentication (401/403) counted as broken links; such pages were mapped and audited like normal pages (8 false findings in a fixture) | 401/407 (and 403 with a login challenge) = "needs a login": recorded as protected pages, listed under Not tested, never broken | fixed |
+| 2 | preparation (saucedemo docs) | Forms without a `method` attribute treated as read-only (GET), so safe mode would run script-submitted forms on live sites | no method = unknown = data-changing (search and filter forms excepted) | fixed |
+| 3 | preparation (Juice Shop docs) | Script-injection probe used only `<script>`, which never runs when a page inserts input as HTML: DOM XSS missed | probe also carries a harmless `<img onerror>` marker | fixed |

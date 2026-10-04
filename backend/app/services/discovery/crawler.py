@@ -334,6 +334,7 @@ class Crawler:
         self.overlay_policy = OverlayPolicy.from_settings(config.overlays)
         self.frame_srcs: set[str] = set()
         self.walls: list[dict] = []
+        self.protected: list[dict] = []  # pages behind HTTP authentication (401/407, or 403 with a challenge)
         self.overlays_seen: dict[str, dict] = {}
         self._guard_on = False
         self._guard_trigger = ""
@@ -542,6 +543,7 @@ class Crawler:
             # Hosts treated as the site's own besides its domain (brand-named CDN/storage hosts), so it is visible.
             "first_party_hosts_learned": sorted(self.origins.learned_hosts) if self.origins else [],
             "non_html_resources": self.non_html[:100],
+            "protected_pages": self.protected[:50],
             # State-changing requests discovery's clicks would have sent; all were blocked.
             "blocked_state_changes": self.blocked_mutations[:100],
             # Bot protection or CAPTCHA walls in front of pages: the site (or those pages) could not be evaluated.
@@ -682,7 +684,13 @@ class Crawler:
                 await page.goto("about:blank")  # another #/route of the same single-page app: load it fresh
             resp = await page.goto(url, wait_until="domcontentloaded", timeout=self.cfg.page_timeout_ms)
             status = resp.status if resp else None
-            ctype = ((resp.headers if resp else {}) or {}).get("content-type", "text/html").lower()
+            headers = {k.lower(): v for k, v in ((resp.headers if resp else {}) or {}).items()}
+            if status in (401, 407) or (status == 403 and "www-authenticate" in headers):
+                # A protected area (HTTP authentication): it needs a login, it is not a page to audit or a broken link.
+                self.protected.append({"url": redact_text(url, extra_secrets=self.secrets), "status": status,
+                                       "scheme": (headers.get("www-authenticate") or "").split(" ")[0][:20]})
+                return None
+            ctype = headers.get("content-type", "text/html").lower()
             if not any(t in ctype for t in ("text/html", "application/xhtml")):
                 # Feeds, PDFs, JSON, images: linked resources, not pages a visitor reads; HTML audits do not apply.
                 self.non_html.append({"url": redact_text(url, extra_secrets=self.secrets), "content_type": ctype[:60],

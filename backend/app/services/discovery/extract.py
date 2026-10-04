@@ -212,7 +212,7 @@ EXTRACT_JS = r"""
     const txt = clean((f.innerText || '') + ' ' + (f.getAttribute('action') || '') + ' ' + (f.id || '') + ' ' + (f.getAttribute('name') || ''), 400);
     return {
       form_index: i, id_attr: f.id || '', name: f.getAttribute('name') || '', action: f.getAttribute('action') || '',
-      method: (f.getAttribute('method') || 'get').toLowerCase(), novalidate: f.noValidate,
+      method: (f.getAttribute('method') || '').toLowerCase(),  // '' = not stated: a script may send it any way novalidate: f.noValidate,
       submit_text: submit ? clean(submit.innerText || submit.value) : '', text_excerpt: txt,
       has_password: !!f.querySelector('input[type=password]'),
       password_fields: f.querySelectorAll('input[type=password]').length,

@@ -18,7 +18,8 @@ from tests.sites.harness import Expect, Planted
 from tests.sites.kit import make_app, page
 
 SITE = "Quiet Garden Blog"
-NAV = [("/", "Home"), ("/category/news/", "News"), ("/deals/", "Deals"), ("/about/", "About"), ("/calendar/2026/10/01/", "Events")]
+NAV = [("/", "Home"), ("/category/news/", "News"), ("/deals/", "Deals"), ("/about/", "About"), ("/calendar/2026/10/01/", "Events"),
+       ("/members/", "Members")]
 POSTS = {"hello-garden": "Hello, garden", "second-post": "Pruning roses in autumn", "third-post": "Composting basics"}
 THEME = "/wp-content/themes/quiet/theme.js"
 
@@ -48,7 +49,7 @@ def theme():
 def home(request: Request):
     items = "".join(f'<article><h2><a href="/blog/{slug}/">{title}</a></h2><p>A short note about {title.lower()}.</p></article>'
                     for slug, title in POSTS.items())
-    return P(request, "Latest posts", items)
+    return P(request, "Latest posts", SEARCH_FORM + items)
 
 
 ARCHIVE = {f"archive-post-{n}": f"Archive post {n}" for n in range(1, 301)}  # only in the sitemap
@@ -103,6 +104,24 @@ def comment(request: Request, post: str = Form(""), name: str = Form(""), commen
     return P(request, "Comment received", "<p>Your comment is awaiting moderation.</p>")
 
 
+SEARCH_FORM = ('<form action="/search/" method="get" role="search"><label for="q">Search the blog</label>'
+               '<input id="q" name="q" type="search"><button type="submit">Search</button></form>')
+
+
+@app.get("/search/", response_class=HTMLResponse)
+def search(request: Request, q: str = ""):
+    # Planted defect 4: the query is written into the page as HTML by a script (DOM-based cross-site scripting).
+    script = ("<script>document.addEventListener('DOMContentLoaded', () => { const q = new URLSearchParams(location.search)"
+              ".get('q') || ''; document.getElementById('res').innerHTML = 'Results for ' + q; });</script>")
+    return P(request, "Search", SEARCH_FORM + '<p id="res"></p>', extra_head=script)
+
+
+@app.get("/members/")
+def members():
+    # Members-only area behind HTTP authentication: a link to it is not a broken link.
+    return Response("Members only", status_code=401, headers={"WWW-Authenticate": 'Basic realm="members"'})
+
+
 @app.get("/category/news/", response_class=HTMLResponse)
 def news(request: Request):
     # Planted defect 3: an RSS icon link with no text or label.
@@ -143,7 +162,7 @@ def api_deals():
 
 
 EXPECT = Expect(defects=[Planted("script", "classList"), Planted("image", "missing-roses", "/blog/second-post/"),
-                         Planted("a11y", "link-name", "/category/news/")],
+                         Planted("a11y", "link-name", "/category/news/"), Planted("text", "script")],
                 verdicts=("ready", "caution", "blocked"))
 
 
@@ -160,6 +179,8 @@ def extra_checks(run) -> list[str]:
         problems.append(f"the endless calendar was crawled too far: {[r for r in routes if r.startswith('/calendar/')]}")
     if any("sid=" in r for r in routes):
         problems.append("a session-id URL was crawled as a separate page")
+    if not any(p["url"].rstrip("/").endswith("/members") for p in run.app_map.get("protected_pages", [])):
+        problems.append("the members-only (HTTP authentication) page was not recorded as needing a login")
     if "/blog/second-post/" not in routes:
         problems.append("a post the site links to was not sampled (sitemap URLs must not crowd out linked pages)")
     script = [f for f in run.insights["key_findings"] if f["key"].startswith("script|")]

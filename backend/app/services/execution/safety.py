@@ -62,7 +62,8 @@ def element_facts(app_map: dict | None) -> dict[str, dict]:
             has_payment = any(_PAYMENT_FIELD.search(" ".join(str(e.get(x) or "") for x in
                                                              ("field_name", "label", "placeholder", "css", "autocomplete")))
                               for e in fields)
-            info = {"form": f["form_key"], "method": (f.get("method") or "get").lower(), "purpose": f.get("purpose", ""),
+            # A form without a method attribute is usually sent by a script (often POST): unknown, not read-only.
+            info = {"form": f["form_key"], "method": (f.get("method") or "unknown").lower(), "purpose": f.get("purpose", ""),
                     "payment": has_payment or (payment_page and f.get("purpose") not in ("search", "newsletter"))}
             for e in fields:
                 facts[e["element_key"]] = {**info, "submit": False, "payment_field": bool(_PAYMENT_FIELD.search(
@@ -149,7 +150,7 @@ def classify_test(steps: list[dict], *, category: str = "", tags: list[str] | No
             # Known from discovery: submitting a form, by its submit control or Enter in one of its fields.
             submits = (action in ("click", "dblclick") and el.get("submit")) or \
                 (action == "press" and (value or "Enter").lower() == "enter")
-            if submits and el.get("method", "get") == "get" or el.get("purpose") == "search":
+            if submits and el.get("method", "unknown") == "get" or el.get("purpose") in ("search", "filter"):
                 submits = False  # a GET form (search, filters) reads, it does not change anything
         else:
             submits = (action in ("click", "dblclick") and not is_link and _SUBMIT.search(target)

@@ -89,3 +89,20 @@ def test_allowing_purchases_is_an_admin_decision():
     from app.api.routes.projects import _loosens_safety
 
     assert _loosens_safety({"environment_type": "staging"}, {"safe_mode": {"allow_purchases": True}})
+
+
+def test_a_form_without_a_method_is_not_assumed_read_only():
+    """React and other script-driven forms often have no method attribute and send POST requests."""
+    m = {"pages": [{"page_key": "P1", "route": "/checkout", "page_kinds": ["content"],
+                    "elements": [el("E1", "input", "First Name", field_name="firstName"), el("E2", "button", "Continue")],
+                    "forms": [{"form_key": "F1", "method": "", "purpose": "other", "fields": ["E1"], "submit_element_key": "E2"}]}]}
+    steps = [step("fill", "E1", "QA"), step("click", "E2", name="Continue")]
+    assert {SUBMITS_FORM, CREATES_DATA} <= classify_test(steps, facts=element_facts(m))
+
+
+def test_xss_probe_runs_in_html_insertion_contexts():
+    from app.services.execution.safety import PROBE
+    from app.services.generation.heuristic import XSS_PROBE
+
+    assert "onerror=window.__qa_xss=1" in XSS_PROBE and "<script>" in XSS_PROBE
+    assert PROBE in classify_test([step("fill", value=XSS_PROBE)])

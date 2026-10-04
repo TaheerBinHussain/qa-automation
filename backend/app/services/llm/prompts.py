@@ -33,7 +33,7 @@ Allowed step actions (use ONLY these):
   assert_url(value=substring or /regex/) | assert_title(value) | assert_value(value) | assert_enabled
   assert_disabled | assert_checked | assert_count(value=int) | assert_attribute(value="name=value")
   assert_no_console_errors | assert_http_ok
-  assert_no_script_execution -> after entering the payload <script>window.__qa_xss=1</script> (or an <img onerror>
+  assert_no_script_execution -> after entering the payload "'><img src=x onerror=window.__qa_xss=1> (or a <script>
     variant setting window.__qa_xss), verifies it did not execute. Every XSS/injection test must use it.
   assert_validation_message(value optional substring; locator optional = the field, omit for any message on the page)
   assert_in_viewport(locator)  -> element is scrolled into view (e.g. after clicking an in-page link / CTA)
