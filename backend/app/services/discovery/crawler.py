@@ -964,6 +964,12 @@ class Crawler:
                 f["changes_data"] = True
                 submit["changes_data"] = True
                 continue
+            if normalize_url(page.url) == normalize_url(url):
+                # Every field filled in, and the page still answers with a message ("Last Name is required"): record it.
+                try:
+                    f["filled_submit"] = {"error": ((await page.evaluate(_SHOWN_ERROR_JS)) or "")[:200]}
+                except Exception:
+                    pass
             if normalize_url(page.url) != normalize_url(url):
                 states.append({"state_key": f"S-F{len(states) + 1}", "trigger_path": [submit["element_key"]],
                                "effect": "navigation", "via_form": f.get("form_key"), "trigger_name": submit["accessible_name"][:80],

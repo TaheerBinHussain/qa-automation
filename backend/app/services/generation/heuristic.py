@@ -287,6 +287,19 @@ class _Builder:
                                  expected_result="A duplicate submission is either accepted idempotently or rejected with a clear message; no server error.",
                                  risk="Duplicate records or server errors on double-submit.", confidence=0.5,
                                  inferred_items=["Expected handling of duplicates is not specified; asserting absence of server errors only"])
+                rejected = ((form.get("filled_submit") or {}).get("error") or "").split(" | ")[0][:120]
+                if submit and rejected and re.search(r"required|missing|must not be empty|cannot be (empty|blank)", rejected, re.I):
+                    # Discovery filled in every field and the site still called one of them empty.
+                    fills = [x for f in fields for x in self._fill_valid(f)]
+                    self.add(title=f"A completely filled-in {label} on {p['route']} is not rejected as incomplete",
+                             category="functional", priority="P1",
+                             steps=[_step("goto", f"Open {p['route']}", value=p["route"])] + fills +
+                                   [_step("click", "Submit the completed form", submit),
+                                    _step("assert_not_text", f"No '{rejected}' message after filling every field",
+                                          value=rejected)],
+                             requires_auth=auth, source=src, target_url=p["route"], confidence=0.8,
+                             expected_result=f"With every field filled in, the page does not say '{rejected}'.",
+                             risk="Visitors who filled in everything cannot continue (a field loses or overwrites its value).")
                 # Required fields empty
                 if required and submit:
                     first = required[0]

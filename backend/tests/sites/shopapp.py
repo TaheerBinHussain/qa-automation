@@ -21,7 +21,8 @@ from tests.sites.kit import make_app
 
 SITE = "Shopapp"
 USER, PASSWORD = "standard_user", "Fixture-S3cret!pw"
-APP_ROUTES = ["/inventory.html", "/cart.html", "/checkout-step-one.html", "/checkout-step-two.html", "/checkout-complete.html"]
+APP_ROUTES = ["/inventory.html", "/cart.html", "/checkout-step-one.html", "/checkout-step-two.html", "/checkout-complete.html",
+              "/address.html"]
 app = make_app(SITE)
 CDN = {"base": ""}
 
@@ -51,7 +52,7 @@ const views = {
     <label for="password">Password</label><input id="password" name="password" type="password">
     <p id="err" role="alert"></p><button type="submit" id="login-button">Login</button></form>`,
   '/inventory.html': () => `<h1>Products</h1><p id="badge">${cart().length ? 'Cart, ' + cart().length + ' items' : 'Cart, empty'}</p>
-    <button type="button" id="reset">Reset App State</button><ul>${['Backpack', 'Bike Light', 'Onesie'].map((n, i) =>
+    <button type="button" id="reset">Reset App State</button> <button type="button" id="edit-address">Edit address</button><ul>${['Backpack', 'Bike Light', 'Onesie'].map((n, i) =>
     `<li><span>${n}</span> <button type="button" data-item="${i}" class="add">Add to cart</button></li>`).join('')}</ul>`,
   '/cart.html': () => `<h1>Your cart</h1><p>${cart().length} item(s)</p>
     <button type="button" id="continue-shopping">Continue shopping</button> <button type="button" id="checkout">Checkout</button>`,
@@ -63,6 +64,10 @@ const views = {
   '/checkout-step-two.html': () => `<h1>Overview</h1><p>Payment: test card. Total: $29.99</p>
     <button type="button" id="cancel">Cancel</button> <button type="button" id="finish">Finish</button>`,
   '/checkout-complete.html': () => `<h1>Thank you for your order</h1><button type="button" id="back-home">Back home</button>`,
+  // Planted (like saucedemo problem_user): typing in Street overwrites City, so a filled-in form says "Street is required".
+  '/address.html': () => `<h1>Delivery address</h1><form id="addr"><label for="city">City</label><input id="city" name="city">
+    <label for="street">Street</label><input id="street" name="street"><p id="addr-err" role="alert"></p>
+    <input type="submit" id="save-address" value="Save address"></form>`,
 };
 if (path !== '/' && !authed) {
   location.replace('/');
@@ -88,6 +93,13 @@ if (path !== '/' && !authed) {
   on('cancel', () => go('/inventory.html'));
   on('finish', () => go('/checkout-complete.html'));
   on('back-home', () => go('/inventory.html'));
+  on('edit-address', () => go('/address.html'));
+  const street = document.getElementById('street');
+  if (street) street.oninput = () => { document.getElementById('city').value = street.value; street.value = ''; };
+  const addr = document.getElementById('addr');
+  if (addr) addr.onsubmit = (e) => { e.preventDefault();
+    if (!street.value) { document.getElementById('addr-err').textContent = 'Error: Street is required'; return; }
+    go('/inventory.html'); };
 }
 </script></body></html>"""
 
@@ -155,7 +167,8 @@ def RUN(base: str) -> dict:
             "has_credentials": True}
 
 
-EXPECT = Expect(defects=[Planted("http", "rendered"), Planted("a11y", "label", "/checkout-step-one.html")],
+EXPECT = Expect(defects=[Planted("http", "rendered"), Planted("a11y", "label", "/checkout-step-one.html"),
+                         Planted("text", "not rejected as incomplete", "/address.html")],
                 verdicts=("ready", "caution", "blocked"))
 
 
@@ -179,7 +192,7 @@ def extra_checks(run) -> list[str]:
     empty = [r for r in run.rows if r["title"].startswith("Empty submission") and "checkout-step-one" in r["title"]]
     if not empty or empty[0]["bucket"] != "passed":
         problems.append(f"the empty-submission test should pass: {[(r['title'], r['bucket']) for r in empty]}")
-    blank = [r for r in run.rows if r["title"].startswith("Spaces-only values")]
+    blank = [r for r in run.rows if r["title"].startswith("Spaces-only values") and "checkout-step-one" in r["title"]]
     if not blank or blank[0]["bucket"] != "needs_review":  # the site accepts spaces; inferred rule, so a person decides
         problems.append(f"the spaces-only test should end as needs review: {[(r['title'], r['bucket']) for r in blank]}")
 

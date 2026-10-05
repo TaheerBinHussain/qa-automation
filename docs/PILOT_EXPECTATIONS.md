@@ -251,6 +251,7 @@ Predicted from the documentation above; the scorecards check each one.
 | 44 | Pilot 3 saucedemo run 2 | **Every test ran signed out**: a session the site had ended after 10 minutes was reused from the platform's 30-minute cache | a cached session is reused only if none of its cookies has expired, and is never cached past its earliest cookie | fixed |
 | 45 | Pilot 3 saucedemo run 2 | The stored session's origin and cookie metadata were registered as secrets: the site's address became "[REDACTED]" in every result and the report counted 0 of 9 pages tested | only cookie and storage values are secrets | fixed |
 | 46 | Pilot 3 saucedemo run 2 | Buttons named like submits ("Continue Shopping", "Checkout") used up the production form-submission limit (5) although discovery saw them change nothing | controls discovery clicked without any data-changing request are not submissions | fixed |
+| 47 | Pilot 3 saucedemo problem_user run 1 | Missed "typing in Last Name changes First Name": discovery filled in every field, the page still said "Last Name is required", and nothing recorded it; the only full-submit test checked "no errors" and passed | discovery records the message a completely filled-in form still shows; a test then checks a filled-in form is not rejected as incomplete | fixed |
 
 ## Scorecards
 
