@@ -241,6 +241,16 @@ Predicted from the documentation above; the scorecards check each one.
 | 34 | Pilot 2 saucedemo RUN-34 | **Signed-in pages marked public again**: the signed-out browser check stopped at the crawl's time budget, after the HTTP check had already cleared them; their tests would run signed out | the HTTP check can only add "needs login"; the browser check always finishes (bounded by count); unchecked pages keep "needs login" | fixed |
 | 35 | Pilot 2 saucedemo RUN-34 | **False High defect** "Reset App State empties the cart": discovery's own "Add to cart" click left the cart full for the next exploration path | each exploration path starts from the page's storage as it was on arrival | fixed |
 | 36 | Pilot 2 saucedemo RUN-34 | Load-time "defects" (12.8 s DOM ready) measured the test machine's connection (~10 KB/s), not the site | the audit measures the download speed of the page's larger files; below 200 KB/s timings are not judged (weight and request count still are) and the report says so | fixed |
+| 37 | Pilot 2 saucedemo (re-run) | A transient DNS failure was reported as "outside the target allowlist" and refused the run; it also held generated tests as out of scope | DNS lookups retried; refusals say why (DNS, address range or allowlist) | fixed |
+| 38 | Pilot 2 saucedemo (re-run) | Approval used the scope verdict stored at validation time, so a test held during a DNS failure stayed blocked | approval re-checks scope at the moment of approval | fixed |
+| 39 | Pilot 2 (2026-10-04) | **Data loss**: pytest started from the project root imported the app before the tests' settings, fell back to the real database and the integration fixture dropped it | no default DATABASE_URL; pytest refuses to run outside backend/; tests use a role with no access to the real database; a backup before every test run; daily backups | fixed |
+| 40 | Pilot 3 saucedemo run 1 | Every form on a checkout page counted as a payment: step 1 (name, postcode) was skipped as "would complete a purchase", hiding its validation defects; "Finish", the real purchase, was not recognised | a checkout form pays only with card fields, a pay-style submit or a payment frame; final actions on a checkout page (Finish, Place order, Pay…) are purchases | fixed |
+| 41 | Pilot 3 saucedemo run 1 | Purchase skips were listed as "5 other tests" under Not tested | named "purchases or payments (never on production)" | fixed |
+| 42 | Pilot 3 saucedemo run 1 | Script validation ("Error: First Name is required") was never observed, so no test checked empty or spaces-only input | discovery submits a form empty (data-changing requests blocked) and records the message; tests for the empty form and for spaces-only values (inferred: a failure is "needs review") | fixed |
+| 43 | Pilot 3 fixture (shopapp) | A "Continue opens step 2" test reached by completing a form only clicked Continue on the empty form: a false defect | such navigation tests fill the form first | fixed |
+| 44 | Pilot 3 saucedemo run 2 | **Every test ran signed out**: a session the site had ended after 10 minutes was reused from the platform's 30-minute cache | a cached session is reused only if none of its cookies has expired, and is never cached past its earliest cookie | fixed |
+| 45 | Pilot 3 saucedemo run 2 | The stored session's origin and cookie metadata were registered as secrets: the site's address became "[REDACTED]" in every result and the report counted 0 of 9 pages tested | only cookie and storage values are secrets | fixed |
+| 46 | Pilot 3 saucedemo run 2 | Buttons named like submits ("Continue Shopping", "Checkout") used up the production form-submission limit (5) although discovery saw them change nothing | controls discovery clicked without any data-changing request are not submissions | fixed |
 
 ## Scorecards
 
@@ -293,3 +303,12 @@ Predicted from the documentation above; the scorecards check each one.
   fallback font. Error reporting is a third-party data request and stays blocked.
 - Site changed: nothing (no logins during the run, no forms submitted).
 - Time: discovery 2 runs (user re-ran after allowing hosts), run 2.1 min. AI: 7 calls, ~65k tokens, $0.0142.
+
+### saucedemo standard_user – Pilot 3 (2026-10-05), 2 runs used
+- Run 1 (RUN-2026-000001): no false defects, no test issues, nothing to review. Real: missing security headers, no
+  visible keyboard focus on the login page, low contrast on one page, no `<h1>`. Cart and every checkout step discovered;
+  signed-in pages correctly marked. Checkout step-1 validation skipped as a "purchase" (bug 40).
+- Run 2 (RUN-2026-000002): every test ran signed out (bug 44) and addresses were redacted (bug 45); 21 test issues.
+- Unresolved: "an order can be completed with an empty cart" needs the final purchase step, which safe mode never runs
+  on production (by design: listed under Not tested). Spaces-only names: the test now exists (bug 42) but was not run
+  (bug 46); bugs 40–46 are verified by the fixture suite, not yet on the live site.

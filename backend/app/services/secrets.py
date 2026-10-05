@@ -22,9 +22,16 @@ from app.core.redaction import secret_registry
 from app.models import Secret
 
 
+# Parts of a browser session that describe where a cookie lives, not what it holds. Treated as secrets they scrubbed
+# the site's own address from every result ("[REDACTED]/", Pilot 3 saucedemo).
+_NOT_SECRET_KEYS = {"name", "domain", "path", "origin", "sameSite", "expires", "httpOnly", "secure", "url"}
+
+
 def _register_values(value: Any) -> None:
     if isinstance(value, dict):
-        for v in value.values():
+        for k, v in value.items():
+            if k in _NOT_SECRET_KEYS and not isinstance(v, (dict, list)):
+                continue
             _register_values(v)
     elif isinstance(value, list):
         for v in value:

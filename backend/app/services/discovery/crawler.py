@@ -917,6 +917,26 @@ class Crawler:
                 continue
             if len(states) >= 2:
                 break
+            # First empty: what does the page say when nothing is filled in? Script validation ("Error: First Name is
+            # required") is invisible to the browser's own constraint check; tests can then expect that message.
+            if not f.get("empty_submit"):
+                await self._pace()
+                await page.goto("about:blank")
+                await page.goto(url, wait_until="domcontentloaded", timeout=self.cfg.page_timeout_ms)
+                await wait_for_stable(page)
+                await handle_overlays(page, self.overlay_policy)
+                self._guard_on, self._guard_trigger = True, (f.get("submit_name") or "form")[:80]
+                mutations_before = self._mutations_seen
+                try:
+                    await page.locator(submit["css"]).first.click(timeout=3000)
+                    await page.wait_for_timeout(800)
+                    error = await page.evaluate(_SHOWN_ERROR_JS)
+                    f["empty_submit"] = {"error": (error or "")[:200], "navigated": normalize_url(page.url) != normalize_url(url),
+                                         "blocked_request": self._mutations_seen > mutations_before}
+                except Exception:
+                    pass
+                finally:
+                    self._guard_on = False
             await self._pace()
             await page.goto("about:blank")
             await page.goto(url, wait_until="domcontentloaded", timeout=self.cfg.page_timeout_ms)
@@ -1184,6 +1204,14 @@ class Crawler:
         return states
 
 
+# A visible validation or error message after a submit (page-level), or the browser's own message on a field.
+_SHOWN_ERROR_JS = """() => {
+  const inv = Array.from(document.querySelectorAll('input,textarea,select')).find(e => e.validationMessage);
+  if (inv) return inv.validationMessage;
+  const sel = '[role=alert], .error, .errors, .invalid-feedback, .field-error, [aria-live=assertive], .alert-danger, [data-test=error]';
+  return Array.from(document.querySelectorAll(sel)).filter(e => e.offsetParent !== null)
+    .map(e => (e.innerText || '').trim()).filter(Boolean).join(' | ').slice(0, 200);
+}"""
 _STORAGE_JS = "() => ({local: Object.assign({}, localStorage), session: Object.assign({}, sessionStorage)})"
 _RESTORE_JS = """(s) => { localStorage.clear(); sessionStorage.clear();
   for (const [k, v] of Object.entries(s.local || {})) localStorage.setItem(k, v);

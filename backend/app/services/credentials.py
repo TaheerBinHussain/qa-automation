@@ -66,6 +66,12 @@ def saved_session_problem(state: dict | None, now: datetime | None = None) -> st
     return ""
 
 
+def session_cookie_expired(state: dict | None, now: datetime | None = None) -> bool:
+    """A cached session one of whose cookies has already expired (or will within a minute): sign in again."""
+    now = now or datetime.now(timezone.utc)
+    return any(0 < (c.get("expires") or -1) < now.timestamp() + 60 for c in (state or {}).get("cookies") or [])
+
+
 async def _check_saved_session(state: dict, check_url: str, scope: Scope) -> str:
     """Open a signed-in-only page with the saved session: a login form there means it no longer works."""
     from playwright.async_api import async_playwright
@@ -104,7 +110,10 @@ def get_session_state(db: Session, cred: Credential, auth: AuthConfig, scope: Sc
                             .order_by(AuthSession.created_at.desc())).first()
         if cached:
             try:
-                return secret_store.get(db, cached.secret_ref).get("storage_state"), "Reused cached session"
+                state = secret_store.get(db, cached.secret_ref).get("storage_state")
+                # The site may end a session long before the platform's cache does (saucedemo: 10 minutes).
+                if not session_cookie_expired(state, now):
+                    return state, "Reused cached session"
             except KeyError:
                 pass
     state, msg = asyncio.run(_login_storage_state(auth, scope))
@@ -113,7 +122,11 @@ def get_session_state(db: Session, cred: Credential, auth: AuthConfig, scope: Sc
     if state:
         project = db.get(Project, cred.project_id)
         ttl = timedelta(minutes=settings.auth_session_ttl_minutes)
+        expires = now + ttl
+        soonest = [c["expires"] for c in (state.get("cookies") or []) if (c.get("expires") or -1) > 0]
+        if soonest:  # never cached past the moment the site itself ends the session
+            expires = min(expires, datetime.fromtimestamp(min(soonest), timezone.utc) - timedelta(seconds=60))
         ref = secret_store.put(db, project.org_id, {"storage_state": state}, ttl=ttl)
-        db.add(AuthSession(credential_id=cred.id, environment_id=environment_id, secret_ref=ref, expires_at=now + ttl))
+        db.add(AuthSession(credential_id=cred.id, environment_id=environment_id, secret_ref=ref, expires_at=expires))
     db.flush()
     return state, msg

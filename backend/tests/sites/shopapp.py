@@ -172,6 +172,17 @@ def extra_checks(run) -> list[str]:
                  if r["bucket"] == "test_issue"]
     from urllib.parse import urlparse
 
+    step1 = next((p for p in run.app_map["pages"] if p["route"] == "/checkout-step-one.html"), {})
+    seen = [(f.get("empty_submit") or {}).get("error", "") for f in step1.get("forms", [])]
+    if not any("First name is required" in e for e in seen):
+        problems.append(f"discovery did not record the message an empty checkout form shows: {seen}")
+    empty = [r for r in run.rows if r["title"].startswith("Empty submission") and "checkout-step-one" in r["title"]]
+    if not empty or empty[0]["bucket"] != "passed":
+        problems.append(f"the empty-submission test should pass: {[(r['title'], r['bucket']) for r in empty]}")
+    blank = [r for r in run.rows if r["title"].startswith("Spaces-only values")]
+    if not blank or blank[0]["bucket"] != "needs_review":  # the site accepts spaces; inferred rule, so a person decides
+        problems.append(f"the spaces-only test should end as needs review: {[(r['title'], r['bucket']) for r in blank]}")
+
     # A test for an app page that ends on the login screen ran signed out (RUN-2026-000031).
     problems += [f"{r['test_id']} ran signed out (ended on {urlparse(r['url']).path}): {r['title']}" for r in run.rows
                  if r.get("target_url") in APP_ROUTES and r.get("url") and urlparse(r["url"]).path == "/"

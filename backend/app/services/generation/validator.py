@@ -219,6 +219,8 @@ def build_index(app_map: dict) -> MapIndex:
         texts += [p.get("visible_text", ""), p.get("title", ""), p.get("meta_description", "")]
         texts += [h.get("text", "") for h in p.get("headings", [])]
         texts += list(p.get("observed_error_texts", []))
+        # What the page said when discovery submitted a form empty (script validation).
+        texts += [(f.get("empty_submit") or {}).get("error", "") for f in p.get("forms", [])]
         for f in p.get("forms", []):
             for v in f.get("validation_observed", []):
                 texts += [pr.get("message", "") for pr in v.get("probes", [])]

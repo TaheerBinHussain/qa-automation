@@ -106,3 +106,68 @@ def test_xss_probe_runs_in_html_insertion_contexts():
 
     assert "onerror=window.__qa_xss=1" in XSS_PROBE and "<script>" in XSS_PROBE
     assert PROBE in classify_test([step("fill", value=XSS_PROBE)])
+
+
+def test_a_checkout_details_step_is_data_creation_and_the_final_step_is_a_purchase():
+    """Pilot 3 saucedemo: step 1 (name, postcode, "Continue") was skipped as a purchase, hiding its validation defects;
+    "Finish" on the overview, the real purchase, was not recognised at all."""
+    from app.services.execution.safety import CREATES_DATA, PAYMENT, classify_test, element_facts
+
+    def el(k, t, name, **kw):
+        return {"element_key": k, "element_type": t, "accessible_name": name, "text": name, "field_name": name.lower(),
+                **kw}
+    m = {"pages": [
+        {"route": "/checkout-step-one.html", "page_kinds": ["checkout"], "frames": [],
+         "elements": [el("E1", "input", "First Name"), el("E2", "input", "Zip"), el("E3", "button", "Continue")],
+         "forms": [{"form_key": "F1", "fields": ["E1", "E2"], "submit_element_key": "E3", "submit_name": "Continue",
+                    "purpose": "other"}]},
+        {"route": "/checkout-step-two.html", "page_kinds": ["checkout"], "frames": [],
+         "elements": [el("E4", "button", "Finish"), el("E5", "button", "Cancel")], "forms": []},
+        {"route": "/pay", "page_kinds": ["checkout"], "frames": [],
+         "elements": [el("E6", "input", "Card number", field_name="cardnumber"), el("E7", "button", "Place order")],
+         "forms": [{"form_key": "F2", "fields": ["E6"], "submit_element_key": "E7", "submit_name": "Place order"}]}]}
+    facts = element_facts(m)
+
+    def run(*steps):
+        return classify_test([{"action": "goto", "value": "/x"}, *steps], facts=facts)
+    details = run({"action": "fill", "value": "Quinn", "locator": {"element_ref": "E1"}},
+                  {"action": "click", "locator": {"element_ref": "E3"}})
+    assert PAYMENT not in details and CREATES_DATA in details
+    assert PAYMENT not in run({"action": "click", "locator": {"element_ref": "E3"}})  # empty submit: a validation check
+    assert PAYMENT in run({"action": "click", "locator": {"element_ref": "E4"}})  # Finish
+    assert PAYMENT not in run({"action": "click", "locator": {"element_ref": "E5"}})  # Cancel
+    assert PAYMENT in run({"action": "click", "locator": {"element_ref": "E7"}})  # card form
+
+
+def test_explored_buttons_that_change_nothing_are_not_form_submissions():
+    """Pilot 3 saucedemo: 'Continue Shopping' and 'Checkout' used up the 5-submission limit on production."""
+    from app.services.execution.safety import SUBMITS_FORM, classify_test, element_facts
+
+    m = {"pages": [{"route": "/cart.html", "page_kinds": ["cart"], "frames": [], "forms": [],
+                    "elements": [{"element_key": "E1", "element_type": "button", "accessible_name": "Checkout",
+                                  "text": "Checkout"}],
+                    "states": [{"effect": "navigation", "trigger_path": ["E1"], "navigates_to": "/checkout-step-one.html"}]}]}
+    facts = element_facts(m)
+    click = [{"action": "goto", "value": "/cart.html"}, {"action": "click", "description": "Click 'Checkout'",
+                                                         "locator": {"element_ref": "E1"}}]
+    assert SUBMITS_FORM not in classify_test(click, facts=facts)
+    assert SUBMITS_FORM in classify_test(click, facts={})  # unknown to discovery: the name still decides
+
+
+def test_a_cached_session_with_an_expired_cookie_is_not_reused_and_its_metadata_is_not_secret():
+    """Pilot 3 saucedemo run 2: a 10-minute site session was reused from a 30-minute cache (every test signed out), and
+    its origin 'https://...' was registered as a secret, scrubbing the site's address from every result."""
+    import time
+
+    from app.core.redaction import redact_text
+    from app.services.credentials import session_cookie_expired
+    from app.services.secrets import _register_values
+
+    old = {"cookies": [{"name": "session-username", "value": "standard_user-XYZ123", "domain": "www.shop.test",
+                        "path": "/", "expires": time.time() - 5}], "origins": [{"origin": "https://www.shop.test",
+                                                                                "localStorage": []}]}
+    assert session_cookie_expired(old)
+    assert not session_cookie_expired({"cookies": [{"name": "s", "value": "v", "expires": time.time() + 3600}]})
+    _register_values({"storage_state": old})
+    out = redact_text("Opened https://www.shop.test/inventory.html with cookie standard_user-XYZ123")
+    assert "https://www.shop.test/inventory.html" in out and "standard_user-XYZ123" not in out

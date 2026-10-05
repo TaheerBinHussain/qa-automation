@@ -299,6 +299,30 @@ class _Builder:
                              requires_auth=auth, source=src, target_url=p["route"],
                              expected_result=f"The form is not submitted and '{_name(first)}' shows a required-field message.",
                              risk="Incomplete data can be submitted.", confidence=0.85)
+                elif submit and (form.get("empty_submit") or {}).get("error") and not form["empty_submit"].get("navigated"):
+                    # Discovery submitted the form empty and the page answered with a message (script validation).
+                    msg = form["empty_submit"]["error"].split(" | ")[0][:120]
+                    texts = [f for f in fields if f["element_type"] in ("input", "textarea")
+                             and f.get("input_type") not in ("checkbox", "radio", "file", "hidden", "number")]
+                    self.add(title=f"Empty submission of {label} on {p['route']} shows '{msg}'", category="validation",
+                             priority="P1", steps=[_step("goto", f"Open {p['route']}", value=p["route"]),
+                                                   _step("click", "Submit with all fields empty", submit),
+                                                   _step("assert_text", f"The page says '{msg}'", value=msg)],
+                             requires_auth=auth, source=src, target_url=p["route"], confidence=0.85,
+                             expected_result=f"The form is not submitted and the page says '{msg}' (observed during discovery).",
+                             risk="Incomplete data accepted.")
+                    if texts:
+                        blank = _step("assert_text", f"The page says '{msg}', as for an empty form", value=msg)
+                        blank["soft"] = True  # inferred: spaces were never tried during discovery
+                        self.add(title=f"Spaces-only values in {label} on {p['route']} are rejected like empty ones",
+                                 category="validation", priority="P2",
+                                 steps=[_step("goto", f"Open {p['route']}", value=p["route"])] +
+                                       [_step("fill", f"Type only spaces in '{_name(f)}'", f, value="   ") for f in texts] +
+                                       [_step("click", "Submit", submit), blank],
+                                 requires_auth=auth, source=src, target_url=p["route"], confidence=0.6,
+                                 inferred_items=["A value of only spaces is treated like an empty one (common rule; not observed)"],
+                                 expected_result=f"Values made of spaces are rejected with '{msg}', like an empty form.",
+                                 risk="Records with blank names or addresses are accepted.")
                 elif submit and form.get("novalidate"):
                     self.add(title=f"Empty submission of {label} on {p['route']} shows an error", category="validation", priority="P1",
                              steps=[_step("goto", f"Open {p['route']}", value=p["route"])] +
@@ -796,6 +820,14 @@ class _Builder:
                              expected_result=f"The #{st['scrolled_to']} section is brought into view.", risk="Call-to-action does nothing.")
                 elif effect == "navigation" and st.get("navigates_to"):
                     title = f"'{where}' opens {st['navigates_to']}"
+                    form = next((f for f in p.get("forms", []) if st.get("via_form") and f.get("form_key") == st["via_form"]), None)
+                    if form is not None:
+                        # Discovery got there by completing the form: so must the test, or the page just shows its
+                        # "required" message and stays (a false "does not open").
+                        fills = [x for k in form.get("fields", []) if k in by_key for x in self._fill_valid(by_key[k])]
+                        last_click = max(i for i, x in enumerate(steps) if x["action"] in ("click", "dblclick"))
+                        steps[last_click:last_click] = fills
+                        title = f"Completing '{where}' opens {st['navigates_to']}"
                     steps.append(_step("assert_url", f"URL contains {st['navigates_to']}", value=st["navigates_to"].split("?")[0]))
                     self.add(title=title, category="navigation", priority="P2", steps=steps, requires_auth=auth, source=src,
                              target_url=p["route"], confidence=0.85, tags=["interaction"],

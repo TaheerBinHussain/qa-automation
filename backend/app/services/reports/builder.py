@@ -647,7 +647,9 @@ def not_tested(areas: list[dict], run, rows: list[dict], pages_discovered: int, 
         kinds = {"login": ("login attempt", "login attempts"), "security": ("security probe", "security probes"),
                  "this test would create data": ("data-creating test", "data-creating tests"),
                  "configure a test email": ("test needing a test email address", "tests needing a test email address"),
-                 "form submission limit": ("form submission over the limit", "form submissions over the limit")}
+                 "form submission limit": ("form submission over the limit", "form submissions over the limit"),
+                 "purchase or payment": ("purchase or payment (never on production)", "purchases or payments (never on production)"),
+                 "destructive": ("destructive test", "destructive tests")}
         parts = []
         for reason in (safety.get("skipped_tests") or {}).values():
             label = next((v for k, v in kinds.items() if k in reason), ("other test", "other tests"))

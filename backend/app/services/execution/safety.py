@@ -50,6 +50,11 @@ _PAY_WORDS = re.compile(r"\b(pay|pay now|place order|complete (order|purchase)|c
                         r"bezahlen|zahlungspflichtig bestellen|payer|pagar|pagare|betalen|zapłać|öde)\b|ادفع|支付|購入", re.I)
 
 
+# The step that completes an order on a checkout page, whatever its form.
+_FINAL_WORDS = re.compile(r"\b(finish|complete|confirm|place|submit) ?(my |your |the )?(order|purchase|payment)?\b|"
+                          + _PAY_WORDS.pattern, re.I)
+
+
 def element_facts(app_map: dict | None) -> dict[str, dict]:
     """element_key -> what discovery knows about it: its form (method, purpose, payment fields), whether it is the form's
     submit control, and whether clicking it tried to change data."""
@@ -57,14 +62,21 @@ def element_facts(app_map: dict | None) -> dict[str, dict]:
     for p in (app_map or {}).get("pages", []):
         by_key = {e["element_key"]: e for e in p.get("elements", [])}
         payment_page = bool({"checkout", "payment"} & set(p.get("page_kinds", [])))
+        pay_frame = any(_PAYMENT_HOST.search(fr.get("src") or "") for fr in p.get("frames", []))
+        explored = {k for st in p.get("states", []) or [] if st.get("effect") in ("navigation", "reveal", "update", "filter", "scroll")
+                    for k in (st.get("trigger_path") or [])[-1:]}
         for f in p.get("forms", []):
             fields = [by_key[k] for k in f.get("fields", []) if k in by_key]
             has_payment = any(_PAYMENT_FIELD.search(" ".join(str(e.get(x) or "") for x in
                                                              ("field_name", "label", "placeholder", "css", "autocomplete")))
                               for e in fields)
+            # A checkout step that asks for a name or an address pays nothing; a form pays when it has card fields, a
+            # pay-style submit ("Place order") or sits next to a payment provider's frame (saucedemo step 1 was
+            # skipped as a "purchase", hiding its validation defects).
+            pays = has_payment or (payment_page and (bool(_FINAL_WORDS.search(f.get("submit_name") or "")) or pay_frame))
             # A form without a method attribute is usually sent by a script (often POST): unknown, not read-only.
             info = {"form": f["form_key"], "method": (f.get("method") or "unknown").lower(), "purpose": f.get("purpose", ""),
-                    "payment": has_payment or (payment_page and f.get("purpose") not in ("search", "newsletter"))}
+                    "payment": pays}
             for e in fields:
                 facts[e["element_key"]] = {**info, "submit": False, "payment_field": bool(_PAYMENT_FIELD.search(
                     " ".join(str(e.get(x) or "") for x in ("field_name", "label", "placeholder", "css"))))}
@@ -73,6 +85,12 @@ def element_facts(app_map: dict | None) -> dict[str, dict]:
         for e in p.get("elements", []):
             if e.get("changes_data"):
                 facts.setdefault(e["element_key"], {})["changes_data"] = True
+            if e.get("element_key") in explored and not e.get("form_key") and not e.get("changes_data"):
+                # Discovery clicked it (with every data-changing request blocked) and nothing tried to change data.
+                facts.setdefault(e["element_key"], {})["explored_safe"] = True
+            if payment_page and e.get("element_type") in ("button", "link") and _FINAL_WORDS.search(
+                    " ".join(str(e.get(x) or "") for x in ("accessible_name", "text"))):
+                facts.setdefault(e["element_key"], {})["payment"] = True  # "Finish" on a checkout overview
     return facts
 
 
@@ -154,6 +172,8 @@ def classify_test(steps: list[dict], *, category: str = "", tags: list[str] | No
                 (action == "press" and (value or "Enter").lower() == "enter")
             if submits and el.get("method", "unknown") == "get" or el.get("purpose") in ("search", "filter"):
                 submits = False  # a GET form (search, filters) reads, it does not change anything
+        elif el.get("explored_safe") and action in ("click", "dblclick"):
+            submits = False  # its name sounds like "Continue" or "Checkout", but discovery saw it change nothing
         else:
             submits = (action in ("click", "dblclick") and not is_link and _SUBMIT.search(target)
                        and not _SEARCH.search(target) and not _ADD_TO_CART.search(target)) or \
