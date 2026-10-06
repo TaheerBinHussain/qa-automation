@@ -35,6 +35,11 @@ def make_app(title: str) -> FastAPI:
         resp.headers["X-Frame-Options"] = "SAMEORIGIN"
         return resp
 
+    @app.get("/cdn-cgi/challenge-platform/scripts/jsd/main.js")
+    def cloudflare_passive():
+        # Cloudflare adds this bot-management script to ordinary pages; it is not a challenge (Pilot 3: Toolshop).
+        return Response("window.__cf_passive = true;", media_type="application/javascript")
+
     @app.get("/robots.txt", response_class=PlainTextResponse)
     def robots():
         return "User-agent: *\nAllow: /\n"
@@ -78,7 +83,8 @@ def page(request: Request, title: str, body: str, *, nav: list[tuple[str, str]],
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{html.escape(title)} | {html.escape(site)}</title>
 <meta name="description" content="{html.escape(description or (title + ' - ' + site + ' fixture page for automated QA tests.'))}">
-<link rel="icon" href="/favicon.ico"><style>{CSS}</style>{extra_head}</head>
+<link rel="icon" href="/favicon.ico"><style>{CSS}</style>{extra_head}
+<script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js" async></script></head>
 <body><a class="skip" href="#main">Skip to content</a>
 <header><nav aria-label="Main">{links}</nav></header>
 <main id="main">{heading}{body}</main>

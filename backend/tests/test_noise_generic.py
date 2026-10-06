@@ -154,3 +154,14 @@ def test_one_slow_load_does_not_become_a_finding():
     assert ok and d["metrics"]["lcp_ms"] == 2200 and d["metrics"]["timing_samples"]["lcp_ms"] == [2100, 3900, 2200]
     ok, msg, d = asyncio.run(audit_performance(FakePage([3100, 3900, 3200]), None))
     assert not ok and d["metrics"]["lcp_ms"] == 3200  # consistently slow is still a finding
+
+
+def test_a_form_test_that_failed_before_acting_may_be_retried():
+    from app.services.execution.playwright_adapter import failed_before_acting
+
+    t = SimpleNamespace(steps=[{"action": "goto", "value": "/form"}, {"action": "fill", "value": "x"},
+                               {"action": "click"}, {"action": "assert_text", "value": "ok"}])
+    assert failed_before_acting(t, {"failed_step_index": 1})  # the page never loaded: nothing was sent
+    assert failed_before_acting(t, {"failed_step_index": 2})
+    assert not failed_before_acting(t, {"failed_step_index": 4})  # after the submit: never resend
+    assert not failed_before_acting(t, {})

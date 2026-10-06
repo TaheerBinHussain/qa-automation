@@ -79,6 +79,7 @@ class DiscoveryConfig:
     max_interactions: int = 24  # safe clicks per page to reveal dynamic UI (menus, modals, carts, tabs)
     origin_rules: dict = field(default_factory=dict)  # project.settings["origin_rules"], see execution/origin.py
     allow_static_assets: bool = True  # fonts, styles, scripts, images from other hosts (see Scope.allow_static_assets)
+    allow_site_family: bool = True  # the page's requests to its own sister hosts (see Scope.allow_site_family)
     # Pause before every page load and exploration reload (production targets: see execution/safety.py).
     page_delay_ms: int = 0
     # Crawl control (crawlcontrol.py): visit a few pages per template, stop after the time budget, seed from sitemaps.
@@ -319,7 +320,8 @@ class Crawler:
                  screenshot_sink: ScreenshotSink | None = None) -> None:
         self.cfg = config
         self.scope = Scope(allowed_domains=config.allowed_domains, excluded_paths=config.excluded_paths,
-                           allow_private=config.allow_private, allow_static_assets=config.allow_static_assets)
+                           allow_private=config.allow_private, allow_static_assets=config.allow_static_assets,
+                           allow_site_family=config.allow_site_family)
         self.progress = progress
         self.cancelled = cancelled or (lambda: False)
         self.screenshot_sink = screenshot_sink

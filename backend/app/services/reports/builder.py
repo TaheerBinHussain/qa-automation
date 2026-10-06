@@ -559,8 +559,10 @@ def discovery_notes(app_map: dict) -> list[str]:
                    f"{', '.join(g['url'].split('://', 1)[-1].split('/', 1)[-1] or '/' for g in gone[:5])}.")
     assets = app_map.get("asset_hosts_auto_allowed") or []
     if assets:
-        out.append(f"Static files (fonts, styles, scripts, images) were loaded from {len(assets)} other host(s) the way a "
-                   f"visitor's browser loads them: {', '.join(a['host'] for a in assets[:5])}. Nothing else was sent to them.")
+        out.append(f"Files and data the pages requested came from {len(assets)} other host(s), the way a visitor's "
+                   f"browser loads them: {', '.join(a['host'] for a in assets[:5])}. Static files only from outside hosts; "
+                   "the site's own sister hosts (same registered domain) also answered the pages' data requests. "
+                   "No page on those hosts was visited.")
     held = [h for h in app_map.get("blocked_hosts") or [] if h.get("recommendation") == "allow"]
     if held:
         out.append(f"The platform blocked {len(held)} host(s) the site loads files from ({', '.join(h['host'] for h in held[:5])}); "

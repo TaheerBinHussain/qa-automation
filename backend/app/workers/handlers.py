@@ -98,7 +98,8 @@ class _Throttled:
 def scope_for(target: Target, env: Environment | None, project_settings: dict | None = None) -> Scope:
     return Scope(allowed_domains=list(target.allowed_domains or []), excluded_paths=list(target.excluded_paths or []),
                  allow_private=settings.allow_private_network_targets,
-                 allow_static_assets=bool((project_settings or {}).get("auto_allow_asset_hosts", True)))
+                 allow_static_assets=bool((project_settings or {}).get("auto_allow_asset_hosts", True)),
+                 allow_site_family=bool((project_settings or {}).get("auto_allow_site_hosts", True)))
 
 
 def _require_authorization(target: Target) -> None:
@@ -150,6 +151,7 @@ def handle_discovery(db: Session, job: Job) -> dict:
         auth=auth, allow_private=settings.allow_private_network_targets,
         origin_rules=(project.settings or {}).get("origin_rules") or {},
         allow_static_assets=bool((project.settings or {}).get("auto_allow_asset_hosts", True)),
+        allow_site_family=bool((project.settings or {}).get("auto_allow_site_hosts", True)),
         overlays=(project.settings or {}).get("overlays") or {},
         samples_per_template=int((project.settings or {}).get("samples_per_template", 3)),
         max_seconds=int((project.settings or {}).get("discovery_max_seconds", 900)),

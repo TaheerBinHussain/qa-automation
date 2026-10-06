@@ -127,6 +127,9 @@ class Scope:
     # visitor's browser fetches them: GET only, never tracking hosts, never private addresses. Navigation and data
     # requests (fetch/XHR/forms) to hosts outside the allowlist stay blocked. Project setting auto_allow_asset_hosts.
     allow_static_assets: bool = True
+    # Requests the page itself makes (fetch/XHR, scripts...) to other hosts of the same registered domain as the target
+    # (shop.example.com -> api.example.com): the site's own backend. Never page visits. Setting auto_allow_site_hosts.
+    allow_site_family: bool = True
     auto_allowed: dict[str, int] = field(default_factory=dict)
     _resolved_ok: set[str] = field(default_factory=set)
 
@@ -151,10 +154,19 @@ class Scope:
         """A browser request: in scope, or a static asset the page needs from another host (see allow_static_assets)."""
         if self.is_url_allowed(url):
             return True
-        if not (self.allow_static_assets and method.upper() == "GET" and resource_type in ASSET_TYPES):
-            return False
         parsed = urlparse(url)
         host = normalize_host(parsed.hostname or "")
+        if self.allow_site_family and resource_type != "document" and host and self._same_site(host):
+            if host not in self._resolved_ok:
+                try:
+                    resolve_and_check(host, self.allow_private)
+                except ScopeViolation:
+                    return False
+                self._resolved_ok.add(host)
+            self.auto_allowed[host] = self.auto_allowed.get(host, 0) + 1
+            return True
+        if not (self.allow_static_assets and method.upper() == "GET" and resource_type in ASSET_TYPES):
+            return False
         if parsed.scheme not in ("http", "https") or not host or TRACKING_HOST.search(host):
             return False
         if host not in self._resolved_ok:
@@ -165,6 +177,13 @@ class Scope:
             self._resolved_ok.add(host)
         self.auto_allowed[host] = self.auto_allowed.get(host, 0) + 1
         return True
+
+    def _same_site(self, host: str) -> bool:
+        from app.services.execution.origin import registrable_domain
+
+        exact = [normalize_host(d) for d in self.allowed_domains if d and not any(ch in d for ch in "*?[")]
+        site = {registrable_domain(d) for d in exact}
+        return registrable_domain(host) in site and host not in exact
 
     def explain(self, url: str) -> str:
         """Why a URL is not allowed, in words: outside the allowlist, a blocked address, or a DNS failure."""

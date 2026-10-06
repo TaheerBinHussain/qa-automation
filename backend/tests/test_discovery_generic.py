@@ -329,3 +329,19 @@ def test_a_page_named_in_the_title_counts_by_its_kind_or_address_and_quoted_name
     rep = ValidationReport()
     _check_title_matches_steps({"title": "Navigate from home to the catalog"}, ["/"], idx, rep)
     assert rep.needs_review
+
+
+def test_pages_reach_their_own_sister_hosts_but_never_other_sites():
+    """Pilot 3 Toolshop: its pages load all data from api-with-bugs.<site>; with only the target host allowed they were
+    empty and the login (which posts to the API host) failed."""
+    from app.services.scope import Scope
+
+    s = Scope(allowed_domains=["with-bugs.example.com"], allow_private=True, allow_static_assets=False)
+    s._resolved_ok.update({"api-with-bugs.example.com"})
+    assert s.is_request_allowed("https://api-with-bugs.example.com/products", "fetch", "GET")
+    assert s.is_request_allowed("https://api-with-bugs.example.com/users/login", "xhr", "POST")
+    assert not s.is_request_allowed("https://api-with-bugs.example.com/", "document", "GET")  # never a page visit
+    assert not s.is_request_allowed("https://api.other.test/x", "fetch", "GET")
+    off = Scope(allowed_domains=["with-bugs.example.com"], allow_private=True, allow_site_family=False,
+                allow_static_assets=False)
+    assert not off.is_request_allowed("https://api-with-bugs.example.com/products", "fetch", "GET")

@@ -121,6 +121,7 @@ submissions create data → skipped in safe mode; invoices need orders.
 - Setup & scope → Edit scope → **Allowed domains**: `with-bugs.practicesoftwaretesting.com` **and**
   `api-with-bugs.practicesoftwaretesting.com` (the page loads all its data from the API host; without it every page
   would be empty). Max pages 40.
+- (Since bug 50 the API host no longer has to be added by hand: the pages' requests to it are allowed automatically.)
 - Credential: Login form, Username `customer@practicesoftwaretesting.com`, Password `welcome01`, Login page URL
   `https://with-bugs.practicesoftwaretesting.com/auth/login`, Success URL contains `/account`.
 
@@ -252,6 +253,9 @@ Predicted from the documentation above; the scorecards check each one.
 | 45 | Pilot 3 saucedemo run 2 | The stored session's origin and cookie metadata were registered as secrets: the site's address became "[REDACTED]" in every result and the report counted 0 of 9 pages tested | only cookie and storage values are secrets | fixed |
 | 46 | Pilot 3 saucedemo run 2 | Buttons named like submits ("Continue Shopping", "Checkout") used up the production form-submission limit (5) although discovery saw them change nothing | controls discovery clicked without any data-changing request are not submissions | fixed |
 | 47 | Pilot 3 saucedemo problem_user run 1 | Missed "typing in Last Name changes First Name": discovery filled in every field, the page still said "Last Name is required", and nothing recorded it; the only full-submit test checked "no errors" and passed | discovery records the message a completely filled-in form still shows; a test then checks a filled-in form is not rejected as incomplete | fixed |
+| 48 | Pilot 3 saucedemo problem_user run 2 | A form test that failed while opening the page (45 s timeout) was never retried, because tests that submit forms are "never retry" | such a test may be retried when it failed before its first click, key press or upload (nothing was sent) | fixed |
+| 49 | Pilot 3 Toolshop run 1 | **Whole site reported as blocked by bot protection**: Cloudflare's passive bot-management script (/cdn-cgi/challenge-platform/scripts/jsd/) on the normal page was read as a challenge | only real challenge tokens count, and vendor markup only on an interstitial page (few controls, little text) | fixed |
+| 50 | Pilot 3 Toolshop (before run 2) | The pages load all their data from a sister host (api-with-bugs.…); with only the target host allowed they would be empty and the login (posted to the API host) would fail: a dashboard user gets stuck | the pages' own requests to hosts of the same registered domain are allowed (never page visits), listed in the report; setting "Let pages reach the site's own sister hosts" | fixed |
 
 ## Scorecards
 
@@ -313,3 +317,11 @@ Predicted from the documentation above; the scorecards check each one.
 - Unresolved: "an order can be completed with an empty cart" needs the final purchase step, which safe mode never runs
   on production (by design: listed under Not tested). Spaces-only names: the test now exists (bug 42) but was not run
   (bug 46); bugs 40–46 are verified by the fixture suite, not yet on the live site.
+
+### saucedemo problem_user – Pilot 3 (2026-10-05), 2 runs used
+- Found: 3 of 6 products cannot be added to the cart (badge never shows the item); sorting does not change the order
+  (two tests); names made only of spaces accepted (needs review: inferred rule). Real generic findings as for
+  standard_user. No false defects in either run; one fair test issue (an AI logout test with the menu closed).
+- Missed in run 1: "typing in Last Name changes First Name" (bug 47, fixed). Run 2 generated the new test but its page
+  timed out and it was not retried (bug 48, fixed): **unresolved on the live site**, verified by the fixture.
+- Not detectable as expected: every product shows the same wrong picture.

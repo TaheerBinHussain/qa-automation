@@ -20,7 +20,8 @@ _WALL_JS = r"""() => {
   const title = document.title || '';
   const text = document.body ? document.body.innerText.slice(0, 4000) : '';
   const vendors = [
-    [/cf-chl-|challenge-platform|cdn-cgi\/challenge|__cf_chl/i, 'Cloudflare challenge'],
+    // Not "/cdn-cgi/challenge-platform/scripts/jsd/": Cloudflare adds that passive script to ordinary pages.
+    [/cf-chl-|__cf_chl|cdn-cgi\/challenge-platform\/(h|orchestrate)\//i, 'Cloudflare challenge'],
     [/_Incapsula_Resource|incapsula/i, 'Imperva Incapsula'],
     [/px-captcha|perimeterx|_pxCaptcha/i, 'PerimeterX (HUMAN) challenge'],
     [/captcha-delivery\.com|datadome/i, 'DataDome challenge'],
@@ -28,7 +29,11 @@ _WALL_JS = r"""() => {
     [/sucuri.{0,40}(firewall|cloudproxy)/i, 'Sucuri firewall'],
     [/errors\.edgesuite\.net|akamai.{0,40}reference/i, 'Akamai block page'],
   ];
-  for (const [rx, name] of vendors) if (rx.test(html)) return name;
+  // Vendor markup only means a wall when the page is an interstitial: a site's own page that merely carries a vendor's
+  // passive script (bot management, fraud tags) has content and controls (Pilot 3: Toolshop reported as blocked).
+  const controls = document.querySelectorAll('a[href], button, input, select, textarea').length;
+  const interstitial = controls < 15 && text.trim().length < 400;
+  if (interstitial) for (const [rx, name] of vendors) if (rx.test(html)) return name;
   // Interstitial titles only (a site's own "Access denied" page for a protected area is not bot protection).
   if (/^(just a moment|attention required! \| cloudflare|checking your browser|pardon our interruption|ddos protection by)/i.test(title.trim()))
     return 'bot-protection page ("' + title.trim().slice(0, 60) + '")';

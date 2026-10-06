@@ -28,6 +28,7 @@ DEFAULT_PROJECT_SETTINGS: dict = {
     # AI cost controls: spend ceiling per run (generation + analysis, USD) and AI-generated tests per generation.
     "ai_enabled": True,
     "auto_allow_asset_hosts": True,
+    "auto_allow_site_hosts": True,
     "ai_budget_usd_per_run": 0.25,
     "max_ai_tests_per_run": 30,
     # Safe by default: a target is treated as a live production site unless the project says otherwise.

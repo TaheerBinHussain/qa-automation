@@ -119,7 +119,7 @@ class PlaywrightAdapter(ExecutionAdapter):
 
     async def _run_with_retries(self, test: ExecutableTest, ctx: ExecutionContext) -> None:
         attempt = test.start_attempt
-        max_attempts = test.start_attempt + (0 if test.no_retry else max(0, ctx.settings.retries))
+        max_attempts = test.start_attempt + max(0, ctx.settings.retries)
         while True:
             if ctx.is_cancelled():
                 raw = _base_raw(test, attempt, ctx)
@@ -135,6 +135,7 @@ class PlaywrightAdapter(ExecutionAdapter):
                 and raw.get("error_type") in ctx.settings.retry_on
                 and attempt < max_attempts
                 and not ctx.is_cancelled()
+                and (not test.no_retry or failed_before_acting(test, raw))
             )
             if not retry and needs_confirmation(raw, test, ctx):
                 # Confirm before reporting: one more run. Agreement confirms; disagreement is intermittent.
@@ -212,7 +213,8 @@ class PlaywrightAdapter(ExecutionAdapter):
             elif uses_session and not own_login:
                 auth_for_ctx = AuthConfig(auth_type="storage_state", storage_state=ctx.auth_storage_state)
         scope = Scope(allowed_domains=ctx.scope.allowed_domains, excluded_paths=ctx.scope.excluded_paths,
-                      allow_private=ctx.scope.allow_private, allow_static_assets=ctx.scope.allow_static_assets)
+                      allow_private=ctx.scope.allow_private, allow_static_assets=ctx.scope.allow_static_assets,
+                      allow_site_family=ctx.scope.allow_site_family)
         scope._resolved_ok = set(ctx.scope._resolved_ok)
         secrets = ctx.auth.secret_values() if ctx.auth else []
 
@@ -478,6 +480,21 @@ def needs_confirmation(raw: dict, test, ctx) -> bool:
     if raw.get("error_type") not in CONFIRMABLE or ctx.is_cancelled():
         return False
     return not any(str(s.get("action", "")).startswith("audit_performance") for s in test.steps)
+
+
+_ACTING = {"click", "dblclick", "press", "upload_file", "api_request"}
+
+
+def failed_before_acting(test, raw: dict) -> bool:
+    """A test that submits a form is never retried once it may have sent something; one that failed before its first
+    click (a page that did not load) sent nothing, so a retry is safe (Pilot 3: a 45 s page timeout stayed unanswered)."""
+    idx = raw.get("failed_step_index")
+    if not idx:
+        return False
+    steps = test.steps or []
+    first = next((i for i, st in enumerate(steps) if (st.get("action") if isinstance(st, dict) else getattr(st, "action", ""))
+                  in _ACTING), len(steps))
+    return idx - 1 < first
 
 
 def reports_baseline(test) -> bool:
