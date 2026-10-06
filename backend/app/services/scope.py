@@ -90,7 +90,10 @@ def resolve_and_check(host: str, allow_private: bool) -> None:
 
 TRACKING_HOST = re.compile(r"(googletagmanager|google-analytics|googleadservices|doubleclick|facebook|fbcdn\.net/signals|"
                            r"tiktok|hotjar|contentsquare|clarity\.ms|segment\.(io|com)|mixpanel|hubspot|intercom|"
-                           r"monorail|otlp|sentry|newrelic|nr-data|datadog|bing\.com|linkedin|twitter|snapchat|pinterest)", re.I)
+                           r"monorail|otlp|sentry|newrelic|nr-data|datadog|bing\.com|linkedin|twitter|snapchat|pinterest|"
+                           # Advertising: never part of what is being tested (Pilot 3: ads loaded as "static files")
+                           r"googlesyndication|adservice\.google|googleads|amazon-adsystem|adnxs|taboola|outbrain|criteo|"
+                           r"pubmatic|rubiconproject|openx|adsrvr|moatads|scorecardresearch)", re.I)
 ASSET_TYPES = {"script", "stylesheet", "font", "image", "media"}
 
 

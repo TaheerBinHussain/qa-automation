@@ -741,6 +741,22 @@ class Crawler:
                 self.non_html.append({"url": redact_text(url, extra_secrets=self.secrets), "content_type": ctype[:60],
                                       "status": status})
                 return None
+            if status == 405:
+                # "Method not allowed": an endpoint for another method (an API), not a page a visitor reads.
+                self.non_html.append({"url": redact_text(url, extra_secrets=self.secrets), "content_type": "endpoint (405)",
+                                      "status": status})
+                return None
+            try:
+                is_json = await page.evaluate(r"""() => { const t = (document.body ? document.body.innerText : '').trim();
+                  if (!/^[\[{]/.test(t) || document.querySelectorAll('a[href], button, input, select').length) return false;
+                  try { JSON.parse(t); return true; } catch (e) { return false; } }""")
+            except Exception:
+                is_json = False
+            if is_json:
+                # JSON labelled as text/html (an API): data, not a page (Pilot 3: automationexercise /api/...).
+                self.non_html.append({"url": redact_text(url, extra_secrets=self.secrets), "content_type": "json (as html)",
+                                      "status": status})
+                return None
             try:
                 await page.wait_for_load_state("networkidle", timeout=3000)
             except Exception:

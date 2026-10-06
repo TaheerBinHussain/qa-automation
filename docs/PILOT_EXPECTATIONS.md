@@ -261,6 +261,10 @@ Predicted from the documentation above; the scorecards check each one.
 | 53 | Pilot 3 Toolshop run 2 | Page coverage folded client routes into the home page ("2 of the 2 discovered pages" with 14 mapped) | client routes count as pages in coverage and cause labels | fixed |
 | 54 | Pilot 3 Toolshop run 2 | Accessibility and SEO audits ran on a server 404 page (the wrong login address) | error pages are never audited as pages | fixed |
 | 55 | Pilot 3 Toolshop run 2 | A login page address answering HTTP 404 failed with "Locator.fill: Timeout" | "The login page … answers HTTP 404 … check the login page address" | fixed |
+| 56 | Pilot 3 automationexercise run 1 | **The home page reported as a broken link** on 6 pages: the site sends unknown addresses to its home page, so the "not-found page" fingerprint was the home page | the fingerprint is not used when it matches a real page | fixed |
+| 57 | Pilot 3 automationexercise run 1 | API endpoints answering 405 (another method) reported as broken links and mapped as pages; JSON labelled text/html mapped as pages | 405 is not broken; 405 responses and JSON bodies are recorded as endpoints, not pages | fixed |
+| 58 | Pilot 3 automationexercise run 1 | Ad-network scripts (googlesyndication…) loaded as "static files" and counted in page weight | advertising hosts stay blocked like trackers | fixed |
+| 59 | Pilot 3 automationexercise run 1 | A shop with prices in plain text ("Rs. 500") was not a store (cart tests held), although the site kind was "store" | prices in text count; a store-kind site has a store | fixed |
 
 ## Scorecards
 

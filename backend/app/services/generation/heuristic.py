@@ -140,7 +140,15 @@ class _Builder:
 
     def _soft404_value(self) -> str | None:
         s404 = self.map.get("soft_404") or {}
-        return f"soft404:{s404['title']}" if s404.get("soft") and s404.get("title") else None
+        if not (s404.get("soft") and s404.get("title")):
+            return None
+        # A site that answers unknown addresses with a real page (its home page) has no telltale not-found page: every
+        # link to that page would "look like" a dead one (Pilot 3: automationexercise's home page as a broken link).
+        real = [p for p in self.pages if not p.get("soft_404") and not is_error_page(p)]
+        if any(p["route"] == s404.get("redirected_to") for p in real) or \
+                any((p.get("title") or "").strip().lower() == s404["title"].strip().lower() for p in real):
+            return None
+        return f"soft404:{s404['title']}"
 
     def add(self, **t: Any) -> None:
         t.setdefault("preconditions", [])

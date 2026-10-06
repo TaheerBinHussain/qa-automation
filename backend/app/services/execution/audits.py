@@ -395,6 +395,8 @@ async def audit_links(page: Page, scope: Scope, limit: str | None) -> AuditResul
             checked[target] = r.status
             if r.status in (401, 403, 407):
                 needs_login.append({"href": target, "text": l["text"], "status": r.status})  # protected, not broken
+            elif r.status == 405:
+                pass  # "method not allowed": the address exists for another method (an API endpoint), not broken
             elif r.status >= 400:
                 broken.append({"href": target, "text": l["text"], "status": r.status})
             elif soft404 and "html" in (r.headers.get("content-type") or ""):

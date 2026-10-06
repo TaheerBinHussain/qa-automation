@@ -17,6 +17,8 @@ _CONTENT_TYPES = {"article", "blogposting", "newsarticle", "blog", "report", "re
 _DOCS_TYPES = {"techarticle", "apireference", "howto", "softwaresourcecode"}
 
 
+# An amount of money in the page text ("Rs. 500", "$13.41", "12,99 €"), whatever its markup.
+_MONEY = re.compile(r"(\$|€|£|¥|₹|\b(rs|usd|eur|gbp|inr|pkr|aed|sar)\.?)\s?\d|\d[\d.,]*\s?(€|£|\b(eur|usd|kr|zł|lei)\b)", re.I)
 # A visible "add to cart" control next to a price: a shop, whatever its markup (Pilot 3: Toolshop had no product schema).
 _BUY = re.compile(r"add(ed)? to (cart|basket|bag|trolley)|in den warenkorb|ajouter au panier|añadir al carrito|"
                   r"aggiungi al carrello|in winkelwagen|do koszyka|sepete ekle|أضف إلى السلة|加入购物车|カートに入れる", re.I)
@@ -34,7 +36,8 @@ def site_profile(pages: list[dict]) -> dict:
         kinds = set(p.get("page_kinds", []))
         buys = any(_BUY.search(f"{e.get('accessible_name') or ''} {e.get('text') or ''}") for e in p.get("elements", [])
                    if e.get("element_type") in ("button", "link") and e.get("visible", True))
-        if types & _STORE_TYPES or og.startswith("product") or (sig.get("prices") and (sig.get("qty_inputs") or buys)):
+        priced = sig.get("prices") or _MONEY.search(p.get("visible_text") or "")
+        if types & _STORE_TYPES or og.startswith("product") or (priced and (sig.get("qty_inputs") or buys)):
             score["store"] += 3
             features.add("products")
         if {"catalog", "cart", "checkout"} & kinds:
@@ -67,7 +70,7 @@ def site_profile(pages: list[dict]) -> dict:
     if norm.get(kind, 0) < 0.15:
         kind = "marketing"  # a few pages, no products, articles, docs or app: a brochure / marketing site
     return {"kind": kind, "scores": {k: round(v, 2) for k, v in norm.items()}, "features": sorted(features),
-            "has_store": "products" in features or "cart" in features,
+            "has_store": "products" in features or "cart" in features or kind == "store",
             "language": langs.most_common(1)[0][0] if langs else "", "direction": dirs.most_common(1)[0][0] if dirs else "ltr"}
 
 

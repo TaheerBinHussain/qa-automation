@@ -379,3 +379,13 @@ def test_a_shop_without_product_schema_is_still_a_shop():
             "signals": {"prices": 1, "qty_inputs": 0, "jsonld_types": [], "og_type": "", "lang": "en"},
             "elements": [{"element_type": "button", "accessible_name": "Add to cart", "text": "Add to cart", "visible": True}]}
     assert site_profile([page])["has_store"]
+
+
+def test_prices_in_plain_text_and_a_store_kind_mean_a_shop():
+    """Pilot 3 automationexercise: prices as plain text ("Rs. 500") and a store-kind site with has_store False."""
+    from app.services.discovery.sitekind import site_profile
+
+    page = {"route": "/products", "page_kinds": ["catalog"], "forms": [], "visible_text": "Blue Top Rs. 500 Add to cart",
+            "signals": {"prices": 0, "qty_inputs": 0, "jsonld_types": [], "og_type": "", "lang": "en"},
+            "elements": [{"element_type": "link", "accessible_name": "Add to cart", "text": "Add to cart", "visible": True}]}
+    assert site_profile([page])["has_store"]
