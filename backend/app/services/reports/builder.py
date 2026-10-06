@@ -603,7 +603,10 @@ def page_coverage(rows: list[dict], app_map: dict) -> dict:
     from urllib.parse import urlparse
 
     def path(u: str) -> str:
-        return (urlparse(u or "").path or u or "/").rstrip("/") or "/"
+        pu = urlparse(u or "")
+        base = (pu.path or u or "/").rstrip("/") or "/"
+        # A single-page app's client route (#/contact) is a page of its own, not the home page.
+        return base + ("#" + pu.fragment.rstrip("/") if pu.fragment.startswith("/") else "") if pu.scheme or pu.fragment else base
 
     discovered = {path(p.get("route") or p.get("url", "")) for p in app_map.get("pages", [])}
     visited = {path(r.get("url") or r.get("target_url") or "") for r in rows if r.get("bucket") != "skipped"} - {""}

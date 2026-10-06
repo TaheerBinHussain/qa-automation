@@ -131,8 +131,8 @@ class _Builder:
         seen_tpl: set[str] = set()
         self.representative: list[dict] = []
         for p in self.pages:
-            if p.get("soft_404"):
-                continue  # the site's not-found page reached through a broken link: not a page to test
+            if p.get("soft_404") or is_error_page(p):
+                continue  # a not-found or error page (a broken link, a wrong login address): not a page to audit
             tpl = route_template(p["route"])
             if tpl not in seen_tpl:
                 seen_tpl.add(tpl)

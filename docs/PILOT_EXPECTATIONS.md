@@ -123,7 +123,7 @@ submissions create data → skipped in safe mode; invoices need orders.
   would be empty). Max pages 40.
 - (Since bug 50 the API host no longer has to be added by hand: the pages' requests to it are allowed automatically.)
 - Credential: Login form, Username `customer@practicesoftwaretesting.com`, Password `welcome01`, Login page URL
-  `https://with-bugs.practicesoftwaretesting.com/auth/login`, Success URL contains `/account`.
+  `https://with-bugs.practicesoftwaretesting.com/#/auth/login` (with `#/`: `/auth/login` is a 404), Success URL contains `/account`.
 
 ---
 
@@ -256,6 +256,11 @@ Predicted from the documentation above; the scorecards check each one.
 | 48 | Pilot 3 saucedemo problem_user run 2 | A form test that failed while opening the page (45 s timeout) was never retried, because tests that submit forms are "never retry" | such a test may be retried when it failed before its first click, key press or upload (nothing was sent) | fixed |
 | 49 | Pilot 3 Toolshop run 1 | **Whole site reported as blocked by bot protection**: Cloudflare's passive bot-management script (/cdn-cgi/challenge-platform/scripts/jsd/) on the normal page was read as a challenge | only real challenge tokens count, and vendor markup only on an interstitial page (few controls, little text) | fixed |
 | 50 | Pilot 3 Toolshop (before run 2) | The pages load all their data from a sister host (api-with-bugs.…); with only the target host allowed they would be empty and the login (posted to the API host) would fail: a dashboard user gets stuck | the pages' own requests to hosts of the same registered domain are allowed (never page visits), listed in the report; setting "Let pages reach the site's own sister hosts" | fixed |
+| 51 | Pilot 3 Toolshop run 2 | 23 tests held: a goto to a client route (/#/contact) was read as the home page ("observed on /#/contact, not on /") | the validator keeps client routes | fixed |
+| 52 | Pilot 3 Toolshop run 2 | A shop without product markup (no schema, no recognised quantity field) was "not a store": cart tests held | a visible add-to-cart control next to a price marks a shop (several languages) | fixed |
+| 53 | Pilot 3 Toolshop run 2 | Page coverage folded client routes into the home page ("2 of the 2 discovered pages" with 14 mapped) | client routes count as pages in coverage and cause labels | fixed |
+| 54 | Pilot 3 Toolshop run 2 | Accessibility and SEO audits ran on a server 404 page (the wrong login address) | error pages are never audited as pages | fixed |
+| 55 | Pilot 3 Toolshop run 2 | A login page address answering HTTP 404 failed with "Locator.fill: Timeout" | "The login page … answers HTTP 404 … check the login page address" | fixed |
 
 ## Scorecards
 
@@ -325,3 +330,15 @@ Predicted from the documentation above; the scorecards check each one.
 - Missed in run 1: "typing in Last Name changes First Name" (bug 47, fixed). Run 2 generated the new test but its page
   timed out and it was not retried (bug 48, fixed): **unresolved on the live site**, verified by the fixture.
 - Not detectable as expected: every product shows the same wrong picture.
+
+### practicesoftwaretesting (with bugs) – Pilot 3 (2026-10-06/07), 2 runs used
+- Run 1: the whole site was reported as behind bot protection (bug 49, fixed); nothing tested.
+- Run 2 (RUN-2026-000037): found the planted broken images (broken.png) and the planted accessibility defects (unnamed
+  selects, missing labels, missing alt text, low contrast); the data API host worked automatically (bug 50). Real generic
+  findings: security headers, meta description, headings. One fair test issue, one needs review (a category link).
+- Wrong in run 2, fixed after: 23 tests held by bug 51, cart tests held by bug 52, page coverage (bug 53), audits of a
+  404 page (bug 54). The login failed because the pilot used the wrong login address (`/auth/login`; this document was
+  wrong, now corrected): the signed-in area was not tested.
+- **Unresolved**: signed-in area (wrong address, no runs left); the Chainsaws category's client-side "not found" view is
+  not detected (no HTTP error); the Home link that opens Contact, the reversed sort, the inactive price filter and the
+  misleading "add to cart" error were not reached, mostly because of bugs 51–52.

@@ -115,7 +115,8 @@ def defect_causes(row: dict) -> list[tuple[str, str]]:
     if m:
         from urllib.parse import urlparse
 
-        path = urlparse(row.get("url") or row.get("target_url") or "").path or "/"
+        pu = urlparse(row.get("url") or row.get("target_url") or "")
+        path = (pu.path or "/") + ("#" + pu.fragment if pu.fragment.startswith("/") else "")
         return [(f"http|document {path} {m.group(1)}", f"Page {path} answers HTTP {m.group(1)}")]
     m = _HTTP_ERR.search(msg)
     if m:

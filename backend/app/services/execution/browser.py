@@ -445,10 +445,16 @@ async def perform_form_login(page: Page, auth: AuthConfig, timeout_ms: int = 200
     """Log in through the application's own login form. Returns (success, message). Credentials never logged."""
     if not auth.login_url:
         return False, "Form login requires a login URL"
-    await page.goto(auth.login_url, wait_until="domcontentloaded", timeout=timeout_ms)
+    resp = await page.goto(auth.login_url, wait_until="domcontentloaded", timeout=timeout_ms)
     from app.services.execution.access import login_obstacle
 
     await wait_for_stable(page, 300, 4000)
+    if resp is not None and resp.status >= 400 and not await page.locator("input[type=password]").count():
+        # Say what is wrong in words a dashboard user can fix, not "Locator.fill: Timeout" (Pilot 3: Toolshop's login
+        # lives at /#/auth/login; /auth/login is the server's 404 page).
+        return False, (f"The login page {auth.login_url} answers HTTP {resp.status} and shows no password field: check the "
+                       "login page address in the credential (single-page apps often use an address with #/).")
+
     kind, why = await login_obstacle(page, auth.login_url, after_submit=False)
     if kind:
         return False, why  # never attempted: the platform does not try to get past these

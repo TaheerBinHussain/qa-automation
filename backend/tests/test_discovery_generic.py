@@ -345,3 +345,37 @@ def test_pages_reach_their_own_sister_hosts_but_never_other_sites():
     off = Scope(allowed_domains=["with-bugs.example.com"], allow_private=True, allow_site_family=False,
                 allow_static_assets=False)
     assert not off.is_request_allowed("https://api-with-bugs.example.com/products", "fetch", "GET")
+
+
+def test_a_goto_to_a_hash_route_runs_on_that_page():
+    """Pilot 3 Toolshop: 23 tests held because '/#/contact' was read as '/' ("observed on /#/contact, not on /")."""
+    import json
+
+    from app.services.generation.validator import build_index, validate_test
+    from app.services.scope import Scope
+
+    field = {"element_key": "E1", "element_type": "input", "tag": "input", "role": "textbox", "accessible_name": "Email address",
+             "label": "Email address", "test_id": "", "placeholder": "", "input_type": "email", "field_name": "email",
+             "css": "#email", "xpath": "", "text": "", "validation": {}, "options": [], "form_key": "", "href": "",
+             "is_destructive": False, "visible": True, "locators": [{"strategy": "css", "value": "#email"}]}
+    m = {"pages": [{"page_key": "P1", "route": "/", "url": "https://x.test/", "elements": [], "forms": [], "states": [],
+                    "page_kinds": ["home"], "visible_text": "Home"},
+                   {"page_key": "P2", "route": "/#/contact", "url": "https://x.test/#/contact", "elements": [field],
+                    "forms": [], "states": [], "page_kinds": ["contact"], "visible_text": "Contact"}]}
+    s = Scope(allowed_domains=["x.test"])
+    s._resolved_ok.add("x.test")
+    spec = {"title": "Email format on contact form", "expected_result": "x", "category": "validation",
+            "steps": [{"action": "goto", "value": "https://x.test/#/contact"},
+                      {"action": "fill", "value": "not-an-email", "locator": {"strategy": "css", "value": "#email"}},
+                      {"action": "assert_validation_message"}]}
+    spec, rep = validate_test(json.loads(json.dumps(spec)), m, s, "https://x.test", indexes=build_index(m))
+    assert not any("not on /" in i for i in rep.issues), rep.issues
+
+
+def test_a_shop_without_product_schema_is_still_a_shop():
+    from app.services.discovery.sitekind import site_profile
+
+    page = {"route": "/#/product/1", "page_kinds": ["catalog"], "forms": [],
+            "signals": {"prices": 1, "qty_inputs": 0, "jsonld_types": [], "og_type": "", "lang": "en"},
+            "elements": [{"element_type": "button", "accessible_name": "Add to cart", "text": "Add to cart", "visible": True}]}
+    assert site_profile([page])["has_store"]

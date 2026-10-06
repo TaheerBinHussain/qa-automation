@@ -369,7 +369,7 @@ def validate_test(spec: dict, app_map: dict, scope: Scope, base_url: str, *, ind
                 rep.issues.append(f"Step {i}: URL {value} is in an excluded path")
                 rep.blocking = True
             elif action == "goto":
-                route = urlparse(url).path or "/"
+                route = _path(url)  # keeps client routes (/#/contact): the path alone made every one the home page
                 visited.append(_path(route))
                 navigated.append(_path(route))
                 current = idx.page_at(route)

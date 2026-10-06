@@ -84,3 +84,35 @@ def test_walls_from_headers_and_the_verdict_names_them():
     v = access_verdict({"access": {"blocked": True, "reason": "Cloudflare challenge (HTTP 403)"}}, {"level": "ready"})
     assert v["level"] == "unknown" and "Cloudflare challenge" in v["reason"] and "does not try to get past" in v["reason"]
     assert access_verdict({"access": {"blocked": False}}, {"level": "ready"}) == {"level": "ready"}
+
+
+@pytest.mark.browser
+def test_a_login_page_address_that_answers_404_is_named_as_such():
+    """Pilot 3 Toolshop: the credential pointed at /auth/login (a 404); the message was 'Locator.fill: Timeout'."""
+    import asyncio
+
+    from fastapi import FastAPI
+    from fastapi.responses import HTMLResponse
+    from playwright.async_api import async_playwright
+
+    from app.services.execution.browser import AuthConfig, perform_form_login
+    from tests.sites.harness import serve
+
+    app = FastAPI()
+
+    @app.get("/auth/login", response_class=HTMLResponse)
+    def gone():
+        return HTMLResponse("<html><body><h1>404 Not Found</h1></body></html>", status_code=404)
+
+    async def main(base):
+        async with async_playwright() as pw:
+            b = await pw.chromium.launch()
+            p = await b.new_page()
+            r = await perform_form_login(p, AuthConfig(auth_type="form_login", username="u", password="pw-123456",
+                                                       login_url=base + "/auth/login"), timeout_ms=5000)
+            await b.close()
+            return r
+
+    with serve(app) as base:
+        ok, msg = asyncio.run(main(base))
+    assert not ok and "answers HTTP 404" in msg

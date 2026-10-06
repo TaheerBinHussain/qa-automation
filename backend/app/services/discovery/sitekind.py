@@ -7,6 +7,8 @@ product tests where a store was observed.
 """
 from __future__ import annotations
 
+import re
+
 from collections import Counter
 
 KINDS = ("store", "content", "docs", "webapp", "marketing")
@@ -14,6 +16,10 @@ _STORE_TYPES = {"product", "offer", "aggregateoffer", "productgroup", "store", "
 _CONTENT_TYPES = {"article", "blogposting", "newsarticle", "blog", "report", "recipe", "podcastepisode"}
 _DOCS_TYPES = {"techarticle", "apireference", "howto", "softwaresourcecode"}
 
+
+# A visible "add to cart" control next to a price: a shop, whatever its markup (Pilot 3: Toolshop had no product schema).
+_BUY = re.compile(r"add(ed)? to (cart|basket|bag|trolley)|in den warenkorb|ajouter au panier|añadir al carrito|"
+                  r"aggiungi al carrello|in winkelwagen|do koszyka|sepete ekle|أضف إلى السلة|加入购物车|カートに入れる", re.I)
 
 def site_profile(pages: list[dict]) -> dict:
     n = max(1, len(pages))
@@ -26,7 +32,9 @@ def site_profile(pages: list[dict]) -> dict:
         types = {t.lower() for t in sig.get("jsonld_types", [])}
         og = (sig.get("og_type") or "").lower()
         kinds = set(p.get("page_kinds", []))
-        if types & _STORE_TYPES or og.startswith("product") or (sig.get("qty_inputs") and sig.get("prices")):
+        buys = any(_BUY.search(f"{e.get('accessible_name') or ''} {e.get('text') or ''}") for e in p.get("elements", [])
+                   if e.get("element_type") in ("button", "link") and e.get("visible", True))
+        if types & _STORE_TYPES or og.startswith("product") or (sig.get("prices") and (sig.get("qty_inputs") or buys)):
             score["store"] += 3
             features.add("products")
         if {"catalog", "cart", "checkout"} & kinds:
