@@ -7,7 +7,7 @@ Planted defect:
 Must hold: the home page is never a "broken link"; the API endpoints are neither pages nor broken links; it is a shop.
 """
 from fastapi import Request
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
 
 from tests.sites.harness import Expect, Planted
 from tests.sites.kit import make_app, page
@@ -43,9 +43,22 @@ def home(request: Request):
     return P(request, "Welcome to API Shop", "<p>Featured items</p>" + _cards() + _LIVELY)
 
 
+_PNG = bytes.fromhex("89504e470d0a1a0a0000000d4948445200000001000000010806000000"
+                     "1f15c4890000000d49444154789c6360000002000154a24f5d0000000049454e44ae426082")
+
+
+@app.get("/guarded.png")
+def guarded(request: Request):
+    # Fails inside the page, loads when fetched directly: the two ways disagree, so it can only be "not checked".
+    if request.headers.get("referer"):
+        return Response(status_code=404)
+    return Response(_PNG, media_type="image/png")
+
+
 @app.get("/products", response_class=HTMLResponse)
 def products(request: Request):
-    return P(request, "All products", _cards() + '<p id="added">Your cart is kept in the browser.</p>')
+    return P(request, "All products", _cards() + '<img src="/guarded.png" alt="Store front" width="40" height="40">'
+                                                 '<p id="added">Your cart is kept in the browser.</p>')
 
 
 @app.get("/api_list", response_class=HTMLResponse)
@@ -85,4 +98,12 @@ def extra_checks(run) -> list[str]:
     titles = [sp["title"] for sp in run.specs]
     problems += [f"a carousel's own changes taken for a filter: {t}" for t in titles if "filters the list" in t]
     problems += [f"an accordion toggle taken for a scroll link: {t}" for t in titles if "scrolls to the #Kids" in t]
+    # Independent confirmation: the image that fails only inside the page is never a confirmed defect.
+    problems += [f"an unconfirmed failure became a defect: {f['key']}" for f in run.insights["key_findings"]
+                 if "guarded.png" in f["key"]]
+    unconfirmed = [r for r in run.rows if r["bucket"] == "not_checked" and "/products" in (r.get("url") or "")]
+    if not any("did not reproduce" in str((r.get("verification") or {})) or
+               (r.get("verification") or {}).get("independent") == "disagreed" for r in unconfirmed):
+        problems.append(f"the image failing only inside the page should be 'not checked': "
+                        f"{[(r['title'], r['bucket'], r.get('verification')) for r in run.rows if 'images' in r['title'].lower()]}")
     return problems

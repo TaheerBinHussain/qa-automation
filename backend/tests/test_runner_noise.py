@@ -117,7 +117,8 @@ def test_runner_passes_noisy_page_and_fails_real_first_party_error(shop_like_sit
 
     # A regular desktop browser profile, and sessions paced even with three parallel workers.
     docs = sorted(_Site.document_requests)
-    assert len(docs) == 4 and sum(1 for _, path, _ in docs if path == "/broken") == 2  # incl. the confirmation run
+    # incl. the confirmation run and the independent re-check (a plain visit in a fresh session)
+    assert len(docs) == 5 and sum(1 for _, path, _ in docs if path == "/broken") == 3
     assert all("HeadlessChrome" not in ua and "Chrome/" in ua for _, _, ua in docs)
     gaps = [b[0] - a[0] for a, b in zip(docs, docs[1:])]
     # Sessions start >= 320 ms apart (400 ms +/- 20%); request arrival adds browser start-up jitter, so allow slack.

@@ -721,6 +721,8 @@ class _Builder:
                      requires_auth=auth, source=src, target_url=p["route"], confidence=0.95, tags=["audit", "links"],
                      expected_result="All links work; no 4xx/5xx responses, malformed contact links or missing anchor targets.",
                      risk="Dead ends frustrate users and hurt credibility and SEO.")
+            if (p.get("signals") or {}).get("images", 1) == 0:
+                continue  # nothing to check: such a test could only ever be "not checked"
             self.add(title=f"All images load: {name}", category="content", priority="P2",
                      steps=[go, _step("audit_images", "Every image loads (lazy images included)")],
                      requires_auth=auth, source=src, target_url=p["route"], confidence=0.95, tags=["audit", "images"],

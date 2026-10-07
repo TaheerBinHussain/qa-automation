@@ -549,7 +549,7 @@ def test_report_numbers_come_from_one_source(client, app_map):
     hc = data["headline"]
     assert data["consistency_errors"] == []
     assert hc["total"] == 7 and hc["by_bucket"] == {"passed": 2, "application_defect": 1, "needs_review": 1, "test_issue": 1,
-                                                     "blocked": 1, "environment": 1, "skipped": 0}
+                                                     "not_checked": 0, "blocked": 1, "environment": 1, "skipped": 0}
     assert hc["smoke_only_passes"] == 1 and hc["critical_defects"] == 1 and hc["p0_defects"] == 1
     inv = {t["test_id"]: t for t in data["test_inventory"]}
     # Severity is derived: only the confirmed defect has one (the P0 locator failure stored 'High' and now has none).

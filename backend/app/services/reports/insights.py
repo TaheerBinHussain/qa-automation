@@ -177,6 +177,63 @@ def access_verdict(app_map: dict | None, verdict_: dict) -> dict:
     return verdict_
 
 
+_LOGIN_ROUTE = re.compile(r"log[-_ ]?in|sign[-_ ]?in|(^|/)auth\b|(^|/)account/login", re.I)
+
+
+def _route(url: str) -> str:
+    from urllib.parse import urlparse
+
+    u = urlparse(url or "")
+    return ((u.path or "/").rstrip("/") or "/") + ("#" + u.fragment if u.fragment.startswith("/") else "")
+
+
+def run_validity(rows: list[dict], app_map: dict | None) -> list[str]:
+    """Why this run cannot be scored ([] when it can). A score from a run that was signed out, never reached its pages,
+    met a failing host or lost its addresses would be confidently wrong (Pilot: 62 bugs of that shape)."""
+    app_map = app_map or {}
+    reasons: list[str] = []
+    pages = app_map.get("pages", [])
+    if (app_map.get("access") or {}).get("blocked"):
+        return []  # reported as "No verdict" with its own reason
+    found = (app_map.get("crawl") or {}).get("pages_found", 0)
+    if not pages:
+        reasons.append("discovery mapped no pages")
+    elif len(pages) <= 1 and found >= 5:
+        reasons.append(f"discovery mapped only {len(pages)} page of the {found} it found")
+    ran = [r for r in rows if r.get("bucket") not in ("skipped", "blocked")]
+    if any("[REDACTED" in (r.get("url") or "") for r in ran):
+        reasons.append("the addresses in the results were redacted, so results cannot be tied to their pages")
+    login_routes = {_route(p.get("url") or p.get("route", "")) for p in pages if "login" in (p.get("page_kinds") or [])}
+    signed = [r for r in ran if r.get("requires_auth") and r.get("category") not in ("authentication", "session", "security")]
+    on_login = [r for r in signed if _route(r.get("url", "")) in login_routes or (
+        _LOGIN_ROUTE.search(_route(r.get("url", ""))) and _route(r.get("url", "")) != _route(r.get("target_url", "")))
+        or "ended on a login page" in str((r.get("verification") or {}).get("reason", ""))]
+    if len(signed) >= 3 and len(on_login) >= 0.5 * len(signed):
+        reasons.append(f"{len(on_login)} of {len(signed)} tests for signed-in pages ended on the login page: the run was "
+                       "not signed in")
+    targeted = [r for r in ran if r.get("target_url") and r.get("url") and "qa-nonexistent" not in r.get("target_url", "")]
+    if len({_route(r["target_url"]) for r in targeted}) >= 5:
+        ends = Counter(_route(r["url"]) for r in targeted if _route(r["url"]) != _route(r["target_url"]))
+        if ends:
+            route, n = ends.most_common(1)[0]
+            if n >= 0.7 * len(targeted):
+                reasons.append(f"{n} of {len(targeted)} tests did not reach their page and ended on {route}")
+    if len(ran) >= 5:
+        env = sum(1 for r in ran if r.get("bucket") == "environment")
+        if env >= 0.3 * len(ran):
+            reasons.append(f"the site did not answer normally: {env} of {len(ran)} tests met server errors or refusals")
+        slow = sum(1 for r in ran if r.get("error_type") == "Timeout")
+        if slow >= 0.25 * len(ran):
+            reasons.append(f"the network or the site was too slow: {slow} of {len(ran)} tests timed out")
+    return reasons
+
+
+def invalid_verdict(reasons: list[str]) -> dict:
+    return {"level": "not_valid", "label": "Run not valid",
+            "reason": "This run cannot be scored: " + "; ".join(reasons) + ". Fix the cause and run again; no result "
+                      "of this run should be read as a pass or a defect."}
+
+
 def reproduce_steps(snapshot: dict, failed_index: int | None) -> list[str]:
     out = []
     for i, st in enumerate(snapshot.get("steps", []), start=1):
@@ -457,7 +514,12 @@ def build_insights(results: list[dict], *, counts: dict | None = None, pages_dis
                     "origin": r.get("origin", "")} for r in rows if r["bucket"] == TEST_ISSUE]
     not_evaluated = [{"test_id": r["test_id"], "title": r["title"], "bucket": r["bucket"], "reason": _why(r)}
                      for r in rows if r["bucket"] in (BLOCKED, ENVIRONMENT, SKIPPED)]
+    from app.services.reports.summary import NOT_CHECKED, not_checked_reason
+
+    not_checked = [{"test_id": r["test_id"], "title": r["title"], "reason": not_checked_reason(r)}
+                   for r in rows if r["bucket"] == NOT_CHECKED]
     return {"score": score, "verdict": v, "areas": areas, "key_findings": findings, "needs_review": review,
+            "not_checked": not_checked,
             "test_maintenance": maintenance, "not_evaluated": not_evaluated, "plain_error_types": PLAIN_ERROR,
             "assessment": run_assessment(hc, findings, score)}
 
@@ -580,6 +642,9 @@ def run_assessment(hc: dict, findings: list[dict], score: dict) -> str:
     rest = []
     if b.get(NEEDS_REVIEW):
         rest.append(f"{b[NEEDS_REVIEW]} result(s) need a person to decide whether the site or the test is wrong")
+    if b.get("not_checked"):
+        rest.append(f"{b['not_checked']} could not be proven either way (an unconfirmed failure, or a check with "
+                    "nothing to observe)")
     if b.get(TEST_ISSUE):
         rest.append(f"{b[TEST_ISSUE]} failed because of the test itself")
     if b.get(SKIPPED):

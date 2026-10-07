@@ -276,6 +276,7 @@ EXTRACT_JS = r"""
               articles: document.querySelectorAll('article').length, times: document.querySelectorAll('time[datetime]').length,
               code_blocks: document.querySelectorAll('pre code, pre').length, prices, qty_inputs: qty,
               password_fields: document.querySelectorAll('input[type=password]').length,
+              images: document.images.length,
               rss: !!document.querySelector('link[type="application/rss+xml"], link[type="application/atom+xml"]'),
               lang: document.documentElement.lang || '', dir: document.documentElement.dir || getComputedStyle(document.documentElement).direction || 'ltr',
               nav_links: document.querySelectorAll('nav a, aside a').length};

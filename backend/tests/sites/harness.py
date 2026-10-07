@@ -166,7 +166,8 @@ def run_site(base_url: str, *, environment_type: str = "staging", safe_mode: dic
 
     settings = ExecutionSettings(**({"retries": 1, "workers": workers, "session_spacing_ms": 0, "trace_on_failure": False,
                                      "origin_rules": origin_rules or {}, "test_email": policy.test_email,
-                                     "baseline": Baseline.from_app_map(app_map).as_dict()}
+                                     "baseline": Baseline.from_app_map(app_map).as_dict(),
+                                     "environment_type": environment_type}
                                     | (exec_overrides or {})))
     if before_execution:
         before_execution()
@@ -191,6 +192,11 @@ def run_site(base_url: str, *, environment_type: str = "staging", safe_mode: dic
     from app.services.reports.insights import access_verdict
 
     insights["verdict"] = access_verdict(app_map, insights["verdict"])
+    from app.services.reports.insights import invalid_verdict, run_validity
+
+    invalid = run_validity(rows, app_map)
+    if invalid:
+        insights["verdict"] = invalid_verdict(invalid)
     return SiteRun(base_url, app_map, specs, refused, results, rows, insights, headline, time.monotonic() - started,
                    plan_flags=plan.flags)
 
@@ -223,6 +229,8 @@ def _row(spec: dict, raw: dict | None) -> dict:
     return {"test_id": spec["test_id"], "title": spec["title"], "category": spec["category"], "priority": spec["priority"],
             "status": raw["status"], "error_type": raw.get("error_type", ""), "error_message": raw.get("error_message", ""),
             "url": raw.get("url", ""), "target_url": spec.get("target_url", ""), "risk": spec.get("risk", ""),
+            "verification": (raw.get("environment") or {}).get("verification"),
+            "requires_auth": bool(spec.get("requires_auth")),
             "audit": (failed or found or [{}])[0], "check_failures": raw.get("check_failures", []),
             "step_log": [{"action": s.action, "is_check": s.action.startswith(("assert_", "audit_"))} for s in steps],
             "test_condition": spec["test_condition"], "origin": "heuristic", "ai": ai, "signature": raw.get("failure_signature", "")}

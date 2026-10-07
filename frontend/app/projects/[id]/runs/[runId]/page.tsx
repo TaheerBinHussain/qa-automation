@@ -215,6 +215,11 @@ function InsightsPanel({ data }: { data: any }) {
           ))}
         </div>
       )}
+      {data.not_checked?.length > 0 && (
+        <div className="mt-4"><Callout tone="warn" title={`${data.not_checked.length} result(s) not checked (counted neither as passes nor as defects)`}>
+          The platform could not prove these either way: a check that had nothing to observe, or a failure an independent re-check did not reproduce.
+          <ul className="mt-1 text-xs">{data.not_checked.map((m: any) => <li key={m.test_id}><b>{m.test_id}</b> {m.title} — {m.reason}</li>)}</ul></Callout></div>
+      )}
       {data.test_maintenance?.length > 0 && (
         <div className="mt-4"><Callout tone="warn" title={`${data.test_maintenance.length} test case(s) need maintenance (not counted against the product)`}>
           These failed because of the test itself (a changed label, a control that does not exist in that form), not an application defect.

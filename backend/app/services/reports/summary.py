@@ -18,10 +18,13 @@ ENVIRONMENT = "environment"
 BLOCKED = "blocked"
 NEEDS_REVIEW = "needs_review"
 SKIPPED = "skipped"
-BUCKETS = (PASSED, DEFECT, NEEDS_REVIEW, TEST_ISSUE, BLOCKED, ENVIRONMENT, SKIPPED)
+# The platform could not prove the result either way: a pass that observed nothing, or a failure an independent
+# re-check did not reproduce (or could not repeat). Never counted as a pass or as a defect.
+NOT_CHECKED = "not_checked"
+BUCKETS = (PASSED, DEFECT, NEEDS_REVIEW, NOT_CHECKED, TEST_ISSUE, BLOCKED, ENVIRONMENT, SKIPPED)
 BUCKET_LABELS = {PASSED: "Passed", DEFECT: "Confirmed application defects", NEEDS_REVIEW: "Needs review",
-                 TEST_ISSUE: "Test issues (fix the test)", BLOCKED: "Blocked (could not run)",
-                 ENVIRONMENT: "Environment / noise", SKIPPED: "Skipped"}
+                 NOT_CHECKED: "Not checked (could not be proven)", TEST_ISSUE: "Test issues (fix the test)",
+                 BLOCKED: "Blocked (could not run)", ENVIRONMENT: "Environment / noise", SKIPPED: "Skipped"}
 
 _BASE_SEVERITY = {"P0": "Critical", "P1": "High", "P2": "Medium", "P3": "Low"}
 _ORDER = ["Low", "Medium", "High", "Critical"]
@@ -39,6 +42,29 @@ REVIEW_BUCKETS = {"defect": "application_defect", "test_issue": "test_issue"}
 
 
 def outcome_bucket(row: dict) -> str:
+    """The bucket, after the self-checks: an unproven pass or an unconfirmed defect is "not checked"."""
+    bucket = _platform_bucket(row)
+    v = row.get("verification") or {}
+    if bucket == PASSED and v.get("pass_checked") is False:
+        return NOT_CHECKED
+    if bucket == DEFECT and v.get("independent") in ("disagreed", "not_possible") and \
+            (row.get("review") or {}).get("decision") != "defect":  # a person's decision stands
+        return NOT_CHECKED
+    return bucket
+
+
+def not_checked_reason(row: dict) -> str:
+    v = row.get("verification") or {}
+    if v.get("pass_checked") is False:
+        return f"Not checked: {v.get('reason')}."
+    if v.get("independent") == "disagreed":
+        return f"Not confirmed: an independent re-check did not reproduce it ({v.get('method')})."
+    if v.get("independent") == "not_possible":
+        return f"Not confirmed: {v.get('method')}."
+    return ""
+
+
+def _platform_bucket(row: dict) -> str:
     status = row.get("status")
     if status == "PASSED":
         return PASSED

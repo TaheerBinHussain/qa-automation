@@ -60,6 +60,8 @@ class ExecutionSettings:
     overlays: dict = field(default_factory=dict)
     # Re-run a failing test once before a failure can be confirmed (never for tests that must not repeat).
     confirm_failures: bool = True
+    # "production": a test that sends data is never repeated, even to confirm a failure (it stays "not checked").
+    environment_type: str = "production"
     # Errors each page had before any test acted, learned during discovery (execution/baseline.py).
     baseline: dict = field(default_factory=dict)
 

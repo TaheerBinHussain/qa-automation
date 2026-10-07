@@ -27,6 +27,8 @@ from pydantic import ValidationError
 from app.core.redaction import redact_text
 from app.models.enums import ErrorType, ResultStatus, StepStatus
 from app.schemas.domain import TestStep
+from app.services.execution.verification import (AGREED, DISAGREED, NOT_POSSIBLE, check_document, check_resource,
+                                                 check_resources, describe, failure_kind, unchecked_pass_reason)
 from app.services.execution.actions import INTERACTIONS, DataContext, StepContext, StepFailure, execute_step
 from app.services.execution.adapter import ExecutableTest, ExecutionAdapter, ExecutionContext
 from app.services.execution.baseline import Baseline
@@ -37,6 +39,7 @@ from app.services.execution.browser import (
     launch_browser,
     new_isolated_context,
     perform_form_login,
+    wait_for_stable,
 )
 from app.services.execution.normalizer import is_environment_error, normalize
 from app.services.execution.origin import OriginClassifier, OriginRules
@@ -146,6 +149,7 @@ class PlaywrightAdapter(ExecutionAdapter):
                     await ctx.result_sink(test, raw)
                     confirm["is_final"] = True
                     confirm["confirmed_by_rerun"] = True
+                    await self._verify_failure(test, ctx, confirm)
                     await ctx.result_sink(test, confirm)
                 else:
                     raw["is_final"] = True
@@ -158,6 +162,8 @@ class PlaywrightAdapter(ExecutionAdapter):
                     await ctx.result_sink(test, confirm)
                 return
             raw["is_final"] = not retry
+            if not retry:
+                await self._verify_failure(test, ctx, raw)
             await ctx.result_sink(test, raw)
             if not retry:
                 return
@@ -167,6 +173,89 @@ class PlaywrightAdapter(ExecutionAdapter):
                 await asyncio.sleep(min(10 * attempt, 30))
             else:
                 await asyncio.sleep(min(2 * attempt, 6))
+
+    async def _verify_failure(self, test: ExecutableTest, ctx: ExecutionContext, raw: dict) -> None:
+        """Before a failure may become a confirmed defect, check it a second way in a fresh browser session (see
+        execution/verification.py). The outcome is stored with the result; the report confirms only on agreement."""
+        if raw.get("status") != ResultStatus.FAILED.value or raw.get("error_type") not in CONFIRMABLE | {"Security"}:
+            return
+        try:
+            verdict = await self._independent_check(test, ctx, raw)
+        except Exception as exc:  # the check itself failed: nothing proven either way
+            verdict = describe(NOT_POSSIBLE, f"the independent check could not run ({str(exc).splitlines()[0][:120]})")
+        raw.setdefault("environment", {})["verification"] = verdict
+
+    async def _independent_check(self, test: ExecutableTest, ctx: ExecutionContext, raw: dict) -> dict:
+        kind, data = failure_kind(raw)
+        if kind == "functional":
+            if raw.get("confirmed_by_rerun"):
+                return describe(AGREED, "the whole test was repeated in a fresh browser session and failed the same way")
+            if test.no_retry and ctx.settings.environment_type == "production":
+                return describe(NOT_POSSIBLE, "the test sends data, so it was not repeated on the live site; a person "
+                                              "should check it")
+            again = await self._run_attempt(test, ctx, (raw.get("attempt") or 1) + 1)
+            normalize(again, priority=test.priority, category=test.category, requires_auth=test.requires_auth)
+            if again.get("status") == ResultStatus.FAILED.value and again.get("failed_step_index") == raw.get("failed_step_index"):
+                return describe(AGREED, "the whole test was repeated in a fresh browser session and failed at the same step")
+            return describe(DISAGREED, f"repeated in a fresh browser session: {str(again.get('status', '')).lower()}"
+                                       + (f" at step {again.get('failed_step_index')}" if again.get("failed_step_index") else ""))
+        s = ctx.settings
+        scope = Scope(allowed_domains=ctx.scope.allowed_domains, excluded_paths=ctx.scope.excluded_paths,
+                      allow_private=ctx.scope.allow_private, allow_static_assets=ctx.scope.allow_static_assets,
+                      allow_site_family=ctx.scope.allow_site_family)
+        scope._resolved_ok = set(ctx.scope._resolved_ok)
+        auth_for_ctx = None
+        if ctx.auth is not None:
+            if ctx.auth.auth_type in ("http_basic", "bearer_token", "cookies"):
+                auth_for_ctx = ctx.auth
+            elif test.requires_auth and ctx.auth_storage_state:
+                auth_for_ctx = AuthConfig(auth_type="storage_state", storage_state=ctx.auth_storage_state)
+        url = raw.get("url") or ""
+        if not url.startswith(("http://", "https://")):
+            url = ctx.base_url.rstrip("/") + "/" + (test.target_url or "").lstrip("/")
+        browser = await self._get_browser(s.browser)
+        context = await new_isolated_context(browser, scope, auth=auth_for_ctx, viewport=s.viewport, locale=s.locale)
+        context.set_default_timeout(s.step_timeout_ms)
+        context.set_default_navigation_timeout(s.navigation_timeout_ms)
+        try:
+            if kind in ("links", "images"):
+                return describe(*await check_resources(context, kind, data, url))
+            if kind == "document":
+                return describe(*await check_document(context, data, url))
+            if kind == "resource":
+                return describe(*await check_resource(context, data))
+            page = await context.new_page()
+            secrets = ctx.auth.secret_values() if ctx.auth else []
+            telemetry = PageTelemetry(secrets=secrets, classifier=self._origins, baseline=self._baseline, report_baseline=True)
+            telemetry.attach(page)
+            steps = [TestStep.model_validate(st) for st in test.steps]
+            for st in steps:  # the same screen size as the test
+                if st.action == "set_viewport" and st.value:
+                    w, _, h = st.value.partition("x")
+                    await page.set_viewport_size({"width": int(w), "height": int(h)})
+                    break
+            await page.goto(url, wait_until="domcontentloaded")
+            await wait_for_stable(page)
+            await telemetry.wait_for_quiet(page)
+            if kind == "script":
+                seen = [e.get("text", "") for e in telemetry.console_errors()]
+                if any(data["text"][:40] in t for t in seen):
+                    return describe(AGREED, "a plain visit in a fresh session shows the same script error")
+                return describe(DISAGREED, "a plain visit in a fresh session showed no such script error")
+            data_ctx = DataContext(run_key=ctx.run_key, test_key=test.test_key, attempt=0, base_url=ctx.base_url,
+                                   auth=ctx.auth, test_data=test.test_data or {}, env_vars=ctx.env_vars,
+                                   test_email=s.test_email)
+            sctx = StepContext(page=page, scope=scope, telemetry=telemetry, data=data_ctx, step_timeout_ms=s.step_timeout_ms,
+                               nav_timeout_ms=s.navigation_timeout_ms, overlays=OverlayPolicy.from_settings(s.overlays))
+            try:
+                await execute_step(sctx, steps[data["step_index"]])
+            except StepFailure as f:
+                if f.kind == "quality":
+                    return describe(AGREED, "measured again on a plain load in a fresh session: same result")
+                return describe(NOT_POSSIBLE, f"the measurement could not be repeated ({str(f)[:120]})")
+            return describe(DISAGREED, "measured again on a plain load in a fresh session and it passed")
+        finally:
+            await _safe(context.close())
 
     async def _run_attempt(self, test: ExecutableTest, ctx: ExecutionContext, attempt: int) -> dict[str, Any]:
         s = ctx.settings
@@ -369,6 +458,16 @@ class PlaywrightAdapter(ExecutionAdapter):
         if failure is None:
             raw["status"] = ResultStatus.PASSED.value
             raw["actual"] = "All steps passed; expected behaviour observed."
+            try:
+                on_login = bool(await page.locator("input[type=password]").count()) and \
+                    await page.locator("input[type=password]").first.is_visible()
+            except Exception:
+                on_login = False
+            reason = unchecked_pass_reason([st.model_dump() if hasattr(st, "model_dump") else st for st in steps],
+                                           step_results, requires_auth=bool(test.requires_auth), on_login_page=on_login,
+                                           category=test.category)
+            if reason:  # a pass that proves nothing is "not checked", never a pass
+                raw["environment"]["verification"] = {"pass_checked": False, "reason": reason}
             if tracing:
                 await _safe(context.tracing.stop())
         else:

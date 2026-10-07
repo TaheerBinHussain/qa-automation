@@ -39,6 +39,8 @@ from app.services.reports.comparison import compare_runs, previous_run, run_tren
 from app.services.reports.insights import (
     AREAS,
     access_verdict,
+    invalid_verdict,
+    run_validity,
     PLAIN_ERROR,
     area_of,
     build_insights,
@@ -200,6 +202,7 @@ def build_report_data(db: Session, run: TestRun) -> dict:
             "priority": t.priority if t else "P2", "origin": t.origin if t else "", "status": r.status, "severity": r.severity,
             "error_type": r.error_type, "error_message": r.error_message, "url": r.url, "target_url": t.target_url if t else "",
             "risk": t.risk if t else "", "signature": r.failure_signature, "duration_ms": r.duration_ms, "audit": audit_of(r),
+            "verification": (r.environment or {}).get("verification"), "requires_auth": bool(t and t.requires_auth),
             "reproduce": [humanize(s, test_data) for s in reproduce_steps(snap, r.failed_step_index)],
             "expected": r.expected, "actual": concise_actual(r.actual, r.error_message),
             "ai": {"classification": a.classification, "hypothesis": a.root_cause_hypothesis, "confidence": a.confidence,
@@ -217,6 +220,10 @@ def build_report_data(db: Session, run: TestRun) -> dict:
     pages_discovered = len(app_map.get("pages", []))
     insights = build_insights(human_rows, counts=headline, pages_discovered=pages_discovered)
     insights["verdict"] = access_verdict(app_map, insights["verdict"])
+    invalid = run_validity(human_rows, app_map)
+    if invalid:
+        insights["verdict"] = invalid_verdict(invalid)
+        insights["score"] = {"score": None, "grade": "—", "reason": "No score: the run was not valid."}
     rows_by_key = {h["test_id"]: h for h in human_rows}
     log_index: dict[str, str] = {}
 
@@ -455,6 +462,10 @@ def build_report_data(db: Session, run: TestRun) -> dict:
     data["consistency_errors"] = consistency_errors(data)
     if data["consistency_errors"]:
         logger.error("report %s is inconsistent: %s", run.run_key, data["consistency_errors"])
+        # The report's own numbers disagree: no verdict or score can be trusted.
+        data["overview"]["verdict"] = invalid_verdict(
+            (invalid or []) + [f"the report's own counts disagree ({data['consistency_errors'][0]})"])
+        data["overview"]["quality_score"] = {"score": None, "grade": "—", "reason": "No score: the run was not valid."}
     # Report keys are platform-defined (e.g. the 'session' test category), so only values are scrubbed.
     # Personal data is redacted at display time, and only in content captured from the site.
     return redact_obj(data, mask_keys=False, pii_keys=CAPTURED_CONTENT_KEYS)

@@ -571,7 +571,8 @@ def handle_execution(db: Session, job: Job) -> dict:
         allow_destructive=cfg.get("allow_destructive", False), origin_rules=cfg.get("origin_rules") or {},
         overlays=cfg.get("overlays") or {},
         session_spacing_ms=cfg.get("session_spacing_ms", 1500), user_agent_suffix=cfg.get("user_agent_suffix", ""),
-        locale=cfg.get("locale", "en-US"), test_email=policy.test_email, baseline=_baseline_for(db, project.id))
+        locale=cfg.get("locale", "en-US"), test_email=policy.test_email, baseline=_baseline_for(db, project.id),
+        environment_type=run.config.get("environment_type") or "production")
     storage = get_storage()
     pending_evidence: dict[tuple[str, int], list[str]] = {}
     cancelled = _Throttled(job.id, run.id)
