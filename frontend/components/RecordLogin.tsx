@@ -145,18 +145,22 @@ export function RecordLogin({ projectId, envs, onSaved, onClose }: { projectId: 
         <span className="mono flex-1 truncate rounded bg-surface px-2 py-1">{pageUrl}</span>
         <span className="text-ink-muted">{steps} step(s) recorded</span>
       </div>
-      <div tabIndex={0} onKeyDown={onKey} className="rounded border border-line outline-none focus:ring-2 focus:ring-brand" aria-label="Remote browser: click to use it, then type">
+      <div tabIndex={0} onKeyDown={onKey} className="relative rounded border border-line outline-none focus:ring-2 focus:ring-brand" aria-label="Remote browser: click to use it, then type">
+        {chooser && <div role="listbox" aria-label="Options of the dropdown you clicked"
+          className="absolute z-10 max-h-72 w-72 overflow-y-auto rounded border-2 border-brand bg-white p-1 text-sm shadow-xl"
+          style={{ left: `${Math.min(chooser.x / rec.width, 0.7) * 100}%`, top: `${Math.min(chooser.y / rec.height, 0.6) * 100}%` }}>
+          <div className="px-2 py-1 text-xs font-medium text-ink-muted">Choose an option</div>
+          {chooser.options.map((o, i) => <button key={i} type="button" disabled={o.disabled} role="option" aria-selected={false}
+            className="block w-full rounded px-2 py-1 text-left hover:bg-brand-soft disabled:opacity-40"
+            onClick={(e) => { e.stopPropagation(); send({ type: "select", x: chooser.x, y: chooser.y, value: o.value }); setChooser(null); }}>
+            {o.label || "(empty)"}</button>)}
+          <button type="button" className="mt-1 block w-full rounded px-2 py-1 text-left text-ink-muted hover:bg-surface"
+            onClick={(e) => { e.stopPropagation(); setChooser(null); }}>Close</button>
+        </div>}
         {frame ? <img src={frame} alt="The page in the recording browser" className="block w-full cursor-pointer select-none" draggable={false}
           onClick={(e) => { (e.currentTarget.parentElement as HTMLElement).focus(); flushTyped(); send({ type: "click", ...point(e) }); }}
           onWheel={(e) => send({ type: "scroll", dy: e.deltaY })} /> : <div className="p-8 text-center text-sm text-ink-muted">Opening the page…</div>}
       </div>
-      {chooser && <div className="rounded border border-brand bg-white p-2 text-sm shadow">
-        <div className="mb-1 font-medium">Choose an option in the dropdown you clicked:</div>
-        <div className="flex max-h-48 flex-wrap gap-1 overflow-y-auto">
-          {chooser.options.map((o, i) => <Button key={i} size="sm" variant="ghost" disabled={o.disabled}
-            onClick={() => { send({ type: "select", x: chooser.x, y: chooser.y, value: o.value }); setChooser(null); }}>{o.label || "(empty)"}</Button>)}
-          <Button size="sm" variant="ghost" onClick={() => setChooser(null)}>Close</Button>
-        </div></div>}
       <Callout tone="info">Click a field in the picture, then type. When you see a page that only signed-in users see, save. Your typing goes straight to
         the browser on the server; passwords are stored encrypted and never shown again.</Callout>
       <ErrorBox error={error} />
