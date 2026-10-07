@@ -236,7 +236,7 @@ async def audit_seo(page: Page, mode: str | None) -> AuditResult:
     elif not 10 <= len(t) <= 70:
         advisory.append(f"Title length {len(t)} characters (recommended 10-70)")
     if not info["description"]:
-        required.append("Missing meta description")
+        required.append("Missing or empty meta description")
     elif not 50 <= len(info["description"]) <= 160:
         advisory.append(f"Meta description length {len(info['description'])} (recommended 50-160)")
     if "width=device-width" not in info["viewport"]:
@@ -261,7 +261,7 @@ async def audit_seo(page: Page, mode: str | None) -> AuditResult:
     names = ["Title present", "Title length 10-70", "Meta description present", "Meta description length 50-160",
              "Responsive viewport meta", "Language attribute", "Has an H1", "Single H1", "Indexable (no noindex)",
              "Canonical URL", "Open Graph title", "Open Graph image", "Favicon", "Images have alt text"]
-    keys = ["Missing <title>", "Title length", "Missing meta description", "Meta description length", "viewport", "lang",
+    keys = ["Missing <title>", "Title length", "Missing or empty meta description", "Meta description length", "viewport", "lang",
             "No <h1>", "<h1> headings", "noindex", "canonical", "Open Graph title", "Open Graph image", "favicon", "alt text"]
     items = []
     for name, key in zip(names, keys):

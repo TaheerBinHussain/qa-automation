@@ -325,7 +325,7 @@ SEO_FIXES: list[tuple[str, str, str]] = [
      "The title is the clickable text in search results and the browser tab."),
     ("Title length", "Make the <title> (in the page <head>) 10–70 characters long.",
      "Titles outside this range are cut off or uninformative in search results."),
-    ("Missing meta description", "Add a <meta name=\"description\"> tag inside the page <head>.",
+    ("meta description", "Add a <meta name=\"description\" content=\"…\"> tag with real text inside the page <head>.",
      "Search engines show the description under the title; without it they pick text from the page."),
     ("Meta description length", "Make the meta description (in the page <head>) 50–160 characters long.",
      "Descriptions outside this range are cut off or too thin in search results."),

@@ -34,6 +34,12 @@ _LIVELY = """<div id="strip">""" + "".join(f'<span class="feat" style="display:n
 <p style="height:900px">Categories below.</p>
 <a href="#Kids" data-toggle="collapse" id="kids-toggle" onclick="var k=document.getElementById('Kids');k.style.display=k.style.display==='block'?'none':'block'">Kids</a>
 <div id="Kids" class="collapse" style="display:none"><a href="/products">Kids tops</a></div>
+<div id="hero"><a href="#hero" data-slide="prev" class="carousel-control">Previous</a><p>Summer sale</p></div>
+<button type="button" id="contact-open" onclick="document.getElementById('contact').style.display='block'">Contact</button>
+<div id="contact" role="dialog" style="display:none;position:fixed;top:20%;left:20%;background:#fff;padding:16px;border:1px solid #333">
+  <button type="button" aria-label="Close" onclick="this.parentNode.style.display='none'">Close</button>
+  <p>Write to us</p><button type="button" onclick="this.parentNode.style.display='none'">Close</button></div>
+<div id="login-dialog" role="dialog" style="display:none"><button type="button">Close</button></div>
 <script>let tick = 0; setInterval(() => { tick++; document.querySelectorAll('.feat').forEach((e, i) =>
   e.style.display = i <= tick % 6 ? 'inline' : 'none'); }, 500);</script>"""
 
@@ -98,6 +104,8 @@ def extra_checks(run) -> list[str]:
     titles = [sp["title"] for sp in run.specs]
     problems += [f"a carousel's own changes taken for a filter: {t}" for t in titles if "filters the list" in t]
     problems += [f"an accordion toggle taken for a scroll link: {t}" for t in titles if "scrolls to the #Kids" in t]
+    problems += [f"a carousel control or a section already in view taken for a scroll link: {t}" for t in titles
+                 if "scrolls to the #hero" in t]
     # Independent confirmation: the image that fails only inside the page is never a confirmed defect.
     problems += [f"an unconfirmed failure became a defect: {f['key']}" for f in run.insights["key_findings"]
                  if "guarded.png" in f["key"]]

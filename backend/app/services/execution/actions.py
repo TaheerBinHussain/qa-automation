@@ -413,11 +413,13 @@ async def execute_step(ctx: StepContext, step: TestStep) -> dict:
                 raise StepFailure(f"Expected {describe_locator(step.locator)} to be hidden", kind="assertion", actual="visible")
             await page.wait_for_timeout(200)
     if a == "assert_count":
-        target = build_locator(page, step.locator)  # type: ignore[arg-type]
+        # Visible elements only, as discovery counted them (hidden dialogs' "Close" buttons are not on screen).
+        target = build_locator(page, step.locator).locator("visible=true")  # type: ignore[arg-type]
         try:
             await expect(target).to_have_count(int(value or 0), timeout=timeout)
         except AssertionError as exc:
-            raise StepFailure(f"Expected {value} matching elements", kind="assertion", actual=str(await target.count())) from exc
+            raise StepFailure(f"Expected {value} visible matching elements", kind="assertion",
+                              actual=str(await target.count())) from exc
         return meta
 
     if a in INTERACTIONS or a in ("assert_visible", "assert_in_viewport", "assert_validation_message"):

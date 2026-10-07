@@ -284,9 +284,12 @@ EXTRACT_JS = r"""
     // In-page links to visible sections; not disclosure toggles (accordions) whose "target" is a hidden panel.
     fragment_targets: Array.from(new Set(Array.from(document.querySelectorAll('a[href*="#"]'))
       .filter(a => a.pathname === location.pathname && a.hash.length > 1
-        && !['data-toggle', 'data-bs-toggle', 'aria-controls', 'aria-expanded'].some(x => a.hasAttribute(x)))
+        && !['data-toggle', 'data-bs-toggle', 'aria-controls', 'aria-expanded', 'data-slide', 'data-bs-slide', 'data-slide-to',
+             'data-bs-slide-to'].some(x => a.hasAttribute(x)) && a.getAttribute('role') !== 'button')
       .map(a => decodeURIComponent(a.hash.slice(1)))))
-      .filter(id => { const t = document.getElementById(id); return t && t.getClientRects().length > 0; }),
+      // Only sections below the first screen: for one already in view, "scrolls to it" could never be observed.
+      .filter(id => { const t = document.getElementById(id); return t && t.getClientRects().length > 0
+        && t.getBoundingClientRect().top > window.innerHeight; }),
   };
 }
 """

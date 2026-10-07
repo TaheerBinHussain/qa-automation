@@ -1177,8 +1177,12 @@ class Crawler:
                         c[e["accessible_name"]] = c.get(e["accessible_name"], 0) + 1
                 return c
             bc, ac = counts(before), counts(after)
+            # A filter leaves a list on screen with a different length; a count falling to 0 (a dialog's controls
+            # vanishing as it closes) or the clicked control's own name is not a filter (Pilot: demoblaze "Close").
+            clicked = (trig.get("accessible_name") or "").strip()
             count_changes = {n: {"before": bc.get(n, 0), "after": ac.get(n, 0)} for n in set(bc) | set(ac)
-                             if max(bc.get(n, 0), ac.get(n, 0)) >= 2 and bc.get(n, 0) != ac.get(n, 0)}
+                             if max(bc.get(n, 0), ac.get(n, 0)) >= 2 and bc.get(n, 0) != ac.get(n, 0)
+                             and ac.get(n, 0) > 0 and bc.get(n, 0) > 0 and n.strip() != clicked}
             if count_changes and not revealed_raw:
                 # Counts that keep changing by themselves (a rotating carousel) are not a filter the click applied.
                 await page.wait_for_timeout(1500)
