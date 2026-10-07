@@ -291,3 +291,34 @@ def test_a_login_chosen_from_a_dropdown_can_be_recorded_and_replayed():
 
     with serve(app) as base:
         asyncio.run(main(base))
+
+
+def test_only_the_attempt_that_signed_in_is_kept():
+    """Proof recordings: saucedemo had two empty Login clicks first; Rahul Shetty three tries; Toolshop a detour through
+    registering an account. Replaying those would repeat the failures, or register a new account each time."""
+    from app.services.login_recording import clean_steps
+
+    L, R = "https://s.test/login", "https://s.test/register"
+
+    def st(action, sel, url=L, value="", tag="input", type_="text", name=""):
+        return {"action": action, "selectors": [sel], "value": value, "url": url, "tag": tag, "type": type_, "name": name}
+
+    sauce = [st("click", "#go", tag="input", type_="submit"), st("click", "#go", tag="input", type_="submit"),
+             st("fill", "#user", value="p"), st("fill", "#user", value="problem_user"),
+             st("fill", "#pw", value="secret_sauce", type_="password"), st("click", "#go", tag="input", type_="submit")]
+    assert [(s["action"], s["selectors"][0], s["value"]) for s in clean_steps(sauce)] == [
+        ("fill", "#user", "problem_user"), ("fill", "#pw", "secret_sauce"), ("click", "#go", "")]
+    tries = [st("fill", "#user", value="rahul"), st("fill", "#pw", value="bad", type_="password"),
+             st("click", "label.terms", tag="label"), st("check", "#terms", type_="checkbox"),
+             st("click", "#in", type_="submit"), st("fill", "#pw", value="learning", type_="password"),
+             st("click", "#in", type_="submit")]
+    kept = clean_steps(tries)
+    assert [(s["action"], s["selectors"][0]) for s in kept] == [("fill", "#user"), ("check", "#terms"), ("fill", "#pw"),
+                                                                ("click", "#in")]
+    assert kept[2]["value"] == "learning"
+    detour = [st("click", "#register", tag="a", name="Register your account"), st("fill", "#first", url=R, value="Ann"),
+              st("click", "#reg", url=R, tag="button", type_="submit", name="Register"),
+              st("fill", "#email", value="a@b.test"), st("fill", "#pw", value="pw-123456", type_="password"),
+              st("click", "#login", type_="submit", name="Login")]
+    assert [s["selectors"][0] for s in clean_steps(detour)] == ["#email", "#pw", "#login"]
+    assert clean_steps(detour)[0]["url"] == L  # the replay starts on the page where the final attempt began

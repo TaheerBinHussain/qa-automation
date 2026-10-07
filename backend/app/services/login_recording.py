@@ -64,10 +64,18 @@ RECORD_JS = r"""
   };
   const describe = (el) => ({
     selectors: selectors(el), tag: el.tagName.toLowerCase(), type: (el.getAttribute('type') || '').toLowerCase(),
+    url: location.href,
     name: (el.getAttribute('aria-label') || el.getAttribute('name') || el.getAttribute('placeholder') ||
            (el.innerText || '').trim().slice(0, 40) || '').slice(0, 60),
   });
   const send = (step) => { try { window.__qaRecord(step); } catch (e) {} };
+  // Typing is recorded as it happens (not when the field is left), so it always comes before the click that submits.
+  document.addEventListener('input', (ev) => {
+    const el = ev.target; if (!el || !el.tagName) return;
+    const tag = el.tagName.toLowerCase();
+    if ((tag === 'input' && !/^(checkbox|radio|file|range)$/i.test(el.type)) || tag === 'textarea')
+      send({action: 'fill', value: el.value, ...describe(el)});
+  }, true);
   document.addEventListener('change', (ev) => {
     const el = ev.target; if (!el || !el.tagName) return;
     const tag = el.tagName.toLowerCase();
@@ -97,20 +105,45 @@ def _secret_step(step: dict) -> bool:
                                                                                              step.get("name", ""), re.I)))
 
 
-def clean_steps(raw: list[dict]) -> list[dict]:
-    """Repeated fills of one field collapse to the last value; clicks on a field just typed into are dropped."""
-    out: list[dict] = []
-    filled: dict[str, str] = {}
-    for st in raw:
+def _final_attempt(raw: list[dict]) -> list[dict]:
+    """Only the attempt that signed in: the steps on the page where something was last entered, and everything after.
+    Earlier tries, detours (a registration, a forgotten-password page) and empty submits are not kept."""
+    inputs = [i for i, st in enumerate(raw) if st.get("action") in ("fill", "select", "check", "uncheck")]
+    if not inputs:
+        return raw  # a login made of clicks only (choose a role, press a button)
+    anchor = inputs[-1]
+    start = anchor
+    while start > 0 and raw[start - 1].get("url") == raw[anchor].get("url"):
+        start -= 1
+    block = raw[start:]
+    # Within it, each field keeps its last value; a control clicked again later was an earlier try.
+    last_input = {}
+    for i, st in enumerate(block):
+        if st.get("action") in ("fill", "select", "check", "uncheck"):
+            last_input[(st.get("selectors") or [""])[0]] = i
+    pos = anchor - start
+    out = []
+    for i, st in enumerate(block):
         key = (st.get("selectors") or [""])[0]
-        if st["action"] == "fill" and filled.get(key) == st.get("value", ""):
-            continue  # the same value reported again (Enter, then the browser's own change event)
+        if st.get("action") in ("fill", "select", "check", "uncheck") and last_input.get(key) != i:
+            continue
+        if st.get("action") in ("click", "press") and i < pos and (
+                any((b.get("selectors") or [""])[0] == key and b.get("action") in ("click", "press") for b in block[i + 1:])
+                or st.get("tag") == "label"):
+            continue
+        out.append(st)
+    return out
+
+
+def clean_steps(raw: list[dict]) -> list[dict]:
+    """The final sign-in attempt (see _final_attempt); repeated fills of one field collapse to the last value; clicks
+    on a field just typed into are dropped; nothing typed appears in a selector."""
+    out: list[dict] = []
+    for st in _final_attempt(raw):
+        key = (st.get("selectors") or [""])[0]
         if st["action"] == "fill" and out and out[-1]["action"] == "fill" and (out[-1].get("selectors") or [""])[0] == key:
             out[-1] = {**out[-1], "value": st.get("value", "")}
-            filled[key] = st.get("value", "")
             continue
-        if st["action"] == "fill":
-            filled[key] = st.get("value", "")
         if st["action"] == "click" and st.get("tag") in ("input", "textarea") and st.get("type") not in (
                 "submit", "button", "image", "checkbox", "radio"):
             continue
@@ -118,7 +151,7 @@ def clean_steps(raw: list[dict]) -> list[dict]:
         sels = [x for x in (st.get("selectors") or []) if not any(v in x for v in typed)][:8]  # nothing typed in a selector
         out.append({"action": st["action"], "selectors": sels, "value": st.get("value", ""),
                     "name": st.get("name", "")[:60], "tag": st.get("tag", ""), "type": st.get("type", ""),
-                    "secret": _secret_step(st)})
+                    "secret": _secret_step(st), "url": st.get("url", "")})
     return out
 
 
@@ -364,9 +397,15 @@ class Recording:
             steps = clean_steps(self.steps)
             if not steps:
                 raise ValueError("No sign-in steps were recorded: type the user name and password in the window")
+            if any(re.search(r"regist|sign.?up|create (an )?account|forgot|reset", st.get("name", ""), re.I)
+                   and st["action"] == "click" for st in steps):
+                raise ValueError("The recording includes registering or resetting an account, which would be repeated "
+                                 "every time the session is renewed. Record again and only sign in with an existing account.")
+            first = steps[0].get("url") or ""
+            start = first if first and self.scope.is_url_allowed(first) else self.start_url
             state = await self._ctx.storage_state()
-            return {"start_url": self.start_url, "steps": steps, "storage_state": state,
-                    "check": {"url": url, "login_url": self.start_url, "logout_seen": bool(_LOGOUT.search(body + " " + names))}}
+            return {"start_url": start, "steps": steps, "storage_state": state,
+                    "check": {"url": url, "login_url": start, "logout_seen": bool(_LOGOUT.search(body + " " + names))}}
 
     async def close(self) -> None:
         for closer in (self._ctx and self._ctx.close, self._browser and self._browser.close, self._pw and self._pw.stop):
