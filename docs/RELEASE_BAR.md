@@ -18,6 +18,8 @@
 | 2 | books.toscrape.com | static catalogue | RUN-2026-000041 | 5 real / 0 false | 2 | nothing | valid, scored (correct) | **failed** |
 | 3 | demo.ghost.io | blog / CMS | RUN-2026-000042 | 9 real / 0 false | 0 | nothing | valid, scored (correct) | **met** |
 | 4 | opensource-demo.orangehrmlive.com | web app with demo login | RUN-2026-000043 | 11 real / 0 false | 0 | nothing | **scored but should have been not valid** (login failed) | **failed** |
+| 5 | demo.playwright.dev/todomvc | single-page app | RUN-2026-000044 | 6 real / 0 false | 1 | nothing | valid, scored (correct) | **failed** |
+| 6 | uitestingplayground.com | practice web app | (no run) | — | — | nothing | not tested: invalid certificate, correctly refused, no score | met (abstained) |
 
 **How passes are judged:** a pass checks its title when its checks observe what the title claims. "Verify navigation
 to X" that opens X by its address and checks its title and heading counts as checked: the destination loads with the
@@ -85,3 +87,21 @@ right content. A check that was already true before the action it should confirm
     (test_self_checks).
 - **Created on the site:** nothing. The empty login submit is stopped by the page's own "Required" check (no request
   sent).
+
+### 5. demo.playwright.dev/todomvc (RUN-2026-000044)
+- **Real (hand-checked):**
+  - no nosniff or frame protection;
+  - footer text at 1.69:1 contrast;
+  - no meta description and no viewport meta tag;
+  - no visible keyboard focus (links have neither an outline nor a shadow).
+- **Pass that didn't check its title:** "Verify input field for adding todos is visible and functional" only checked that
+  the field is shown. Fixed: a test claiming behaviour ("functional", "works") with no action and only presence checks
+  is retitled "…: shown (behaviour not checked)" (test_discovery_generic).
+- **Created on the site:** nothing.
+
+### 6. uitestingplayground.com (no run)
+- Discovery refused the site: its TLS certificate isn't valid for `uitestingplayground.com` (confirmed by hand with a
+  plain TLS connection: "Hostname mismatch"). That's a site-side misconfiguration. The platform tested nothing, gave no
+  score, and said why. That's the required "abstain" behaviour, but it also means this site measured nothing about
+  test accuracy.
+- The message is now plain language ("the site's security certificate is not valid for its address").

@@ -259,6 +259,9 @@ def test_titles_must_match_what_the_steps_check():
     _, rep = run("Verify images", [go, {"action": "assert_http_ok", "description": "Verify there are no broken image links"},
                                    {"action": "audit_images"}])
     assert not rep.needs_review  # "no broken ..." is what assert_http_ok checks (Pilot 2, the-internet TC-0020)
+    spec, rep = run("Verify input field for adding todos is visible and functional",
+                    [go, {"action": "assert_visible", "description": "The input is shown"}])
+    assert spec["title"].endswith("shown (behaviour not checked)")  # nothing was typed (release bar: TodoMVC)
     _, rep = run("Verify link navigation", [go, {"action": "click"}, {"action": "assert_url", "value": "Elemental Selenium"}])
     assert rep.needs_review
 

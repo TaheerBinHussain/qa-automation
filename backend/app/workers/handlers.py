@@ -247,6 +247,9 @@ def no_pages_reason(app_map: dict) -> str:
     if visits and all("Timeout" in (e.get("error") or "") for e in visits):
         return (f"Discovery mapped no pages: the site did not respond in time ({len(visits)} attempt(s), the last "
                 "with a longer wait). It may be down or overloaded; run discovery again later.")
+    if visits and any("ERR_CERT" in (e.get("error") or "") for e in visits):
+        return ("Discovery mapped no pages: the site's security certificate is not valid for its address (a problem on "
+                "the site's side), so the platform did not open it. Nothing was tested.")
     if visits:
         return f"Discovery mapped no pages: the start page could not be loaded ({(visits[0].get('error') or '').splitlines()[0][:200]})."
     return "Discovery mapped no pages: check the start URL, the allowed domains and the excluded paths."
