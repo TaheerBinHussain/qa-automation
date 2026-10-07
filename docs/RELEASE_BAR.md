@@ -301,3 +301,44 @@ right content. A check that was already true before the action it should confirm
     (test_self_checks).
 - **Created on the site:** nothing. Empty submits of the registration and login forms were rejected, and the invalid
   newsletter email was stopped by the browser (checked by hand).
+
+## Round 2 result
+
+- **The bar was not met.** No site in round 2 was clean: sites 1, 2, 3, 5 and 6 failed, and site 4 abstained (robots.txt).
+  Round 1 ended with three sites in a row that met the bar, but round 2's first site failed, so the count restarted.
+- **Confirmed causes:** 50 in total, all checked by hand; **10 false (20%)**. Nine were on site 1 (pages and links
+  that redirect off the site, an inexact locator, a path matched inside a host name) and one on site 6 (an icon-only
+  control). After site 1's fixes: **1 false of 36**.
+- **Passes that didn't check their titles:** **30 of 404** (site 1: 25, all from the off-site redirect bug; site 2: 2;
+  site 3: 2; site 5: 1), each fixed generally.
+- **Created on any site:** nothing. Two contact-form submits with an invalid email reached automationintesting.online
+  and were rejected (HTTP 400). Safe mode allows a few invalid-data submits as validation checks (owner decision
+  pending).
+- **Logins (four sites with a published demo login):** the platform's login failed on two (practicetest, CURA). It
+  worked on automationintesting.online, but a dead saved session was then reused; it worked on expandtesting, but the
+  signed-in area was never reached for lack of time. All are fixed generally. After the fixes, the platform's login
+  function signs in on practicetest, CURA and automationintesting.online, and the saved session works (checked once
+  on each site, no tests re-run).
+- **Validity:**
+  - Three runs were correctly "not valid" (all for platform reasons, now fixed).
+  - One run was valid and correctly scored (webscraper).
+  - One run was scored while its signed-in area went untested and unmentioned (expandtesting, now fixed).
+  - One site was refused by its robots.txt.
+- **AI spend:** about $0.12 for the five runs.
+
+### Functional coverage (behavioural tests only, round 2)
+Navigation, functional, login, validation, negative, boundary, error-handling, session and regression tests across the
+five runs (188 tests):
+
+| Outcome | Tests | Share |
+|---|---|---|
+| Real verdict (104 passed, 7 "defect") | 111 | 59% |
+| Needs review or test issue | 18 | 10% |
+| Not checked | 4 | 2% |
+| Skipped (safe mode: would send data or log in) | 55 | 29% |
+
+- **Only 2 of the 7 behavioural "defects" were real** (the broken images on expandtesting). Five were false: four on
+  site 1 and the Swagger toggle.
+- **Rule-based tests:** 94 of 147 reached a real verdict (64%).
+- **AI-written tests:** 17 of 41 (41%).
+- Signed-in behaviour was barely covered: the logins failed or the session was dead on three of four login sites.
