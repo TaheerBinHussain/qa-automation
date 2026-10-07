@@ -166,6 +166,7 @@ right content. A check that was already true before the action it should confirm
 |---|---|---|---|---|---|---|---|---|
 | 1 | practicetestautomation.com | blog and practice pages with demo login | RUN-2026-000047 | 5 real / **9 false** | **25** | nothing | not valid, not scored (correct verdict; the login failure was the platform's) | **failed** |
 | 2 | katalon-demo-cura.herokuapp.com | healthcare booking demo with demo login | RUN-2026-000048 | 5 real / 0 false | **2** | nothing | not valid, not scored (correct verdict; the login failure was the platform's) | **failed** |
+| 3 | automationintesting.online | B&B booking site with admin login | RUN-2026-000049 | 7 real / 0 false | **2** | nothing (2 invalid contact submits rejected with 400) | not valid, not scored (correct verdict; both causes were the platform's) | **failed** |
 
 ## Round 2 site notes
 
@@ -221,3 +222,32 @@ right content. A check that was already true before the action it should confirm
   autocomplete) before any text box (test_login_obstacles). By hand, the login works.
 - **Created on the site:** nothing. The one data-sending step was an empty login submit. It was not repeated and not
   counted ("not checked").
+
+### 3. automationintesting.online (RUN-2026-000049)
+- **Real (hand-checked):**
+  - low-contrast footer links (3.43:1);
+  - unlabeled date fields and message box on the booking and contact forms;
+  - icon-only social links without names on every page;
+  - missing nosniff and frame protection headers;
+  - the "Amenities" menu link points to `/#amenities`, a section that doesn't exist on the page.
+- **False confirmed defects:** none. Five admin-page audit failures were correctly "not confirmed": they were measured
+  while signed out.
+- **Passes that didn't check their titles:**
+  - "No broken links" on /admin/rooms;
+  - "/admin/rooms loads without errors".
+  - Both ended on the login page. The site draws its login form only after checking the session, and these fast tests
+    were over before it appeared.
+  - Fixed: for signed-in tests the page is allowed to settle before "did it end on a login page?" is judged, and a
+    test sent to a signed-in page that ends at the login address counts as ended on a login page (test_self_checks).
+- **Validity:** "not valid" (correct verdict), but both reasons were platform bugs:
+  - **Addresses scrubbed.** Every value of the credential, the user name `admin` included, was treated as a secret, so
+    `/admin` was stored as `/[REDACTED]` and discovery then visited `/[REDACTED]/report`. The demo password `password`
+    was scrubbed from the markup (`type="password"`) too. Fixed: a user name is not a secret (an email address still
+    is), and a credential that is a markup word (`admin`, `password`, `login`, …) hides nothing and isn't scrubbed
+    (test_self_checks).
+  - **A dead session reused.** The session saved during discovery was reused 25 minutes later, after the site had
+    ended it (a server-side token, no expiry on the cookie). Fixed: a cached session is reused only if the login page
+    no longer asks for a login; otherwise the run signs in afresh (test_self_checks).
+- **Created on the site:** nothing. Two "invalid email" tests submitted the contact form with `not-an-email`. The site
+  rejected both (HTTP 400). Safe mode deliberately allows a limited number of submits with invalid data as validation
+  checks. A site without server-side validation would have stored them; that's a policy question for the owner.

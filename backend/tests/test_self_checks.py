@@ -239,3 +239,96 @@ def test_a_named_locator_prefers_the_exact_name_and_a_path_is_not_found_in_the_h
         asyncio.run(PlaywrightAdapter().execute([test], ctx))
     final = next(r for r in results if r["is_final"])
     assert final["status"] == "PASSED", final.get("error_message")
+
+
+def test_demo_credentials_made_of_markup_words_do_not_scrub_the_site():
+    """Release bar round 2, site 3 (automationintesting.online, demo login admin / password): /admin was stored as
+    /[REDACTED], discovery then visited /[REDACTED]/report, and the run was declared not valid."""
+    from app.core.redaction import redact_text, secret_registry
+    from app.services.secrets import _register_values
+
+    _register_values({"username": "admin", "password": "password"})
+    _register_values({"username": "jane@corp.test", "password": "Xy7-long-secret"})
+    try:
+        out = redact_text('https://s.test/admin/rooms <input type="password" name="password"> user jane@corp.test '
+                          'typed Xy7-long-secret')
+        assert "https://s.test/admin/rooms" in out and 'name="password"' in out
+        assert "jane@corp.test" not in out and "Xy7-long-secret" not in out
+    finally:
+        secret_registry.unregister("jane@corp.test", "Xy7-long-secret")
+
+
+def test_a_saved_session_the_site_has_ended_is_not_reused():
+    """Release bar round 2, site 3: the session saved during discovery was reused 25 minutes later; the site had ended
+    it (a server-side token, no expiry on the cookie), so every signed-in test ended on the login page."""
+    import asyncio
+
+    from fastapi import FastAPI, Request
+    from fastapi.responses import HTMLResponse
+
+    from app.services.credentials import _check_saved_session
+    from app.services.scope import Scope
+    from tests.sites.harness import serve
+
+    app = FastAPI()
+
+    @app.get("/admin", response_class=HTMLResponse)
+    def admin(request: Request):
+        if request.cookies.get("token") == "live":
+            return "<html><body><h1>Rooms</h1></body></html>"
+        return """<html><body><div id="app"></div><script>setTimeout(() => { document.getElementById('app').innerHTML =
+          '<input id="username"><input type="password" id="password"><button>Login</button>'; }, 300);</script></body></html>"""
+
+    def state(base, token):
+        return {"cookies": [{"name": "token", "value": token, "domain": "127.0.0.1", "path": "/", "expires": -1,
+                             "httpOnly": False, "secure": False, "sameSite": "Lax"}], "origins": []}
+
+    with serve(app) as base:
+        scope = Scope(["127.0.0.1"], allow_private=True)
+        assert asyncio.run(_check_saved_session(state(base, "ended"), base + "/admin", scope))
+        assert asyncio.run(_check_saved_session(state(base, "live"), base + "/admin", scope)) == ""
+
+
+def test_a_signed_in_test_that_ended_on_a_late_drawn_login_form_is_not_checked():
+    """Release bar round 2, site 3: /admin/rooms showed the login form only after a session check; fast tests ("loads
+    without errors", "no broken links") were over before it appeared and passed on the login page."""
+    import asyncio
+
+    from fastapi import FastAPI
+    from fastapi.responses import HTMLResponse
+
+    from app.services.execution.adapter import ExecutableTest, ExecutionContext, ExecutionSettings
+    from app.services.execution.browser import AuthConfig
+    from app.services.execution.playwright_adapter import PlaywrightAdapter
+    from app.services.scope import Scope
+    from tests.sites.harness import serve
+
+    app = FastAPI()
+
+    @app.get("/admin/rooms", response_class=HTMLResponse)
+    def rooms():
+        return """<html><head><title>Booking demo</title></head><body><div id="app">Loading</div><script>
+          setTimeout(() => { history.replaceState(null, '', '/admin'); document.getElementById('app').innerHTML =
+            '<input id="u"><input type="password" id="p"><button>Login</button>'; }, 400);</script></body></html>"""
+
+    steps = [{"action": "goto", "value": "/admin/rooms"}, {"action": "assert_title", "value": "Booking demo"}]
+    test = ExecutableTest("LATE", "LATE", "LATE", 1, "Page '/admin/rooms' loads without errors", "navigation", "P2", steps,
+                          {}, "x", "/admin/rooms", True, False)
+    results = []
+
+    async def ev(*a):
+        return {"artifact_id": "x", "kind": a[2]}
+
+    async def sink(t, raw):
+        results.append(raw)
+
+    with serve(app) as base:
+        ctx = ExecutionContext("r", "RUN-T", base, Scope(["127.0.0.1"], allow_private=True),
+                               ExecutionSettings(retries=0, workers=1, session_spacing_ms=0, trace_on_failure=False),
+                               ev, sink, lambda: False,
+                               auth=AuthConfig(auth_type="form_login", username="u", password="pw-123456",
+                                               login_url=base + "/admin"),
+                               auth_storage_state={"cookies": [], "origins": []})  # a session the site has ended
+        asyncio.run(PlaywrightAdapter().execute([test], ctx))
+    final = next(r for r in results if r["is_final"])
+    assert final["status"] == "PASSED" and final["environment"]["verification"]["pass_checked"] is False

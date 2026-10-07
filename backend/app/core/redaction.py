@@ -89,7 +89,7 @@ class SecretRegistry:
     def register(self, *values: str | None) -> None:
         with self._lock:
             for v in values:
-                if v and len(v) >= 4:
+                if redactable(v):
                     self._values.add(v)
 
     def unregister(self, *values: str | None) -> None:
@@ -106,12 +106,24 @@ class SecretRegistry:
 secret_registry = SecretRegistry()
 
 
+# Words a web page itself is made of (type="password", /admin, name="username"). A credential that is one of them hides
+# nothing anyone could not guess, and scrubbing it everywhere broke the pages: release bar round 2, site 3
+# (automationintesting.online, demo login admin / password) had /admin stored as /[REDACTED] and its form fields lost
+# their names.
+_MARKUP_WORDS = frozenset({"admin", "administrator", "password", "passwd", "user", "username", "login", "logout",
+                           "guest", "test", "demo", "root", "email", "account", "submit"})
+
+
+def redactable(secret: str | None) -> bool:
+    return bool(secret) and len(secret) >= 4 and secret.strip().lower() not in _MARKUP_WORDS
+
+
 def redact_text(text: str | None, *, extra_secrets: Iterable[str] = (), pii: bool = False) -> str:
     if not text:
         return text or ""
     out = text
     for secret in list(extra_secrets) + secret_registry.values():
-        if secret and len(secret) >= 4:
+        if redactable(secret):
             out = out.replace(secret, REDACTED)
     for pattern, repl in _PATTERNS:
         out = pattern.sub(repl, out)

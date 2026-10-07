@@ -20,6 +20,7 @@ import tempfile
 import time
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import urljoin, urlparse
 
 from playwright.async_api import Browser, async_playwright
 from pydantic import ValidationError
@@ -471,8 +472,16 @@ class PlaywrightAdapter(ExecutionAdapter):
             raw["status"] = ResultStatus.PASSED.value
             raw["actual"] = "All steps passed; expected behaviour observed."
             try:
+                if test.requires_auth:
+                    # A single-page app draws its login form only after checking the session: a fast test was over
+                    # before it appeared (release bar round 2, site 3: /admin/rooms "passed" on the login page).
+                    await wait_for_stable(page, 300, 3000)
                 on_login = bool(await page.locator("input[type=password]").count()) and \
                     await page.locator("input[type=password]").first.is_visible()
+                login_path = urlparse(ctx.auth.login_url).path.rstrip("/") if ctx.auth and ctx.auth.login_url else ""
+                target_path = urlparse(urljoin(ctx.base_url + "/", test.target_url or "")).path.rstrip("/")
+                if test.requires_auth and login_path and urlparse(page.url).path.rstrip("/") == login_path != target_path:
+                    on_login = True  # sent to a signed-in page, ended at the login address
             except Exception:
                 on_login = False
             reason = unchecked_pass_reason([st.model_dump() if hasattr(st, "model_dump") else st for st in steps],

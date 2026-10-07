@@ -32,6 +32,8 @@ def _register_values(value: Any) -> None:
         for k, v in value.items():
             if k in _NOT_SECRET_KEYS and not isinstance(v, (dict, list)):
                 continue
+            if k == "username" and isinstance(v, str) and "@" not in v:
+                continue  # a user name is not a secret (an email address is personal data and stays hidden)
             _register_values(v)
     elif isinstance(value, list):
         for v in value:

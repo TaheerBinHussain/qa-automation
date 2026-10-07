@@ -15,7 +15,8 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.models import AuthSession, Credential, Project
-from app.services.execution.browser import AuthConfig, launch_browser, new_isolated_context, perform_form_login
+from app.services.execution.browser import (AuthConfig, launch_browser, new_isolated_context, perform_form_login,
+                                           wait_for_stable)
 from app.services.scope import Scope
 from app.services.secrets import secret_store
 
@@ -82,6 +83,7 @@ async def _check_saved_session(state: dict, check_url: str, scope: Scope) -> str
             ctx = await new_isolated_context(browser, scope, auth=AuthConfig(auth_type="storage_state", storage_state=state))
             page = await ctx.new_page()
             await page.goto(check_url, wait_until="domcontentloaded", timeout=30000)
+            await wait_for_stable(page, 300, 4000)  # a single-page app draws its login form after load
             if await page.locator("input[type=password]").count() or re.search(r"log[-_]?in|sign[-_]?in|auth", page.url, re.I):
                 return "The saved signed-in session no longer works (the check page shows a login form); export a fresh one"
             return ""
@@ -112,7 +114,10 @@ def get_session_state(db: Session, cred: Credential, auth: AuthConfig, scope: Sc
             try:
                 state = secret_store.get(db, cached.secret_ref).get("storage_state")
                 # The site may end a session long before the platform's cache does (saucedemo: 10 minutes).
-                if not session_cookie_expired(state, now):
+                # The site may also end it with no expiry date on the cookie (a server-side token: release bar round
+                # 2, site 3, automationintesting.online). Reused only if the login page no longer asks for a login.
+                if not session_cookie_expired(state, now) and auth.login_url and not asyncio.run(
+                        _check_saved_session(state, auth.login_url, scope)):
                     return state, "Reused cached session"
             except KeyError:
                 pass
