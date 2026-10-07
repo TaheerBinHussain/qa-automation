@@ -255,7 +255,7 @@ function Credentials({ creds, envs, reload }: { creds: any[]; envs: any[]; reloa
       <p className="mb-3 text-xs text-ink-muted">Secrets are encrypted in the secret store, never shown again, never logged and never sent to the AI. Tests reference them as <span className="mono">{"{{credential.username}}"}</span> / <span className="mono">{"{{credential.password}}"}</span>.</p>
       <p className="mb-3 text-xs text-ink-muted"><b>Record login</b> is the recommended way to test signed-in pages: you sign in once in a browser shown here, and every run checks and, when needed, renews that session without guessing.</p>
       {stale.length > 0 && <Callout tone="bad" title="Record the login again" action={can("editor") && <Button size="sm" onClick={() => setRecording(true)}>Record login</Button>}>
-        The recorded login "{stale[0].name}" no longer works: its session has ended and repeating the recorded steps did not sign in (the password or the login page may have changed). Runs that need a signed-in user are not valid until it is recorded again.</Callout>}
+        The recorded login &ldquo;{stale[0].name}&rdquo; no longer works: its session has ended and repeating the recorded steps did not sign in (the password or the login page may have changed). Runs that need a signed-in user are not valid until it is recorded again.</Callout>}
       <Table head={["Name", "Type", "Config", "Last verified", ""]} empty="No credentials. Record a login or add one to test signed-in areas.">
         {creds.map((c) => (
           <tr key={c.id} className="border-b border-line last:border-0">

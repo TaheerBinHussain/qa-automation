@@ -122,7 +122,7 @@ export function RecordLogin({ projectId, envs, onSaved, onClose }: { projectId: 
   if (!rec) {
     return (
       <div className="space-y-3">
-        <p className="text-sm">A browser opens on the platform's server and is shown here. Sign in once, exactly as a user would. The platform keeps the
+        <p className="text-sm">A browser opens on the platform&rsquo;s server and is shown here. Sign in once, exactly as a user would. The platform keeps the
           signed-in session and the steps you took, encrypted. Before every run it checks that the session still works; when it has expired it repeats
           your steps. If that fails too, it asks you to record again. No AI is used for signing in.</p>
         <div className="grid gap-3 sm:grid-cols-2">
