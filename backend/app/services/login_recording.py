@@ -338,7 +338,7 @@ class Recording:
             pages = [p for p in self._ctx.pages if not p.is_closed()]
             if pages:
                 self.page = pages[-1]
-        return await self.page.screenshot(type="jpeg", quality=60, timeout=10000)
+        return await self.page.screenshot(type="jpeg", quality=50, timeout=10000, animations="disabled", caret="initial")
 
     async def act(self, ev: dict) -> dict | None:
         """One input from the dashboard: click, type, key, scroll, back, choose in a dropdown, or open an address
@@ -365,7 +365,7 @@ class Recording:
                     raise ValueError("The dropdown is no longer there")
                 await el.select_option(value=str(ev.get("value", "")))  # fires the change the recorder captures
             elif kind == "type":
-                await p.keyboard.type(str(ev.get("text", ""))[:500], delay=20)
+                await p.keyboard.type(str(ev.get("text", ""))[:500], delay=5)
             elif kind == "key":
                 key = str(ev.get("key", ""))
                 if key in ("Enter", "Tab", "Backspace", "Delete", "Escape", "ArrowUp", "ArrowDown", "ArrowLeft",

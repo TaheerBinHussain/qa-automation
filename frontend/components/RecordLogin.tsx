@@ -55,7 +55,7 @@ export function RecordLogin({ projectId, envs, onSaved, onClose }: { projectId: 
           live.current = false;
           break;
         }
-        await new Promise((r) => setTimeout(r, 300));
+        await new Promise((r) => setTimeout(r, 60));  // the next picture right away: one request at a time keeps the load even
       }
     };
     loop();
@@ -107,6 +107,16 @@ export function RecordLogin({ projectId, envs, onSaved, onClose }: { projectId: 
     }
   };
 
+  const [pasteBox, setPasteBox] = useState("");
+  const onPaste = (e: React.ClipboardEvent) => {
+    const text = e.clipboardData.getData("text");
+    if (text) {
+      e.preventDefault();
+      flushTyped();
+      send({ type: "type", text: text.slice(0, 500) });
+    }
+  };
+
   const save = async () => {
     setBusy(true);
     setError(null);
@@ -145,7 +155,7 @@ export function RecordLogin({ projectId, envs, onSaved, onClose }: { projectId: 
         <span className="mono flex-1 truncate rounded bg-surface px-2 py-1">{pageUrl}</span>
         <span className="text-ink-muted">{steps} step(s) recorded</span>
       </div>
-      <div tabIndex={0} onKeyDown={onKey} className="relative rounded border border-line outline-none focus:ring-2 focus:ring-brand" aria-label="Remote browser: click to use it, then type">
+      <div tabIndex={0} onKeyDown={onKey} onPaste={onPaste} className="relative rounded border border-line outline-none focus:ring-2 focus:ring-brand" aria-label="Remote browser: click to use it, then type">
         {chooser && <div role="listbox" aria-label="Options of the dropdown you clicked"
           className="absolute z-10 max-h-72 w-72 overflow-y-auto rounded border-2 border-brand bg-white p-1 text-sm shadow-xl"
           style={{ left: `${Math.min(chooser.x / rec.width, 0.7) * 100}%`, top: `${Math.min(chooser.y / rec.height, 0.6) * 100}%` }}>
@@ -161,6 +171,12 @@ export function RecordLogin({ projectId, envs, onSaved, onClose }: { projectId: 
           onClick={(e) => { (e.currentTarget.parentElement as HTMLElement).focus(); flushTyped(); send({ type: "click", ...point(e) }); }}
           onWheel={(e) => send({ type: "scroll", dy: e.deltaY })} /> : <div className="p-8 text-center text-sm text-ink-muted">Opening the page…</div>}
       </div>
+      <form className="flex items-end gap-2" onSubmit={(e) => { e.preventDefault(); if (pasteBox) { flushTyped(); send({ type: "type", text: pasteBox.slice(0, 500) }); setPasteBox(""); } }}>
+        <Field label="Type or paste text, then Send: it goes into the field you last clicked in the picture">
+          <Input value={pasteBox} onChange={(e) => setPasteBox(e.target.value)} placeholder="e.g. a user name or password" autoComplete="off" />
+        </Field>
+        <Button type="submit" size="sm" disabled={!pasteBox}>Send</Button>
+      </form>
       <Callout tone="info">Click a field in the picture, then type. When you see a page that only signed-in users see, save. Your typing goes straight to
         the browser on the server; passwords are stored encrypted and never shown again.</Callout>
       <ErrorBox error={error} />
