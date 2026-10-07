@@ -322,3 +322,50 @@ def test_only_the_attempt_that_signed_in_is_kept():
               st("click", "#login", type_="submit", name="Login")]
     assert [s["selectors"][0] for s in clean_steps(detour)] == ["#email", "#pw", "#login"]
     assert clean_steps(detour)[0]["url"] == L  # the replay starts on the page where the final attempt began
+
+
+def test_a_session_kept_in_session_storage_is_saved_and_restored():
+    """Proof site Toolshop keeps its sign-in token in sessionStorage, which a browser session does not carry: the saved
+    session never worked and every check signed in again."""
+    from playwright.async_api import async_playwright
+
+    from app.services.execution.browser import launch_browser
+    from app.services.login_recording import Recording, session_ok
+    from app.services.scope import Scope
+
+    app = FastAPI(docs_url=None, redoc_url=None)
+
+    @app.get("/app", response_class=HTMLResponse)
+    def spa():
+        return """<html><body style="margin:0"><div id="v"></div><script>
+          const draw = () => { const t = sessionStorage.getItem('token');
+            if (t && location.hash === '#/account') { v.innerHTML = '<h1>My account</h1><a href="#/out">Sign out</a>'; return; }
+            v.innerHTML = '<input id="e" style="position:absolute;left:10px;top:10px;width:200px;height:30px">'
+              + '<input id="p" type="password" style="position:absolute;left:10px;top:60px;width:200px;height:30px">'
+              + '<button id="go" style="position:absolute;left:10px;top:110px;width:100px;height:30px">Login</button>';
+            go.onclick = () => { if (p.value === 'welcome01') { sessionStorage.setItem('token', 'tok-' + e.value); location.hash = '#/account'; } }; };
+          window.onhashchange = draw; draw();</script></body></html>"""
+
+    async def main(base):
+        scope = Scope(["127.0.0.1"], allow_private=True)
+        rec = Recording(id="r3", org_id="o", project_id="p", environment_id="e", user_id="u", start_url=base + "/app",
+                        scope=scope)
+        await rec.start()
+        try:
+            for x, y, text in ((50, 25, "customer"), (50, 75, "welcome01")):
+                await rec.act({"type": "click", "x": x, "y": y})
+                await rec.act({"type": "type", "text": text})
+            await rec.act({"type": "click", "x": 40, "y": 125})
+            await rec.page.wait_for_function("location.hash === '#/account'")
+            recorded = await rec.finish()
+        finally:
+            await rec.close()
+        assert recorded["storage_state"]["session_storage"][base]["token"] == "tok-customer"
+        async with async_playwright() as pw:
+            b = await launch_browser(pw, "chromium")
+            ok, why = await session_ok(b, recorded["storage_state"], recorded["check"], scope)
+            await b.close()
+        assert ok, why
+
+    with serve(app) as base:
+        asyncio.run(main(base))

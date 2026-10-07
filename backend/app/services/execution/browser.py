@@ -1,6 +1,7 @@
 """Shared Playwright plumbing: isolated contexts, scope enforcement, auth, and telemetry collectors."""
 from __future__ import annotations
 
+import json
 import logging
 import re
 import time
@@ -95,8 +96,16 @@ async def new_isolated_context(
                 else f"Bearer {auth.token}"
             kwargs["extra_http_headers"] = {auth.header_name: value}
         if auth.storage_state:
-            kwargs["storage_state"] = auth.storage_state
+            kwargs["storage_state"] = {k: v for k, v in auth.storage_state.items() if k in ("cookies", "origins")}
     context = await browser.new_context(**kwargs)
+    session_storage = (auth.storage_state or {}).get("session_storage") if auth else None
+    if session_storage:
+        # Apps that keep the sign-in in sessionStorage (release proof: Toolshop): a browser session cannot carry it, so
+        # it is put back before the page's own scripts run, on the same origin only.
+        await context.add_init_script(
+            "(d => { try { const s = d[location.origin]; if (s && !sessionStorage.length) "
+            "for (const [k, v] of Object.entries(s)) sessionStorage.setItem(k, v); } catch (e) {} })("
+            + json.dumps(session_storage) + ")")
     context.set_default_timeout(settings.step_timeout_ms_default)
     context.set_default_navigation_timeout(settings.navigation_timeout_ms_default)
     if auth and auth.auth_type == "cookies" and auth.cookies:
@@ -403,6 +412,22 @@ _STABLE_JS = """([quiet, limit]) => new Promise(resolve => {
     };
     setTimeout(tick, 50);
 })"""
+
+
+async def full_storage_state(context) -> dict:
+    """The context's cookies and localStorage, plus each open page's sessionStorage (by origin)."""
+    state = await context.storage_state()
+    ss: dict[str, dict] = {}
+    for page in context.pages:
+        try:
+            origin, items = await page.evaluate("() => [location.origin, Object.fromEntries(Object.entries(sessionStorage))]")
+        except Exception:
+            continue
+        if items and origin.startswith("http"):
+            ss[origin] = {**ss.get(origin, {}), **items}
+    if ss:
+        state["session_storage"] = ss
+    return state
 
 
 async def wait_for_stable(page: Page, quiet_ms: int = 400, timeout_ms: int = 6000) -> bool:

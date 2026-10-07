@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlparse
 
-from app.services.execution.browser import launch_browser, new_isolated_context, wait_for_stable
+from app.services.execution.browser import full_storage_state, launch_browser, new_isolated_context, wait_for_stable
 from app.services.scope import Scope
 
 logger = logging.getLogger(__name__)
@@ -197,8 +197,8 @@ async def session_ok(browser, state: dict | None, check: dict, scope: Scope) -> 
     """Does this saved session still open the signed-in page? (ok, reason)."""
     from app.services.execution.browser import AuthConfig
 
-    if not state or not (state.get("cookies") or state.get("origins")):
-        return False, "no saved session"
+    if not state or not (state.get("cookies") or state.get("origins") or state.get("session_storage")):
+        return False, "no saved session (the site keeps nothing in the browser: it is signed in again each time)"
     ctx = await new_isolated_context(browser, scope, auth=AuthConfig(auth_type="storage_state", storage_state=state),
                                      viewport=VIEWPORT)
     try:
@@ -262,12 +262,12 @@ async def replay_login(browser, recorded: dict, scope: Scope) -> tuple[dict | No
             if _location(page.url) == _location(check.get("url", "")):
                 ok, reason = await _signed_in(page, check)
                 if ok:
-                    return await ctx.storage_state(), ""
+                    return await full_storage_state(ctx), ""
             await page.wait_for_timeout(500)
         # Some sites land elsewhere after signing in: open the signed-in page with the new session.
         await page.goto(check["url"], wait_until="domcontentloaded", timeout=30000)
         ok, reason = await _signed_in(page, check)
-        return (await ctx.storage_state(), "") if ok else (None, f"after replaying the recorded login, {reason}")
+        return (await full_storage_state(ctx), "") if ok else (None, f"after replaying the recorded login, {reason}")
     except Exception as exc:
         return None, f"replaying the recorded login failed: {str(exc).splitlines()[0][:120]}"
     finally:
@@ -403,7 +403,7 @@ class Recording:
                                  "every time the session is renewed. Record again and only sign in with an existing account.")
             first = steps[0].get("url") or ""
             start = first if first and self.scope.is_url_allowed(first) else self.start_url
-            state = await self._ctx.storage_state()
+            state = await full_storage_state(self._ctx)
             return {"start_url": start, "steps": steps, "storage_state": state,
                     "check": {"url": url, "login_url": start, "logout_seen": bool(_LOGOUT.search(body + " " + names))}}
 

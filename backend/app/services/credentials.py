@@ -15,8 +15,8 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.models import AuthSession, Credential, Project
-from app.services.execution.browser import (AuthConfig, launch_browser, new_isolated_context, perform_form_login,
-                                           wait_for_stable)
+from app.services.execution.browser import (AuthConfig, full_storage_state, launch_browser, new_isolated_context,
+                                           perform_form_login, wait_for_stable)
 from app.services.scope import Scope
 from app.services.secrets import secret_store
 
@@ -48,7 +48,7 @@ async def _login_storage_state(auth: AuthConfig, scope: Scope, browser_name: str
             ctx = await new_isolated_context(browser, scope)
             page = await ctx.new_page()
             ok, msg = await perform_form_login(page, auth)
-            state = await ctx.storage_state() if ok else None
+            state = await full_storage_state(ctx) if ok else None
             await ctx.close()
             return state, msg
         finally:
