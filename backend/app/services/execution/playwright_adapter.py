@@ -351,6 +351,8 @@ class PlaywrightAdapter(ExecutionAdapter):
         check_failures: list[dict] = []
         hard_stop = [False]
 
+        before: dict[str, str] = {}  # the page just before the latest action: what a later check must change
+
         async def run_steps() -> None:
             nonlocal failure, failed_index
             for i, step in enumerate(steps):
@@ -359,8 +361,18 @@ class PlaywrightAdapter(ExecutionAdapter):
                          "description": step.description or f"{step.action} {step.value or ''}".strip(),
                          "status": StepStatus.PASSED.value, "error": "", "locator_used": {}, "url": ""}
                 step_results.append(entry)
+                if step.action in ACTING_FOR_CHECKS:
+                    try:
+                        before.update(text=(await page.inner_text("body", timeout=3000)).lower(), url=page.url.lower())
+                    except Exception:
+                        before.clear()
                 try:
                     meta = await execute_step(sctx, step)
+                    if before and step.locator is None and step.value and (
+                            (step.action == "assert_text" and str(step.value).lower() in before.get("text", "")) or
+                            (step.action == "assert_url" and str(step.value).lower() in before.get("url", ""))):
+                        # Already true before the action ("Mystery" is in the menu): it proves nothing about it.
+                        entry["non_discriminating"] = True
                     entry["locator_used"] = meta.get("locator", {}) | ({"api": meta["api"]} if "api" in meta else {})
                     if meta.get("audit"):
                         entry["details"] = meta["audit"]
@@ -582,6 +594,9 @@ def needs_confirmation(raw: dict, test, ctx) -> bool:
 
 
 _ACTING = {"click", "dblclick", "press", "upload_file", "api_request"}
+
+
+ACTING_FOR_CHECKS = {"click", "dblclick", "press", "select_option", "check", "uncheck", "go_back", "go_forward"}
 
 
 def failed_before_acting(test, raw: dict) -> bool:

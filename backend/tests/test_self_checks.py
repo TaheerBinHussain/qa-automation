@@ -64,3 +64,54 @@ def test_each_failure_kind_has_its_second_way():
     assert failure_kind({"error_message": "HTTP error observed: main document returned HTTP 500"})[0] == "document"
     assert failure_kind({"steps": [{"details": {"type": "accessibility"}}], "failed_step_index": 1})[0] == "audit"
     assert failure_kind({"error_message": "Expected page to contain 'Saved'"})[0] == "functional"
+
+
+def test_a_pass_whose_checks_were_true_before_the_action_is_not_checked():
+    """Release bar site 2 (books.toscrape): "Filter books by category" clicked Mystery and checked the page contains
+    "Mystery", which is always in the menu: it passed whether or not the click worked."""
+    import asyncio
+
+    import pytest
+    from fastapi import FastAPI
+    from fastapi.responses import HTMLResponse
+
+    from app.services.execution.adapter import ExecutableTest, ExecutionContext, ExecutionSettings
+    from app.services.execution.playwright_adapter import PlaywrightAdapter
+    from app.services.scope import Scope
+    from tests.sites.harness import serve
+
+    pytest.importorskip("playwright")
+    app = FastAPI()
+    menu = '<nav><a href="/travel">Travel</a> <a id="m" href="/mystery">Mystery</a></nav>'
+
+    @app.get("/travel", response_class=HTMLResponse)
+    def travel():
+        return f"<html><body>{menu}<h1>Travel</h1></body></html>"
+
+    @app.get("/mystery", response_class=HTMLResponse)
+    def mystery():
+        return f"<html><body>{menu}<h1>Mystery</h1><p>12 results</p></body></html>"
+
+    def t(key, expect):
+        steps = [{"action": "goto", "value": "/travel"},
+                 {"action": "click", "description": "Open Mystery", "locator": {"strategy": "css", "value": "#m"}},
+                 {"action": "assert_text", "value": expect}]
+        return ExecutableTest(key, key, key, 1, "Filter books by category", "functional", "P2", steps, {}, "x", "/travel",
+                              False, False)
+
+    results = []
+
+    async def ev(*a):
+        return {"artifact_id": "x", "kind": a[2]}
+
+    async def sink(test, raw):
+        results.append(raw)
+
+    with serve(app) as base:
+        ctx = ExecutionContext("r", "RUN-T", base, Scope(["127.0.0.1"], allow_private=True),
+                               ExecutionSettings(retries=0, workers=2, session_spacing_ms=0, trace_on_failure=False),
+                               ev, sink, lambda: False)
+        asyncio.run(PlaywrightAdapter().execute([t("WEAK", "Mystery"), t("STRONG", "12 results")], ctx))
+    by = {r["test_id"]: r for r in results if r["is_final"]}
+    assert by["WEAK"]["status"] == "PASSED" and by["WEAK"]["environment"]["verification"]["pass_checked"] is False
+    assert by["STRONG"]["status"] == "PASSED" and "verification" not in by["STRONG"]["environment"]

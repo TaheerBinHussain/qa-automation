@@ -28,6 +28,14 @@ def unchecked_pass_reason(steps: list[dict], step_results: list[dict], *, requir
     """Why a passing test proves nothing ('' if it observed what it checks)."""
     if requires_auth and on_login_page and category not in ("authentication", "session", "security"):
         return "the test was meant for a signed-in page but ended on a login page"
+    acted = [i for i, st in enumerate(steps) if (st.get("action") if isinstance(st, dict) else getattr(st, "action", ""))
+             in ("click", "dblclick", "press", "select_option", "check", "uncheck", "go_back", "go_forward")]
+    if acted:
+        after = [e for e in step_results[acted[0] + 1:] if e and str(e.get("action", "")).startswith(("assert_", "audit_"))
+                 and e.get("action") not in ("assert_http_ok", "assert_no_console_errors")]
+        if after and all(e.get("non_discriminating") for e in after):
+            return ("its checks after the action were already true before it (for example text that is always in the "
+                    "menu), so they prove nothing about what the action did")
     for st, entry in zip(steps, step_results):
         action = st.get("action") if isinstance(st, dict) else getattr(st, "action", "")
         if not str(action).startswith("audit_") or not entry:

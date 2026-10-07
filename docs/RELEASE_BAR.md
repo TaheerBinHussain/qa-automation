@@ -15,6 +15,7 @@
 | # | Site | Kind | Run | Confirmed causes (real / false) | Unchecked passes | Created on site | Validity | Bar |
 |---|---|---|---|---|---|---|---|---|
 | 1 | demoblaze.com | store (script-rendered) | RUN-2026-000040 | 11 real / 1 false | 1 | nothing | valid, scored (correct) | **failed** |
+| 2 | books.toscrape.com | static catalogue | RUN-2026-000041 | 5 real / 0 false | 2 | nothing | valid, scored (correct) | **failed** |
 
 ## Site notes
 
@@ -34,3 +35,17 @@
   whose target was already on screen. Fixed: widget controls aren't scroll links, and only sections below the first
   screen get a scroll test (fixture: apishop hero).
 - **Created on the site:** nothing. "Send message" on an empty contact form sent no request (checked by hand).
+
+### 2. books.toscrape.com (RUN-2026-000041)
+- **Real (hand-checked):**
+  - missing nosniff and frame protection headers;
+  - jQuery loaded over `http://` on an https page;
+  - empty meta description;
+  - low contrast (3.33:1 and 3.86:1).
+- **False confirmed defects:** none.
+- **Passes that didn't check their titles:**
+  - "Filter books by category" clicked Mystery and checked for "Mystery", which is always in the menu;
+  - "Verify catalogue filtering" checked "Romance" the same way.
+  - Fixed: a page-wide text or URL check that was already true just before the action is "not discriminating", and a
+    pass whose checks after the action are all like that is "not checked" (test_self_checks).
+- **Created on the site:** nothing (no step sent anything).
