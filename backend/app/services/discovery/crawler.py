@@ -33,7 +33,7 @@ from app.core.redaction import redact_text
 from app.schemas.domain import APP_MAP_SCHEMA_VERSION
 from app.services.discovery.extract import EXTRACT_JS, PROBE_VALIDATION_JS
 from app.services.discovery.sitekind import site_profile
-from app.services.discovery.crawlcontrol import NOT_FOUND_TEXT, TrapGuard, canonical_url, parse_sitemap, sitemap_urls_from_robots
+from app.services.discovery.crawlcontrol import NOT_FOUND_TEXT, TrapGuard, is_error_page, canonical_url, parse_sitemap, sitemap_urls_from_robots
 from app.services.execution.access import detect_wall
 from app.services.execution.baseline import console_signature, learn as learn_baseline, request_signature, \
     signatures as baseline_signatures
@@ -607,13 +607,15 @@ class Crawler:
                 try:
                     for p in unsure:  # bounded by count, not by the crawl's time budget: a skipped check would
                         try:            # leave a signed-in page marked public and its tests running signed out
-                            await page.goto(p["url"], wait_until="domcontentloaded", timeout=15000)
+                            resp = await page.goto(p["url"], wait_until="domcontentloaded", timeout=15000)
                             await wait_for_stable(page, 300, 4000)
                             moved = route_of(page.url) != route_of(p["url"])
+                            # Fails signed out (ParaBank answers 500) but works signed in: it needs the login.
+                            fails_signed_out = bool(resp and resp.status >= 400 and not is_error_page(p))
                             login_shown = await page.evaluate(
                                 "() => Array.from(document.querySelectorAll('input[type=password]')).some(e => e.offsetParent)")
                             had_login = bool((p.get("signals") or {}).get("password_fields"))
-                            p["requires_auth"] = bool(moved or (login_shown and not had_login))
+                            p["requires_auth"] = bool(moved or (login_shown and not had_login) or fails_signed_out)
                             p["auth_check"] = {**p.get("auth_check", {}), "method": "anonymous_browser",
                                                "redirect": route_of(page.url) if moved else "", "login_shown": login_shown}
                         except Exception:
@@ -687,6 +689,14 @@ class Crawler:
                 skipped["canonical_duplicate"] = skipped.get("canonical_duplicate", 0) + 1
                 continue
             visited.add(final)
+            old = next((pp for pp in pages if pp["page_key"] == recorded.get(final)), None) if final in recorded else None
+            if old is not None and phase == "authenticated" and (is_error_page(old) or (
+                    "login" in (old.get("page_kinds") or []) and "login" not in (info.get("page_kinds") or []))) \
+                    and not is_error_page(info):
+                # Seen signed out as an error or a login screen, it is a real page once signed in (release bar: ParaBank's
+                # account pages answered 500 signed out and were never mapped). Keep its key, take the signed-in page.
+                info.update(page_key=old["page_key"], discovered_in=phase, requires_auth=True)
+                pages[pages.index(old)] = info
             if final in recorded:
                 # Already mapped (redirect or seen in the public phase): keep the edge, still follow its links.
                 if parent and parent != recorded[final]:

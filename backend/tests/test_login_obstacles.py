@@ -116,3 +116,44 @@ def test_a_login_page_address_that_answers_404_is_named_as_such():
     with serve(app) as base:
         ok, msg = asyncio.run(main(base))
     assert not ok and "answers HTTP 404" in msg
+
+
+@pytest.mark.browser
+def test_a_login_that_redirects_by_script_right_after_submit_succeeds():
+    """Release bar (hotel site): the address reached /mypage while the page settled; waiting for a further navigation
+    timed out and the run was declared not valid although the login had worked."""
+    import asyncio
+
+    from fastapi import FastAPI
+    from fastapi.responses import HTMLResponse
+    from playwright.async_api import async_playwright
+
+    from app.services.execution.browser import AuthConfig, perform_form_login
+    from tests.sites.harness import serve
+
+    app = FastAPI()
+
+    @app.get("/login.html", response_class=HTMLResponse)
+    def login():
+        return """<html><body><form id="f"><input type="email" id="email"><input type="password" id="password">
+        <button type="submit" id="go">Login</button></form>
+        <script>document.getElementById('f').onsubmit = (e) => { e.preventDefault(); location.href = '/mypage.html'; };</script>
+        </body></html>"""
+
+    @app.get("/mypage.html", response_class=HTMLResponse)
+    def mypage():
+        return "<html><body><h1>My page</h1></body></html>"
+
+    async def main(base):
+        async with async_playwright() as pw:
+            b = await pw.chromium.launch()
+            p = await b.new_page()
+            r = await perform_form_login(p, AuthConfig(auth_type="form_login", username="a@b.test", password="pw-123456",
+                                                       login_url=base + "/login.html", success_url_contains="mypage"),
+                                         timeout_ms=8000)
+            await b.close()
+            return r
+
+    with serve(app) as base:
+        ok, msg = asyncio.run(main(base))
+    assert ok, msg

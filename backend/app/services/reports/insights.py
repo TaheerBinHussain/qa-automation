@@ -206,7 +206,13 @@ def run_validity(rows: list[dict], app_map: dict | None) -> list[str]:
         why = (auth.get("reason") or "").splitlines()[0][:160]
         reasons.append(f"signing in with the test account failed ({why})" if why else "signing in with the test account failed")
     ran = [r for r in rows if r.get("bucket") not in ("skipped", "blocked")]
-    if any("[REDACTED" in (r.get("url") or "") for r in ran):
+    def _lost(url: str) -> bool:
+        # A redacted session id (";jsessionid=[REDACTED]", "?sid=[REDACTED]") is privacy, not damage; a redacted host or
+        # page path means results can no longer be tied to their pages.
+        u = urlparse(url or "")
+        return "[REDACTED" in (u.netloc or "") or "[REDACTED" in re.sub(r";[^/]*", "", u.path or "") or \
+            (url or "").startswith("[REDACTED")
+    if any(_lost(r.get("url") or "") for r in ran):
         reasons.append("the addresses in the results were redacted, so results cannot be tied to their pages")
     login_routes = {_route(p.get("url") or p.get("route", "")) for p in pages if "login" in (p.get("page_kinds") or [])}
     signed = [r for r in ran if r.get("requires_auth") and r.get("category") not in ("authentication", "session", "security")]

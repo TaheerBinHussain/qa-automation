@@ -20,6 +20,8 @@
 | 4 | opensource-demo.orangehrmlive.com | web app with demo login | RUN-2026-000043 | 11 real / 0 false | 0 | nothing | **scored but should have been not valid** (login failed) | **failed** |
 | 5 | demo.playwright.dev/todomvc | single-page app | RUN-2026-000044 | 6 real / 0 false | 1 | nothing | valid, scored (correct) | **failed** |
 | 6 | uitestingplayground.com | practice web app | (no run) | — | — | nothing | not tested: invalid certificate, correctly refused, no score | met (abstained) |
+| 7 | hotel-example-site.takeyaqa.dev/ja | Japanese practice site with demo login | RUN-2026-000045 | 10 real / 0 false | 0 | nothing | **not valid, not scored** (correct; the login failure was a platform bug) | met |
+| 8 | parabank.parasoft.com | banking web app with demo login | RUN-2026-000046 | 20 real / 0 false | 0 | nothing | **not valid, not scored**: wrongly (a redacted session id was taken for lost addresses) | met |
 
 **How passes are judged:** a pass checks its title when its checks observe what the title claims. "Verify navigation
 to X" that opens X by its address and checks its title and heading counts as checked: the destination loads with the
@@ -105,3 +107,50 @@ right content. A check that was already true before the action it should confirm
   score, and said why. That's the required "abstain" behaviour, but it also means this site measured nothing about
   test accuracy.
 - The message is now plain language ("the site's security certificate is not valid for its address").
+
+### 7. hotel-example-site.takeyaqa.dev/ja (RUN-2026-000045)
+- This is HOTEL PLANISPHERE at its new address (the approved `hotel.testplanisphere.dev` no longer resolves).
+- **Run validity worked:** signing in failed, so the run was "Run not valid" with no score.
+- **But the login failure was the platform's:** the address had already reached `/ja/mypage.html` while the page settled,
+  and the platform waited for a further navigation that never came. Fixed: the platform polls the address for the
+  success text (test_login_obstacles: a script redirect right after submit). Confirmed with the platform's own login
+  function on the site.
+- **Real (hand-checked):**
+  - missing nosniff and frame protection headers;
+  - low contrast (2.45:1 grey login link, 3.98:1 white on blue, 3.82:1 pink code text);
+  - missing meta descriptions;
+  - no `<h1>` on About and Reserve.
+- **Passes:** all check their titles (Japanese labels handled throughout).
+- **Created on the site:** nothing. The empty reserve and sign-up submits were stopped by the browser and sent no
+  request.
+
+### 8. parabank.parasoft.com (RUN-2026-000046)
+- **Real (hand-checked):**
+  - no frame protection, no meta description, no `<h1>` on the home page, no `lang`, no viewport meta;
+  - an image without alt text and a link without a name;
+  - unlabeled username and password fields, unnamed dropdowns on the admin page;
+  - low contrast (2.95:1, 3.84:1, 3.14:1);
+  - seven sitemap links to account pages answer **HTTP 500** to a signed-out visitor instead of sending them to the
+    login page.
+- **Passes:** all check their titles. "Verify user can view transactions by amount" checks that the API docs section with
+  that name is shown, which is literally what the title claims, though a person would name it differently.
+- **Created on the site:** nothing. The empty login submit was rejected by the server; "Register" only opened the page.
+- **Two platform problems (they don't break the bar criteria, but both are fixed):**
+  - The run was declared "not valid" because a session id (`;jsessionid=`) in the addresses was redacted. Only a lost
+    host or path invalidates a run now (test_self_checks).
+  - The signed-in area was never mapped: the account pages answered 500 signed out, were recorded as error pages, and
+    weren't re-mapped after signing in. Now a page recorded signed out as an error or login screen is replaced by its
+    signed-in version, and a page that fails signed out "needs a login" (fixture: webapp /app/billing).
+
+## Result
+
+- Last 5 sites in a row: 4 failed, 5 failed, 6 met (abstained), 7 met, 8 met. **The bar was not met.** The count
+  restarted after site 5, and no more sites were run (agreed with the owner).
+- **Confirmed causes:** 73 in total, all checked by hand; **1 false** (demoblaze). Since its fix: **0 false of 61**.
+- **Passes that didn't check their titles:** **4 of 386** (demoblaze 1, books 2, TodoMVC 1), each fixed generally.
+- **Created on any site:** nothing.
+- **Validity:**
+  - One invalid run was scored (OrangeHRM, before the fix).
+  - After the fix, two runs were correctly not scored (hotel; ParaBank, wrongly, now fixed).
+  - One site was refused for an invalid certificate.
+- **AI spend:** about $0.16 for the seven runs.

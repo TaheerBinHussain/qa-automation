@@ -31,6 +31,8 @@ def test_failing_hosts_slow_networks_redaction_and_empty_discovery_make_a_run_no
     assert any("too slow" in r for r in run_validity([_row(i, error_type="Timeout", bucket="needs_review")
                                                       for i in range(6)], MAP))
     assert any("redacted" in r for r in run_validity([_row(1, url="[REDACTED]/x")] + [_row(i) for i in range(2, 6)], MAP))
+    session_ids = [_row(1, url="https://x.test/billpay.htm;jsessionid=[REDACTED]")] + [_row(i) for i in range(2, 6)]
+    assert not any("redacted" in r for r in run_validity(session_ids, MAP))  # release bar: ParaBank
     assert any("no pages" in r for r in run_validity([_row(1)], {"pages": []}))
     blocked = {"pages": [], "access": {"blocked": True}}
     assert run_validity([], blocked) == []  # bot protection has its own "No verdict"

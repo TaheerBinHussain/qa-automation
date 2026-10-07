@@ -17,8 +17,9 @@ from tests.sites.kit import make_app, page
 SITE = "TaskHub"
 PASSWORD = "Fixture-S3cret!pw"
 USER = "qa@taskhub.test"
-PUBLIC_NAV = [("/", "Home"), ("/pricing", "Pricing"), ("/login", "Sign in")]
+PUBLIC_NAV = [("/", "Home"), ("/pricing", "Pricing"), ("/login", "Sign in"), ("/app/billing", "Billing")]
 APP_NAV = [("/app", "Dashboard"), ("/app/projects", "Projects"), ("/app/reports", "Reports"), ("/app/settings", "Settings"),
+           ("/app/billing", "Billing"),
            ("/logout", "Sign out")]
 app = make_app(SITE)
 
@@ -90,6 +91,14 @@ async def welcome_banner():
     from fastapi.responses import Response
 
     return Response(b"", media_type="image/png")
+
+
+@app.get("/app/billing", response_class=HTMLResponse)
+def billing(request: Request):
+    # Like ParaBank: signed out it answers a server error instead of sending the visitor to the login page.
+    if not signed_in(request):
+        return HTMLResponse("<html><body><h1>Internal error</h1></body></html>", status_code=500)
+    return P(request, "Billing", "<p>Your plan: Team, renews monthly.</p>")
 
 
 @app.get("/app/projects", response_class=HTMLResponse)
@@ -170,7 +179,9 @@ def RUN(base: str) -> dict:
             "has_credentials": True}
 
 
-EXPECT = Expect(defects=[Planted("a11y", "label", "/app/projects"), Planted("script", "renderChart", "/app/reports")],
+EXPECT = Expect(defects=[Planted("a11y", "label", "/app/projects"), Planted("script", "renderChart", "/app/reports"),
+                         # signed out, /app/billing answers 500 instead of sending visitors to the login page
+                         Planted("link", "billing")],
                 verdicts=("ready", "caution", "blocked"))
 
 
@@ -178,6 +189,10 @@ def extra_checks(run) -> list[str]:
     import json
 
     problems = []
+    billing = next((p for p in run.app_map["pages"] if p["route"] == "/app/billing"), None)
+    if not billing or (billing.get("status_code") or 200) >= 400 or not billing.get("requires_auth"):
+        state = (billing.get("status_code"), billing.get("requires_auth")) if billing else None
+        problems.append(f"a page that fails signed out should be mapped signed in, needing a login: {state}")
     blob = json.dumps({"map": run.app_map, "results": run.results, "rows": run.rows, "insights": run.insights}, default=str)
     if PASSWORD in blob:
         problems.append("the test account's password appears in the output")
