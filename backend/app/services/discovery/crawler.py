@@ -505,6 +505,15 @@ class Crawler:
                                 self.errors.append({"stage": "authentication", "error": msg})
                                 break
                             seeds.insert(0, (normalize_url(page.url), 0, None))
+                        elif phase_auth and phase_auth.auth_type == "recorded":
+                            if not phase_auth.storage_state:
+                                auth_status, auth_reason = "failed", (phase_auth.recorded or {}).get("problem", "")
+                                self.errors.append({"stage": "authentication", "error": auth_reason})
+                                break
+                            auth_status = "authenticated"  # health-checked just before discovery started
+                            check = ((phase_auth.recorded or {}).get("check") or {}).get("url")
+                            if check:
+                                seeds.insert(0, (normalize_url(check), 0, None))
                         elif phase_auth:
                             auth_status = "configured"
                         await self._crawl_phase(page, seeds, phase, budget, pages, recorded, navigation, skipped)

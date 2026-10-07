@@ -34,7 +34,8 @@ DEFAULT_PROJECT_SETTINGS: dict = {
     # Safe by default: a target is treated as a live production site unless the project says otherwise.
     "environment_type": "production",
     "safe_mode": {"max_form_submissions": 5, "test_email": "", "allow_login_attempts": False,
-                  "allow_security_probes": False, "allow_data_creation": False},
+                  "allow_security_probes": False, "allow_data_creation": False,
+                  "allow_validation_submits": False},
     "auto_analyze": True,
     "auto_report": True,
 }

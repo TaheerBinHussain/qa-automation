@@ -125,7 +125,7 @@ def _loosens_safety(current: dict, new: dict) -> bool:
         return True
     old_sm, new_sm = current.get("safe_mode") or {}, new.get("safe_mode") or {}
     if any(new_sm.get(k) and not old_sm.get(k) for k in ("allow_login_attempts", "allow_security_probes", "allow_data_creation",
-                                                         "allow_purchases")):
+                                                         "allow_validation_submits", "allow_purchases")):
         return True
     return "max_form_submissions" in new_sm and new_sm["max_form_submissions"] > old_sm.get("max_form_submissions", 5)
 
@@ -504,7 +504,7 @@ def test_cred(cred_id: str, p: Principal = Depends(get_principal), db: Session =
     if not target or not target.authorization_confirmed:
         raise HTTPException(409, "Confirm testing authorization for the target before using credentials against it")
     auth = build_auth_config(db, cred)
-    if cred.auth_type not in ("form_login", "storage_state"):
+    if cred.auth_type not in ("form_login", "storage_state", "recorded"):
         return {"ok": True, "message": "Credential stored; it is applied to every request at execution time"}
     scope = Scope(allowed_domains=target.allowed_domains, excluded_paths=target.excluded_paths)
     env = db.scalars(select(Environment).where(Environment.credential_id == cred.id)).first()

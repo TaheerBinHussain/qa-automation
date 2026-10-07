@@ -12,7 +12,7 @@ from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, Histogram, ge
 from sqlalchemy import text
 
 from app.api.deps import client_ip, hit_rate_limit
-from app.api.routes import auth, design, integrations, org, projects, runs
+from app.api.routes import auth, design, integrations, org, projects, recordings, runs
 from app.core.config import settings
 from app.core.logging import configure_logging, correlation_id_var
 from app.db.session import SessionLocal
@@ -36,7 +36,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["Authorization", "Content-Type", "X-API-Key", "X-Correlation-ID", "Idempotency-Key"],
-    expose_headers=["X-Correlation-ID", "Content-Disposition"],
+    expose_headers=["X-Correlation-ID", "Content-Disposition", "X-Page-Url", "X-Steps"],
 )
 
 
@@ -71,7 +71,8 @@ async def request_context(request: Request, call_next):
     return response
 
 
-for r in (auth.router, org.router, projects.router, design.router, runs.router, integrations.router):
+for r in (auth.router, org.router, projects.router, design.router, runs.router, integrations.router,
+          recordings.router):
     app.include_router(r, prefix=settings.api_prefix)
 
 

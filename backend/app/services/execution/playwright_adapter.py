@@ -63,6 +63,8 @@ class PlaywrightAdapter(ExecutionAdapter):
         self._origins: OriginClassifier | None = None
         self._pace_lock = asyncio.Lock()
         self._last_session_start = 0.0
+        self._session_lock = asyncio.Lock()
+        self._session_checked = 0.0
 
     async def _pace(self, spacing_ms: int) -> None:
         """Space out session starts across all workers (with +/-20% jitter), keeping one fresh context per test."""
@@ -132,8 +134,15 @@ class PlaywrightAdapter(ExecutionAdapter):
                 normalize(raw, priority=test.priority, category=test.category, requires_auth=test.requires_auth)
                 await ctx.result_sink(test, raw)
                 return
+            recorded = test.requires_auth and ctx.auth is not None and ctx.auth.auth_type == "recorded"
+            if recorded:
+                await self._keep_session(ctx)
             raw = await self._run_attempt(test, ctx, attempt)
             normalize(raw, priority=test.priority, category=test.category, requires_auth=test.requires_auth)
+            if recorded and raw.get("ended_on_login") and await self._keep_session(ctx, ended_on_login=True):
+                # The session ended under this test and the recorded login renewed it: the test runs again.
+                raw = await self._run_attempt(test, ctx, attempt)
+                normalize(raw, priority=test.priority, category=test.category, requires_auth=test.requires_auth)
             retry = (
                 raw["status"] in (ResultStatus.FAILED.value, ResultStatus.BLOCKED.value, ResultStatus.ENVIRONMENT.value)
                 and raw.get("error_type") in ctx.settings.retry_on
@@ -174,6 +183,36 @@ class PlaywrightAdapter(ExecutionAdapter):
                 await asyncio.sleep(min(10 * attempt, 30))
             else:
                 await asyncio.sleep(min(2 * attempt, 6))
+
+    async def _keep_session(self, ctx: ExecutionContext, *, ended_on_login: bool = False) -> bool:
+        """Record login during a run: the shared session is health-checked every two minutes, and at once when a
+        signed-in test ended on a login page. An ended session is renewed by replaying the recorded steps (no AI); if
+        that fails, the session is lost and the remaining signed-in tests are not run. Returns True when the session
+        was renewed because of `ended_on_login` (the test should run again)."""
+        from app.services.login_recording import replay_login, session_ok
+
+        async with self._session_lock:
+            if ctx.session_lost or not ctx.auth or not ctx.auth.recorded:
+                return False
+            now = time.monotonic()
+            if not ended_on_login and now - self._session_checked < 120:
+                return False
+            browser = await self._get_browser("chromium")
+            ok, why = await session_ok(browser, ctx.auth_storage_state, ctx.auth.recorded.get("check") or {}, ctx.scope)
+            self._session_checked = time.monotonic()
+            if ok:
+                return False  # the session is fine: a test that ended on a login page did so for its own reasons
+            state, problem = await replay_login(browser, ctx.auth.recorded, ctx.scope)
+            if state:
+                ctx.auth_storage_state = state
+                ctx.session_log.append({"event": "renewed", "reason": why, "at": _now()})
+                return ended_on_login
+            ctx.session_lost = True
+            ctx.auth_storage_state = None
+            ctx.auth_error = (f"the signed-in session ended during the run ({why}) and replaying the recorded login "
+                              f"failed ({problem}); record the login again")
+            ctx.session_log.append({"event": "lost", "reason": ctx.auth_error, "at": _now()})
+            return False
 
     async def _verify_failure(self, test: ExecutableTest, ctx: ExecutionContext, raw: dict) -> None:
         """Before a failure may become a confirmed defect, check it a second way in a fresh browser session (see
@@ -285,7 +324,8 @@ class PlaywrightAdapter(ExecutionAdapter):
                                      "credentials are configured for this environment",
                        evidence_unavailable_reason="Test not started because no test credentials are configured")
             return raw
-        uses_session = test.requires_auth and ctx.auth is not None and ctx.auth.auth_type in ("form_login", "storage_state")
+        uses_session = test.requires_auth and ctx.auth is not None and ctx.auth.auth_type in ("form_login", "storage_state",
+                                                                                            "recorded")
         if uses_session and not ctx.auth_storage_state:
             raw.update(status=ResultStatus.BLOCKED.value, failure_kind="auth",
                        error_message=f"Authentication precondition failed: {ctx.auth_error or 'no authenticated session'}",
@@ -295,7 +335,7 @@ class PlaywrightAdapter(ExecutionAdapter):
         # Environment-level auth (basic/bearer/cookies) applies to every test; session auth only when required.
         # Tests that end or mutate the session (logout, cookie clearing) get their OWN login so that parallel
         # tests sharing the cached session are not invalidated (test data isolation).
-        own_login = uses_session and ctx.auth.auth_type == "form_login" and ends_session(test, steps)
+        own_login = uses_session and ctx.auth.auth_type in ("form_login", "recorded") and ends_session(test, steps)
         auth_for_ctx: AuthConfig | None = None
         if ctx.auth is not None:
             if ctx.auth.auth_type in ("http_basic", "bearer_token", "cookies"):
@@ -310,6 +350,18 @@ class PlaywrightAdapter(ExecutionAdapter):
 
         video_dir = tempfile.mkdtemp(prefix="qa-video-") if s.video_enabled else None
         browser = await self._get_browser(s.browser)
+        if own_login and ctx.auth.auth_type == "recorded":
+            # Its own sign-in (the recorded steps replayed), so ending it cannot sign out the tests sharing the session.
+            from app.services.login_recording import replay_login
+
+            own_state, msg = await replay_login(browser, ctx.auth.recorded, scope)
+            if not own_state:
+                raw.update(status=ResultStatus.BLOCKED.value, failure_kind="auth",
+                           error_message=f"Authentication precondition failed (isolated session): {msg}",
+                           evidence_unavailable_reason="Test not started because its isolated login failed",
+                           duration_ms=int((time.monotonic() - t0) * 1000), finished_at=_now())
+                return raw
+            auth_for_ctx, own_login = AuthConfig(auth_type="storage_state", storage_state=own_state), False
         await self._pace(s.session_spacing_ms)
         context = await new_isolated_context(browser, scope, auth=auth_for_ctx, viewport=s.viewport,
                                              record_video_dir=video_dir, user_agent_suffix=s.user_agent_suffix,
@@ -317,6 +369,16 @@ class PlaywrightAdapter(ExecutionAdapter):
         context.set_default_timeout(s.step_timeout_ms)
         context.set_default_navigation_timeout(s.navigation_timeout_ms)
         page = await context.new_page()
+        writes_blocked: list[str] = []
+        if test.block_writes:
+            async def _no_writes(route, request) -> None:
+                if request.method in ("GET", "HEAD", "OPTIONS"):
+                    await route.fallback()  # the scope guard still applies
+                else:
+                    writes_blocked.append(f"{request.method} {request.url.split('?')[0][:150]}")
+                    await route.abort("blockedbyclient")
+
+            await page.route("**/*", _no_writes)
         if own_login:
             # Logged in before tracing starts, so typed credentials never appear in the trace.
             ok, msg = await perform_form_login(page, ctx.auth, s.navigation_timeout_ms)
@@ -487,11 +549,18 @@ class PlaywrightAdapter(ExecutionAdapter):
             reason = unchecked_pass_reason([st.model_dump() if hasattr(st, "model_dump") else st for st in steps],
                                            step_results, requires_auth=bool(test.requires_auth), on_login_page=on_login,
                                            category=test.category)
+            raw["ended_on_login"] = bool(test.requires_auth and on_login)
             if reason:  # a pass that proves nothing is "not checked", never a pass
                 raw["environment"]["verification"] = {"pass_checked": False, "reason": reason}
             if tracing:
                 await _safe(context.tracing.stop())
         else:
+            if test.requires_auth:
+                try:
+                    await wait_for_stable(page, 300, 3000)
+                    raw["ended_on_login"] = bool(await page.locator("input[type=password]").locator("visible=true").count())
+                except Exception:
+                    pass
             challenge = await detect_challenge(page) if failure.kind not in ("scope", "environment") else ""
             if challenge:
                 failure = StepFailure(f"Blocked by {challenge}: automated browsers cannot pass human verification. "
@@ -576,6 +645,14 @@ class PlaywrightAdapter(ExecutionAdapter):
         raw["evidence_unavailable_reason"] = "; ".join(unavailable)
         raw["duration_ms"] = int((time.monotonic() - t0) * 1000)
         raw["finished_at"] = _now()
+        if writes_blocked:
+            raw.setdefault("environment", {})["writes_blocked"] = writes_blocked[:10]
+            if raw["status"] != ResultStatus.PASSED.value:
+                # The outcome needed the server's answer, which safe mode did not let the form ask for: nothing proven.
+                raw.update(status=ResultStatus.SKIPPED.value, failure_kind="", error_type="", severity="",
+                           error_message=("Safe mode: the form tried to send data to the production site "
+                                          f"({writes_blocked[0]}); the request was stopped in the browser, so the "
+                                          "site's answer could not be checked. Allow validation submits to test it."))
         return raw
 
 

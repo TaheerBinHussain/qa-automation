@@ -122,6 +122,7 @@ class SafeModeIn(BaseModel):
     allow_purchases: bool = False
     allow_security_probes: bool = False
     allow_data_creation: bool = False
+    allow_validation_submits: bool = False  # invalid or empty form submits may reach production
 
 
 class ViewportIn(BaseModel):

@@ -171,3 +171,67 @@ def test_a_cached_session_with_an_expired_cookie_is_not_reused_and_its_metadata_
     _register_values({"storage_state": old})
     out = redact_text("Opened https://www.shop.test/inventory.html with cookie standard_user-XYZ123")
     assert "https://www.shop.test/inventory.html" in out and "standard_user-XYZ123" not in out
+
+
+def test_invalid_data_submits_never_reach_a_production_server_by_default():
+    """Client delivery, part 4 (release bar round 2: two 'invalid email' submits reached a live site's server). The test
+    still runs; its data-sending request is stopped in the browser. The browser's own validation is still checked."""
+    import asyncio
+
+    from fastapi import FastAPI, Request
+    from fastapi.responses import HTMLResponse, JSONResponse
+
+    from app.services.execution.adapter import ExecutableTest, ExecutionContext, ExecutionSettings
+    from app.services.execution.playwright_adapter import PlaywrightAdapter
+    from app.services.execution.safety import SafetyPolicy, plan_run
+    from app.services.scope import Scope
+    from tests.sites.harness import serve
+
+    app, received = FastAPI(docs_url=None), []
+
+    @app.get("/contact", response_class=HTMLResponse)
+    def contact():
+        return """<html><body><form id="native"><input type="email" name="email" required><button type="submit">Send</button></form>
+          <div id="js"><input id="mail" name="mail"><button id="go" onclick="fetch('/api/message', {method: 'POST',
+            body: document.getElementById('mail').value}).then(r => r.json()).then(j => document.getElementById('out').textContent = j.error)">
+            Submit</button><p id="out"></p></div></body></html>"""
+
+    @app.post("/api/message")
+    async def message(request: Request):
+        received.append(await request.body())
+        return JSONResponse({"error": "Email is not valid"}, status_code=400)
+
+    native = [{"action": "goto", "value": "/contact"},
+              {"action": "fill", "value": "not-an-email", "locator": {"strategy": "css", "value": "#native input"}},
+              {"action": "click", "description": "Submit", "locator": {"strategy": "css", "value": "#native button"}},
+              {"action": "assert_validation_message", "locator": {"strategy": "css", "value": "#native input"}}]
+    js = [{"action": "goto", "value": "/contact"},
+          {"action": "fill", "value": "not-an-email", "locator": {"strategy": "css", "value": "#mail"}},
+          {"action": "click", "description": "Submit", "locator": {"strategy": "css", "value": "#go"}},
+          {"action": "assert_text", "value": "not valid", "locator": {"strategy": "css", "value": "#out"}}]
+    tests = [ExecutableTest(k, k, k, 1, f"Invalid email rejected ({k})", "validation", "P2", st, {}, "x", "/contact",
+                            False, False) for k, st in (("NATIVE", native), ("JS", js))]
+    plan = plan_run(tests, SafetyPolicy.from_settings("production", {}))
+    assert plan.block_writes == {"NATIVE", "JS"} and not plan.skip
+    opted = plan_run(tests, SafetyPolicy.from_settings("production", {"allow_validation_submits": True}))
+    assert not opted.block_writes  # the project's opt-in lets them reach the server (counted in the submit limit)
+    for t in tests:
+        t.block_writes = True
+    results = []
+
+    async def ev(*a):
+        return {"artifact_id": "x", "kind": a[2]}
+
+    async def sink(test, raw):
+        results.append(raw)
+
+    with serve(app) as base:
+        ctx = ExecutionContext("r", "RUN-T", base, Scope(["127.0.0.1"], allow_private=True),
+                               ExecutionSettings(retries=0, workers=2, session_spacing_ms=0, trace_on_failure=False,
+                                                 step_timeout_ms=3000, environment_type="production"),
+                               ev, sink, lambda: False)
+        asyncio.run(PlaywrightAdapter().execute(tests, ctx))
+    by = {r["test_id"]: r for r in results if r["is_final"]}
+    assert by["NATIVE"]["status"] == "PASSED"  # the browser refused it; nothing was sent
+    assert by["JS"]["status"] == "SKIPPED" and "stopped in the browser" in by["JS"]["error_message"]
+    assert received == []  # the production server never saw a submit

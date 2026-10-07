@@ -187,11 +187,15 @@ def _route(url: str) -> str:
     return ((u.path or "/").rstrip("/") or "/") + ("#" + u.fragment if u.fragment.startswith("/") else "")
 
 
-def run_validity(rows: list[dict], app_map: dict | None) -> list[str]:
+def run_validity(rows: list[dict], app_map: dict | None, session: dict | None = None) -> list[str]:
     """Why this run cannot be scored ([] when it can). A score from a run that was signed out, never reached its pages,
     met a failing host or lost its addresses would be confidently wrong (Pilot: 62 bugs of that shape)."""
     app_map = app_map or {}
     reasons: list[str] = []
+    if session and session.get("status") == "failed":
+        reasons.append(f"the signed-in session was not valid before the run ({session.get('reason') or 'no session'})")
+    elif session and session.get("status") == "lost":
+        reasons.append(f"the signed-in session was lost during the run ({session.get('reason') or 'it ended'})")
     pages = app_map.get("pages", [])
     if (app_map.get("access") or {}).get("blocked"):
         return []  # reported as "No verdict" with its own reason

@@ -5,6 +5,7 @@ import { api } from "@/lib/api";
 import { fmtDate, useApi } from "@/lib/hooks";
 import { useMe } from "@/components/AuthProvider";
 import { useProject } from "@/components/ProjectContext";
+import { RecordLogin } from "@/components/RecordLogin";
 import { Badge, Button, Callout, Card, Check, ErrorBox, Field, Help, Input, Modal, PageIntro, Select, Spinner, Table, Textarea, useAction } from "@/components/ui";
 
 export default function SetupPage() {
@@ -240,22 +241,30 @@ const AUTH_TYPES: Record<string, string> = {
   form_login: "Login form (username + password)", http_basic: "HTTP Basic auth", bearer_token: "Bearer / API token header",
   cookies: "Session cookies", storage_state: "Playwright storage state (JSON)",
 };
+const AUTH_LABELS: Record<string, string> = { ...AUTH_TYPES, recorded: "Recorded login" };
 
 function Credentials({ creds, envs, reload }: { creds: any[]; envs: any[]; reload: () => void }) {
   const { project } = useProject();
   const { can } = useMe();
   const [form, setForm] = useState<any | null>(null);
+  const [recording, setRecording] = useState(false);
   const { busy, run } = useAction();
+  const stale = creds.filter((c) => c.auth_type === "recorded" && c.last_verification_status === "needs re-recording");
   return (
-    <Card title="Credentials" actions={can("editor") && <Button size="sm" onClick={() => setForm({})}>Add credential</Button>}>
+    <Card title="Credentials" actions={can("editor") && <div className="flex gap-2"><Button size="sm" variant="primary" onClick={() => setRecording(true)}>Record login</Button><Button size="sm" onClick={() => setForm({})}>Add credential</Button></div>}>
       <p className="mb-3 text-xs text-ink-muted">Secrets are encrypted in the secret store, never shown again, never logged and never sent to the AI. Tests reference them as <span className="mono">{"{{credential.username}}"}</span> / <span className="mono">{"{{credential.password}}"}</span>.</p>
-      <Table head={["Name", "Type", "Config", "Last verified", ""]} empty="No credentials. Add one to test authenticated areas.">
+      <p className="mb-3 text-xs text-ink-muted"><b>Record login</b> is the recommended way to test signed-in pages: you sign in once in a browser shown here, and every run checks and, when needed, renews that session without guessing.</p>
+      {stale.length > 0 && <Callout tone="bad" title="Record the login again" action={can("editor") && <Button size="sm" onClick={() => setRecording(true)}>Record login</Button>}>
+        The recorded login "{stale[0].name}" no longer works: its session has ended and repeating the recorded steps did not sign in (the password or the login page may have changed). Runs that need a signed-in user are not valid until it is recorded again.</Callout>}
+      <Table head={["Name", "Type", "Config", "Last verified", ""]} empty="No credentials. Record a login or add one to test signed-in areas.">
         {creds.map((c) => (
           <tr key={c.id} className="border-b border-line last:border-0">
             <td className="px-2 py-2 font-medium">{c.name}</td>
-            <td className="px-2 py-2">{AUTH_TYPES[c.auth_type] || c.auth_type}</td>
-            <td className="mono px-2 py-2 text-xs">{Object.entries(c.config).map(([k, v]) => `${k}=${v}`).join(" · ") || "—"}</td>
-            <td className="px-2 py-2 text-xs">{c.last_verified_at ? <>{fmtDate(c.last_verified_at)} <Badge tone={c.last_verification_status === "ok" ? "good" : "bad"}>{c.last_verification_status}</Badge></> : "—"}</td>
+            <td className="px-2 py-2">{AUTH_LABELS[c.auth_type] || c.auth_type}</td>
+            <td className="mono px-2 py-2 text-xs">{c.auth_type === "recorded"
+              ? `${(c.config.steps || []).length} recorded step(s) · signed-in page ${c.config.check_url || "?"} · recorded ${fmtDate(c.config.recorded_at)}`
+              : Object.entries(c.config).map(([k, v]) => `${k}=${v}`).join(" · ") || "—"}</td>
+            <td className="px-2 py-2 text-xs">{c.last_verified_at ? <>{fmtDate(c.last_verified_at)} <Badge tone={c.last_verification_status.startsWith("ok") ? "good" : "bad"}>{c.last_verification_status}</Badge></> : "—"}</td>
             <td className="whitespace-nowrap px-2 py-2 text-right">
               {can("editor") && <Button size="sm" variant="ghost" busy={busy === "t" + c.id} onClick={() => run("t" + c.id, async () => {
                 const r = await api(`/credentials/${c.id}/test`, { method: "POST" });
@@ -263,12 +272,17 @@ function Credentials({ creds, envs, reload }: { creds: any[]; envs: any[]; reloa
                 if (!r.ok) throw new Error(r.message);
                 return r;
               }, "Credential works — session established")}>Test login</Button>}
-              {can("editor") && <Button size="sm" variant="ghost" onClick={() => setForm({ rotate: c })}>Rotate</Button>}
+              {can("editor") && (c.auth_type === "recorded"
+                ? <Button size="sm" variant="ghost" onClick={() => setRecording(true)}>Record again</Button>
+                : <Button size="sm" variant="ghost" onClick={() => setForm({ rotate: c })}>Rotate</Button>)}
               {can("editor") && <Button size="sm" variant="ghost" busy={busy === "d" + c.id} onClick={() => confirm("Delete this credential?") && run("d" + c.id, () => api(`/credentials/${c.id}`, { method: "DELETE" }).then(reload))}>Delete</Button>}
             </td>
           </tr>
         ))}
       </Table>
+      {recording && <Modal open onClose={() => setRecording(false)} title="Record login" wide>
+        <RecordLogin projectId={project.id} envs={envs} onClose={() => setRecording(false)} onSaved={() => { setRecording(false); reload(); }} />
+      </Modal>}
       {form && <CredForm rotate={form.rotate} envs={envs} projectId={project.id} onClose={() => setForm(null)} onSaved={() => { setForm(null); reload(); }} />}
     </Card>
   );

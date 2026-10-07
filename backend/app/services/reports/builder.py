@@ -220,7 +220,7 @@ def build_report_data(db: Session, run: TestRun) -> dict:
     pages_discovered = len(app_map.get("pages", []))
     insights = build_insights(human_rows, counts=headline, pages_discovered=pages_discovered)
     insights["verdict"] = access_verdict(app_map, insights["verdict"])
-    invalid = run_validity(human_rows, app_map)
+    invalid = run_validity(human_rows, app_map, (run.config or {}).get("session"))
     if invalid:
         insights["verdict"] = invalid_verdict(invalid)
         insights["score"] = {"score": None, "grade": "—", "reason": "No score: the run was not valid."}
@@ -375,6 +375,7 @@ def build_report_data(db: Session, run: TestRun) -> dict:
         "authorization": authorization_record(db, run),
         "overview": {"quality_score": insights["score"], "verdict": insights["verdict"], "areas": insights["areas"],
                      "not_checked": insights.get("not_checked", []),
+                     "session": session_summary((run.config or {}).get("session")),
                      "test_maintenance": insights["test_maintenance"], "needs_review": insights["needs_review"],
                      "not_evaluated": insights["not_evaluated"],
                      "assessment": insights["assessment"],
@@ -553,6 +554,20 @@ def coverage_notes(config: dict, rows: list[dict]) -> list[str]:
     if scope != "per_template" and audits.get("accessibility", True):
         out.append("Accessibility: scanned on key pages only, not one page per page template.")
     return out
+
+
+def session_summary(session: dict | None) -> str:
+    """One sentence on the signed-in session of this run ('' when no session was used)."""
+    if not session:
+        return ""
+    kind = "recorded login" if session.get("auth_type") == "recorded" else "test login"
+    if session.get("status") == "failed":
+        return f"Signed-in session ({kind}): not valid before the run: {session.get('reason')}"
+    if session.get("status") == "lost":
+        return f"Signed-in session ({kind}): lost during the run: {session.get('reason')}"
+    n = session.get("renewals") or 0
+    return (f"Signed-in session ({kind}): checked before the run and held for the whole run"
+            + (f"; it ended {n} time(s) and was renewed by replaying the recorded login" if n else "") + ".")
 
 
 def discovery_notes(app_map: dict) -> list[str]:

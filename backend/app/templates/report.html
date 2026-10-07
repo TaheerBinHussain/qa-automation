@@ -217,6 +217,7 @@
 <div style="margin-top:22px">
   <h2>{{ r.sec.review }} <span class="band fact">Observed</span></h2>
   <p class="muted">None of these count against the site or its score. They are listed so a person can close them.</p>
+  {% if ov.session %}<p class="small">{{ ov.session }}</p>{% endif %}
   {% if ov.not_checked %}<h3>Not checked ({{ ov.not_checked | length }})</h3>
   <p class="small muted">The platform could not prove these either way, so they count neither as passes nor as defects.</p>
   <table><tr><th style="width:30%">Test case</th><th>Why</th></tr>

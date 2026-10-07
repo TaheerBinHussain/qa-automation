@@ -35,6 +35,7 @@ def build_auth_config(db: Session, cred: Credential | None) -> AuthConfig | None
         login_url=cfg.get("login_url", ""), username_selector=cfg.get("username_selector", ""),
         password_selector=cfg.get("password_selector", ""), submit_selector=cfg.get("submit_selector", ""),
         success_url_contains=cfg.get("success_url_contains", ""), success_selector=cfg.get("success_selector", ""),
+        recorded=secret.get("recorded"),
     )
 
 
@@ -102,6 +103,8 @@ def get_session_state(db: Session, cred: Credential, auth: AuthConfig, scope: Sc
         cred.last_verified_at = datetime.now(timezone.utc)
         cred.last_verification_status = "ok" if not problem else "failed: session expired"
         return (None, problem) if problem else (auth.storage_state, "Using supplied storage state")
+    if auth.auth_type == "recorded":
+        return _recorded_session(db, cred, auth, scope, environment_id)
     if auth.auth_type != "form_login":
         return None, ""
     now = datetime.now(timezone.utc)
@@ -135,3 +138,42 @@ def get_session_state(db: Session, cred: Credential, auth: AuthConfig, scope: Sc
         db.add(AuthSession(credential_id=cred.id, environment_id=environment_id, secret_ref=ref, expires_at=expires))
     db.flush()
     return state, msg
+
+
+def _cache_session(db: Session, cred: Credential, state: dict, environment_id: str | None, now: datetime) -> None:
+    project = db.get(Project, cred.project_id)
+    ttl = timedelta(minutes=settings.auth_session_ttl_minutes)
+    ref = secret_store.put(db, project.org_id, {"storage_state": state}, ttl=ttl)
+    db.add(AuthSession(credential_id=cred.id, environment_id=environment_id, secret_ref=ref, expires_at=now + ttl))
+
+
+def _recorded_session(db: Session, cred: Credential, auth: AuthConfig, scope: Scope,
+                      environment_id: str | None) -> tuple[dict | None, str]:
+    """Record login: the newest session (renewed or as recorded) if its health check passes, else a replay of the
+    recorded steps. No AI and no guessing: when both fail the user is asked to record again."""
+    from app.services.login_recording import ensure_session
+
+    now = datetime.now(timezone.utc)
+    cached = db.scalars(select(AuthSession).where(AuthSession.credential_id == cred.id,
+                                                  AuthSession.environment_id == environment_id,
+                                                  AuthSession.expires_at > now)
+                        .order_by(AuthSession.created_at.desc())).first()
+    state = None
+    if cached:
+        try:
+            state = secret_store.get(db, cached.secret_ref).get("storage_state")
+        except KeyError:
+            state = None
+    state = state or (auth.recorded or {}).get("storage_state")
+    if not auth.recorded:
+        return None, "The recorded login is missing; record the login again in Setup → Credentials"
+    new, how, problem = asyncio.run(ensure_session(auth.recorded, state, scope))
+    cred.last_verified_at = now
+    if not new:
+        cred.last_verification_status = "needs re-recording"
+        return None, problem
+    cred.last_verification_status = "ok" if how == "saved" else "ok (renewed by replaying the recording)"
+    if how == "renewed" or not cached:
+        _cache_session(db, cred, new, environment_id, now)
+    db.flush()
+    return new, ("Recorded session works" if how == "saved" else "Recorded login replayed: session renewed")

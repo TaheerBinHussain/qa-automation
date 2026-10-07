@@ -21,7 +21,7 @@ export default function ProjectSettings() {
   // Safe by default: projects created before safe mode existed are treated as production.
   const [env, setEnv] = useState<string>(project.settings?.environment_type ?? "production");
   const [sm, setSm] = useState<Record<string, any>>({ max_form_submissions: 5, test_email: "", allow_login_attempts: false,
-    allow_security_probes: false, allow_data_creation: false, allow_purchases: false, ...(project.settings?.safe_mode ?? {}) });
+    allow_security_probes: false, allow_data_creation: false, allow_validation_submits: false, allow_purchases: false, ...(project.settings?.safe_mode ?? {}) });
   const AUDITS: [string, string][] = [["accessibility", "Accessibility (WCAG)"], ["performance", "Performance budget"], ["seo", "SEO & metadata"],
     ["security", "Security headers"], ["links", "Broken links"], ["images", "Images"], ["responsive", "Layout on phone/tablet/wide"], ["keyboard", "Keyboard access"]];
   const SIZES = [{ name: "desktop", width: 1366, height: 768 }, { name: "phone", width: 375, height: 812 }, { name: "tablet", width: 768, height: 1024 }];
@@ -95,6 +95,7 @@ export default function ProjectSettings() {
             <Check label="Allow login attempts on production" checked={sm.allow_login_attempts} onChange={(v) => setSm({ ...sm, allow_login_attempts: v })} />
             <Check label="Allow security probes (e.g. script injection) on production" checked={sm.allow_security_probes} onChange={(v) => setSm({ ...sm, allow_security_probes: v })} />
             <Check label="Allow tests that create data on production" checked={sm.allow_data_creation} onChange={(v) => setSm({ ...sm, allow_data_creation: v })} />
+            <Check label="Allow form submits with invalid or empty data to reach production" hint="Off: such forms are still tested, but any data they try to send is stopped in the browser, so only the browser's own validation is checked." checked={sm.allow_validation_submits} onChange={(v) => setSm({ ...sm, allow_validation_submits: v })} />
             <Check label="Allow completing purchases or payments (never on production)" hint="Only for a test or staging environment with test payment details. Ignored when the environment type is production." checked={sm.allow_purchases} onChange={(v) => setSm({ ...sm, allow_purchases: v })} />
           </div>
         </div>

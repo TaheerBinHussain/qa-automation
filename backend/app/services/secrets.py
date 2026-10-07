@@ -29,6 +29,16 @@ _NOT_SECRET_KEYS = {"name", "domain", "path", "origin", "sameSite", "expires", "
 
 def _register_values(value: Any) -> None:
     if isinstance(value, dict):
+        rec = value.get("recorded")
+        if isinstance(rec, dict):
+            # Record login: only what was typed into secret fields (and the session itself) is secret; the steps'
+            # selectors, page addresses and other field values describe the site and must not be scrubbed from it.
+            for st in rec.get("steps") or []:
+                v = st.get("value") or ""
+                if v and (st.get("secret") or (st.get("action") == "fill" and "@" in v)):
+                    secret_registry.register(v)  # an email address is personal data and stays hidden
+            _register_values(rec.get("storage_state") or {})
+            value = {k: v for k, v in value.items() if k != "recorded"}
         for k, v in value.items():
             if k in _NOT_SECRET_KEYS and not isinstance(v, (dict, list)):
                 continue

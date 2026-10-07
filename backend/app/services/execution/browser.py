@@ -38,10 +38,12 @@ class AuthConfig:
     submit_selector: str = ""
     success_url_contains: str = ""
     success_selector: str = ""
+    recorded: dict | None = None  # Record login: start_url, steps (with typed values), check
 
     def secret_values(self) -> list[str]:
         vals = [self.password, self.token]
         vals += [c.get("value", "") for c in self.cookies]
+        vals += [st.get("value", "") for st in (self.recorded or {}).get("steps", []) if st.get("secret")]
         return [v for v in vals if v]
 
 

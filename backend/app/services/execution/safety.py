@@ -102,6 +102,9 @@ class SafetyPolicy:
     allow_login_attempts: bool = False
     allow_security_probes: bool = False
     allow_data_creation: bool = False
+    # Submitting a form with deliberately invalid or empty data (a validation check). The site should reject it, but a
+    # site without server-side validation would store it: off on production unless the project opts in.
+    allow_validation_submits: bool = False
     # Completing a purchase or payment: never on production; elsewhere only when the project explicitly allows it.
     allow_purchases: bool = False
 
@@ -117,13 +120,15 @@ class SafetyPolicy:
                    test_email=str(sm.get("test_email") or ""), allow_login_attempts=bool(sm.get("allow_login_attempts")),
                    allow_security_probes=bool(sm.get("allow_security_probes")),
                    allow_data_creation=bool(sm.get("allow_data_creation")),
+                   allow_validation_submits=bool(sm.get("allow_validation_submits")),
                    allow_purchases=bool(sm.get("allow_purchases")) and env != "production")
 
     def as_dict(self) -> dict[str, Any]:
         return {"environment_type": self.environment_type, "safe_mode": self.safe,
                 "max_form_submissions": self.max_form_submissions, "test_email_configured": bool(self.test_email),
                 "allow_login_attempts": self.allow_login_attempts, "allow_security_probes": self.allow_security_probes,
-                "allow_data_creation": self.allow_data_creation, "allow_purchases": self.allow_purchases}
+                "allow_data_creation": self.allow_data_creation,
+                "allow_validation_submits": self.allow_validation_submits, "allow_purchases": self.allow_purchases}
 
 
 def _target_text(step: dict) -> str:
@@ -203,6 +208,7 @@ def _looks_invalid(value: str) -> bool:
 class SafetyPlan:
     skip: dict[str, str] = field(default_factory=dict)  # test_key -> reason
     no_retry: set[str] = field(default_factory=set)
+    block_writes: set[str] = field(default_factory=set)  # run, but no data-sending request may leave the browser
     flags: dict[str, list[str]] = field(default_factory=dict)
     submissions_allowed: int = 0
 
@@ -243,6 +249,11 @@ def plan_run(tests: list[Any], policy: SafetyPolicy, app_map: dict | None = None
                                      "message or account); it needs opt-in (allow_data_creation)")
         elif uses_unique_email and not policy.test_email:
             plan.skip[t.test_key] = "Safe mode: configure a test email address before tests enter email addresses in production"
+        elif SUBMITS_FORM in flags and not policy.allow_validation_submits and not policy.allow_data_creation:
+            # Release bar round 2: two "invalid email" submits reached a live site's server. By default the test still
+            # runs, but every data-sending request is stopped in the browser: the browser's own validation is tested,
+            # and nothing reaches the live server (opt-in: allow_validation_submits).
+            plan.block_writes.add(t.test_key)
         elif SUBMITS_FORM in flags:
             if plan.submissions_allowed >= policy.max_form_submissions:
                 plan.skip[t.test_key] = (f"Safe mode: form submission limit reached ({policy.max_form_submissions} per run "

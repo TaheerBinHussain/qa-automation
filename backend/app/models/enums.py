@@ -46,6 +46,7 @@ class AuthType(StrEnum):
     BEARER_TOKEN = "bearer_token"
     COOKIES = "cookies"
     STORAGE_STATE = "storage_state"
+    RECORDED = "recorded"  # signed in once by a person in the dashboard (Record login)
 
 
 class RequirementKind(StrEnum):

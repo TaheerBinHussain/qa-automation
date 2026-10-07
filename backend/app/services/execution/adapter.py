@@ -32,6 +32,7 @@ class ExecutableTest:
     start_attempt: int = 1  # >1 when resuming a run where earlier attempts are already recorded
     tags: list[str] = field(default_factory=list)
     safety_skip: str = ""  # safe mode decided this test must not run on the target (reason)
+    block_writes: bool = False  # safe mode: runs, but no data-sending request may leave the browser
     no_retry: bool = False  # submits a form: a retry would submit it again
 
 
@@ -88,6 +89,9 @@ class ExecutionContext:
     env_vars: dict[str, Any] = field(default_factory=dict)
     progress: Callable[[str], Awaitable[None]] | None = None
     profile: str = ""  # browser x screen-size profile of this pass ('' = the run's single default profile)
+    # Record login: what happened to the signed-in session during the run (renewed / lost), for the run's validity.
+    session_log: list[dict] = field(default_factory=list)
+    session_lost: bool = False
 
 
 class ExecutionAdapter(ABC):

@@ -1,0 +1,401 @@
+"""Record login: the user signs in once in a live browser shown in the dashboard; the platform keeps the signed-in session
+and the steps that produced it. No AI anywhere in this path.
+
+* Recording: a real browser runs in the API process. Its screen is sent to the dashboard as images and the user's clicks
+  and typing are sent back (`Recording`). Every field filled, option chosen and control clicked is captured with several
+  ways to find it again.
+* Health check (`session_ok`): the saved session opens the signed-in page it ended on; the session works when the
+  browser stays there and is not shown a login form (and, if the page had a sign-out control, it still has one).
+* Renewal (`replay_login`): when the session has expired, the recorded steps are replayed exactly (same fields, same
+  values, same buttons). If that fails too, the user is asked to record again; nothing is guessed.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+import time
+import uuid
+from dataclasses import dataclass, field
+from typing import Any
+from urllib.parse import urlparse
+
+from app.services.execution.browser import launch_browser, new_isolated_context, wait_for_stable
+from app.services.scope import Scope
+
+logger = logging.getLogger(__name__)
+
+VIEWPORT = (1280, 800)
+IDLE_SECONDS = 600  # an abandoned recording is closed after 10 minutes
+MAX_RECORDINGS = 3
+
+# Sign-out controls in common languages: a signed-in page usually has one, a signed-out page never does.
+_LOGOUT = re.compile(r"\b(log\s?out|sign\s?out|logoff|log off|abmelden|ausloggen|d[ée]connexion|se d[ée]connecter|"
+                     r"cerrar sesi[oó]n|salir|esci|uitloggen|wyloguj|sair|ログアウト|退出|登出)\b", re.I)
+
+# Captures what the user does, in the page itself. Fields are reported when they change (their final value), controls
+# when clicked, Enter in a field as a key press. Each element gets several selectors, most stable first.
+RECORD_JS = r"""
+(() => {
+  if (window.__qaRecorder) return; window.__qaRecorder = true;
+  const css = (s) => (window.CSS && CSS.escape) ? CSS.escape(s) : s.replace(/[^\w-]/g, '\\$&');
+  const selectors = (el) => {
+    const out = [];
+    for (const a of ['data-testid', 'data-test', 'data-test-id', 'data-qa', 'data-cy']) {
+      const v = el.getAttribute && el.getAttribute(a); if (v) out.push(`[${a}="${v.replace(/"/g, '\\"')}"]`);
+    }
+    if (el.id && !/\d{4,}/.test(el.id)) out.push('#' + css(el.id));
+    const tag = el.tagName.toLowerCase();
+    const name = el.getAttribute('name'); if (name) out.push(`${tag}[name="${name.replace(/"/g, '\\"')}"]`);
+    const type = el.getAttribute('type'); if (tag === 'input' && type) out.push(`input[type="${type}"]`);
+    const label = (el.getAttribute('aria-label') || el.getAttribute('placeholder') || '').trim();
+    if (label) out.push(`${tag}[${el.getAttribute('aria-label') ? 'aria-label' : 'placeholder'}="${label.replace(/"/g, '\\"')}"]`);
+    // A control's own label only: never what was typed into a field (a password would end up in a selector).
+    const isButtonInput = tag === 'input' && /^(submit|button|image|reset)$/i.test(el.type);
+    const text = (tag === 'input' ? (isButtonInput ? el.value : '') : (el.innerText || '')).trim().replace(/\s+/g, ' ');
+    if (text && text.length <= 60 && /^(button|a|input)$/.test(tag)) out.push(`text=${text}`);
+    let path = [], e = el;
+    while (e && e.nodeType === 1 && e !== document.body && path.length < 6) {
+      let i = 1, s = e; while ((s = s.previousElementSibling)) if (s.tagName === e.tagName) i++;
+      path.unshift(`${e.tagName.toLowerCase()}:nth-of-type(${i})`); e = e.parentElement;
+    }
+    out.push('body > ' + path.join(' > '));
+    return out;
+  };
+  const describe = (el) => ({
+    selectors: selectors(el), tag: el.tagName.toLowerCase(), type: (el.getAttribute('type') || '').toLowerCase(),
+    name: (el.getAttribute('aria-label') || el.getAttribute('name') || el.getAttribute('placeholder') ||
+           (el.innerText || '').trim().slice(0, 40) || '').slice(0, 60),
+  });
+  const send = (step) => { try { window.__qaRecord(step); } catch (e) {} };
+  document.addEventListener('change', (ev) => {
+    const el = ev.target; if (!el || !el.tagName) return;
+    const tag = el.tagName.toLowerCase();
+    if (tag === 'select') send({action: 'select', value: el.value, ...describe(el)});
+    else if (tag === 'input' && /^(checkbox|radio)$/i.test(el.type)) send({action: el.checked ? 'check' : 'uncheck', ...describe(el)});
+    else if (tag === 'input' || tag === 'textarea') send({action: 'fill', value: el.value, ...describe(el)});
+  }, true);
+  document.addEventListener('keydown', (ev) => {
+    const el = ev.target;
+    if (ev.key === 'Enter' && el && /^(input)$/i.test(el.tagName)) {
+      send({action: 'fill', value: el.value, ...describe(el)});
+      send({action: 'press', value: 'Enter', ...describe(el)});
+    }
+  }, true);
+  document.addEventListener('click', (ev) => {
+    const el = ev.target && ev.target.closest && ev.target.closest('a,button,input[type=submit],input[type=button],input[type=image],[role=button],[role=link],[role=option],[role=menuitem],label,li,[onclick]');
+    if (!el) return;
+    if (el.tagName === 'INPUT' && !/^(submit|button|image)$/i.test(el.type)) return;
+    send({action: 'click', ...describe(el)});
+  }, true);
+})();
+"""
+
+
+def _secret_step(step: dict) -> bool:
+    return step.get("action") == "fill" and (step.get("type") == "password" or bool(re.search(r"pass|pwd|pin|otp",
+                                                                                             step.get("name", ""), re.I)))
+
+
+def clean_steps(raw: list[dict]) -> list[dict]:
+    """Repeated fills of one field collapse to the last value; clicks on a field just typed into are dropped."""
+    out: list[dict] = []
+    filled: dict[str, str] = {}
+    for st in raw:
+        key = (st.get("selectors") or [""])[0]
+        if st["action"] == "fill" and filled.get(key) == st.get("value", ""):
+            continue  # the same value reported again (Enter, then the browser's own change event)
+        if st["action"] == "fill" and out and out[-1]["action"] == "fill" and (out[-1].get("selectors") or [""])[0] == key:
+            out[-1] = {**out[-1], "value": st.get("value", "")}
+            filled[key] = st.get("value", "")
+            continue
+        if st["action"] == "fill":
+            filled[key] = st.get("value", "")
+        if st["action"] == "click" and st.get("tag") in ("input", "textarea") and st.get("type") not in (
+                "submit", "button", "image", "checkbox", "radio"):
+            continue
+        typed = [st.get("value", "")] if st["action"] in ("fill", "select") and len(st.get("value") or "") >= 3 else []
+        sels = [x for x in (st.get("selectors") or []) if not any(v in x for v in typed)][:8]  # nothing typed in a selector
+        out.append({"action": st["action"], "selectors": sels, "value": st.get("value", ""),
+                    "name": st.get("name", "")[:60], "tag": st.get("tag", ""), "type": st.get("type", ""),
+                    "secret": _secret_step(st)})
+    return out
+
+
+def public_steps(steps: list[dict]) -> list[dict]:
+    """The steps without any typed value: what the dashboard and logs may show."""
+    return [{k: v for k, v in st.items() if k != "value"} | ({"value": "•••"} if st.get("value") else {}) for st in steps]
+
+
+def secret_values(recorded: dict | None) -> list[str]:
+    return [st["value"] for st in (recorded or {}).get("steps", []) if st.get("secret") and st.get("value")]
+
+
+def _location(url: str) -> str:
+    p = urlparse(url or "")
+    frag = p.fragment if p.fragment.startswith(("/", "!")) else ""  # single-page app routes (#/account)
+    return (p.path.rstrip("/") or "/") + (f"#{frag}" if frag else "")
+
+
+# ---------------------------------------------------------------------------------------------- health check & replay
+async def _signed_in(page, check: dict) -> tuple[bool, str]:
+    await wait_for_stable(page, 400, 5000)
+    here = _location(page.url)
+    if here != _location(check.get("url", "")):
+        if check.get("login_url") and here == _location(check["login_url"]):
+            return False, "the browser was sent back to the login page"
+        return False, f"the browser was sent to {here} instead of the signed-in page"
+    try:
+        pw = page.locator("input[type=password]").locator("visible=true")
+        if await pw.count():
+            return False, "the page asks for a password"
+        if check.get("logout_seen"):
+            body = await page.locator("body").inner_text(timeout=3000)
+            names = await page.evaluate("""() => Array.from(document.querySelectorAll('a,button,[role=button],[role=menuitem]'))
+                .map(e => (e.innerText || e.getAttribute('aria-label') || e.title || '').trim()).join(' | ')""")
+            if not _LOGOUT.search(body + " " + names):
+                return False, "the page no longer offers to sign out"
+    except Exception as exc:
+        return False, f"the page could not be read ({str(exc)[:80]})"
+    return True, ""
+
+
+async def session_ok(browser, state: dict | None, check: dict, scope: Scope) -> tuple[bool, str]:
+    """Does this saved session still open the signed-in page? (ok, reason)."""
+    from app.services.execution.browser import AuthConfig
+
+    if not state or not (state.get("cookies") or state.get("origins")):
+        return False, "no saved session"
+    ctx = await new_isolated_context(browser, scope, auth=AuthConfig(auth_type="storage_state", storage_state=state),
+                                     viewport=VIEWPORT)
+    try:
+        page = await ctx.new_page()
+        await page.goto(check["url"], wait_until="domcontentloaded", timeout=30000)
+        return await _signed_in(page, check)
+    except Exception as exc:
+        return False, f"the signed-in page did not load ({str(exc).splitlines()[0][:100]})"
+    finally:
+        await ctx.close()
+
+
+async def _locate(page, selectors: list[str], timeout_ms: int):
+    deadline = time.monotonic() + timeout_ms / 1000
+    while True:
+        for sel in selectors:
+            try:
+                loc = page.locator(sel).locator("visible=true")
+                if await loc.count():
+                    return loc.first
+            except Exception:
+                continue
+        if time.monotonic() > deadline:
+            return None
+        await page.wait_for_timeout(250)
+
+
+async def replay_login(browser, recorded: dict, scope: Scope) -> tuple[dict | None, str]:
+    """Sign in again by repeating the recorded steps exactly. (storage state, '') or (None, reason)."""
+    check = recorded.get("check") or {}
+    ctx = await new_isolated_context(browser, scope, viewport=VIEWPORT)
+    try:
+        page = await ctx.new_page()
+        await page.goto(recorded["start_url"], wait_until="domcontentloaded", timeout=30000)
+        await wait_for_stable(page, 400, 5000)
+        for i, st in enumerate(recorded.get("steps", []), start=1):
+            el = await _locate(page, st.get("selectors") or [], 10000)
+            if el is None:
+                return None, f"step {i} ({st['action']} '{st.get('name') or 'element'}') could not be found on the page"
+            try:
+                if st["action"] == "fill":
+                    await el.fill(st.get("value", ""))
+                elif st["action"] == "select":
+                    await el.select_option(value=st.get("value", ""))
+                elif st["action"] in ("check", "uncheck"):
+                    await (el.check() if st["action"] == "check" else el.uncheck())
+                elif st["action"] == "press":
+                    await el.press(st.get("value") or "Enter")
+                else:
+                    await el.click()
+            except Exception as exc:
+                return None, f"step {i} ({st['action']} '{st.get('name') or 'element'}') failed: {str(exc).splitlines()[0][:100]}"
+            try:
+                await page.wait_for_load_state("domcontentloaded", timeout=15000)
+            except Exception:
+                pass
+            await wait_for_stable(page, 300, 4000)
+        deadline = time.monotonic() + 15
+        reason = ""
+        while time.monotonic() < deadline:
+            if _location(page.url) == _location(check.get("url", "")):
+                ok, reason = await _signed_in(page, check)
+                if ok:
+                    return await ctx.storage_state(), ""
+            await page.wait_for_timeout(500)
+        # Some sites land elsewhere after signing in: open the signed-in page with the new session.
+        await page.goto(check["url"], wait_until="domcontentloaded", timeout=30000)
+        ok, reason = await _signed_in(page, check)
+        return (await ctx.storage_state(), "") if ok else (None, f"after replaying the recorded login, {reason}")
+    except Exception as exc:
+        return None, f"replaying the recorded login failed: {str(exc).splitlines()[0][:120]}"
+    finally:
+        await ctx.close()
+
+
+async def ensure_session(recorded: dict, state: dict | None, scope: Scope) -> tuple[dict | None, str, str]:
+    """A working session for a run: the given one if it still works, else a replayed login.
+    Returns (state, how, problem): how is 'saved' or 'renewed'; problem is '' when a session was found."""
+    from playwright.async_api import async_playwright
+
+    async with async_playwright() as pw:
+        browser = await launch_browser(pw, "chromium")
+        try:
+            ok, why = await session_ok(browser, state, recorded.get("check") or {}, scope)
+            if ok:
+                return state, "saved", ""
+            new, problem = await replay_login(browser, recorded, scope)
+            if new:
+                return new, "renewed", ""
+            return None, "", (f"The recorded login no longer works ({why}; {problem}). Record the login again in Setup "
+                              "→ Credentials.")
+        finally:
+            await browser.close()
+
+
+# ------------------------------------------------------------------------------------------------------- recordings
+@dataclass
+class Recording:
+    id: str
+    org_id: str
+    project_id: str
+    environment_id: str
+    user_id: str | None
+    start_url: str
+    scope: Scope
+    steps: list[dict] = field(default_factory=list)
+    last_used: float = field(default_factory=time.monotonic)
+    _pw: Any = None
+    _browser: Any = None
+    _ctx: Any = None
+    page: Any = None
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+    async def start(self) -> None:
+        from playwright.async_api import async_playwright
+
+        self._pw = await async_playwright().start()
+        self._browser = await launch_browser(self._pw, "chromium")
+        self._ctx = await new_isolated_context(self._browser, self.scope, viewport=VIEWPORT)
+        await self._ctx.expose_binding("__qaRecord", lambda _src, step: self._record(step))
+        await self._ctx.add_init_script(RECORD_JS)
+        self.page = await self._ctx.new_page()
+        self._ctx.on("page", self._on_popup)
+        await self.page.goto(self.start_url, wait_until="domcontentloaded", timeout=30000)
+
+    def _on_popup(self, popup) -> None:
+        # A login that opens in a new window (single sign-on): follow it, the user sees and works in that window.
+        self.page = popup
+
+    def _record(self, step: Any) -> None:
+        if isinstance(step, dict) and step.get("action") in ("fill", "select", "check", "uncheck", "click", "press"):
+            self.steps.append(step)
+
+    async def frame(self) -> bytes:
+        self.last_used = time.monotonic()
+        if self.page.is_closed():
+            pages = [p for p in self._ctx.pages if not p.is_closed()]
+            if pages:
+                self.page = pages[-1]
+        return await self.page.screenshot(type="jpeg", quality=60, timeout=10000)
+
+    async def act(self, ev: dict) -> None:
+        """One input from the dashboard: click, type, key, scroll, back, or open an address within the scope."""
+        self.last_used = time.monotonic()
+        kind = ev.get("type")
+        async with self.lock:
+            p = self.page
+            if kind == "click":
+                await p.mouse.click(float(ev.get("x", 0)), float(ev.get("y", 0)))
+            elif kind == "type":
+                await p.keyboard.type(str(ev.get("text", ""))[:500], delay=20)
+            elif kind == "key":
+                key = str(ev.get("key", ""))
+                if key in ("Enter", "Tab", "Backspace", "Delete", "Escape", "ArrowUp", "ArrowDown", "ArrowLeft",
+                           "ArrowRight", "Home", "End", "Space"):
+                    await p.keyboard.press(key)
+            elif kind == "scroll":
+                await p.mouse.wheel(0, float(ev.get("dy", 0)))
+            elif kind == "back":
+                await p.go_back(wait_until="domcontentloaded", timeout=15000)
+            elif kind == "goto":
+                url = str(ev.get("url", ""))
+                if not self.scope.is_url_allowed(url):
+                    raise ValueError("That address is outside the project's allowed domains")
+                await p.goto(url, wait_until="domcontentloaded", timeout=30000)
+
+    async def finish(self) -> dict:
+        """What to keep: the session, the steps (with values), and how to recognise the signed-in page."""
+        async with self.lock:
+            await wait_for_stable(self.page, 400, 5000)
+            url = self.page.url
+            if not self.scope.is_url_allowed(url):
+                raise ValueError("The browser is not on the site any more; go back to a signed-in page of the site")
+            if await self.page.locator("input[type=password]").locator("visible=true").count():
+                raise ValueError("The page still shows a password field: finish signing in, then save")
+            body = await self.page.locator("body").inner_text(timeout=5000)
+            names = await self.page.evaluate("""() => Array.from(document.querySelectorAll('a,button,[role=button],[role=menuitem]'))
+                .map(e => (e.innerText || e.getAttribute('aria-label') || e.title || '').trim()).join(' | ')""")
+            steps = clean_steps(self.steps)
+            if not steps:
+                raise ValueError("No sign-in steps were recorded: type the user name and password in the window")
+            state = await self._ctx.storage_state()
+            return {"start_url": self.start_url, "steps": steps, "storage_state": state,
+                    "check": {"url": url, "login_url": self.start_url, "logout_seen": bool(_LOGOUT.search(body + " " + names))}}
+
+    async def close(self) -> None:
+        for closer in (self._ctx and self._ctx.close, self._browser and self._browser.close, self._pw and self._pw.stop):
+            if closer:
+                try:
+                    await closer()
+                except Exception:
+                    pass
+
+
+class RecordingManager:
+    """Recordings live in the API process (one per user at a time, a few in all), closed when idle."""
+
+    def __init__(self) -> None:
+        self._items: dict[str, Recording] = {}
+
+    async def start(self, **kw) -> Recording:
+        await self.sweep()
+        if len(self._items) >= MAX_RECORDINGS:
+            raise RuntimeError("Too many login recordings are open; finish or cancel one first")
+        for r in list(self._items.values()):
+            if r.user_id and r.user_id == kw.get("user_id"):
+                await self.cancel(r.id)
+        rec = Recording(id=uuid.uuid4().hex, **kw)
+        try:
+            await rec.start()
+        except Exception:
+            await rec.close()
+            raise
+        self._items[rec.id] = rec
+        return rec
+
+    def get(self, rec_id: str, org_id: str) -> Recording | None:
+        r = self._items.get(rec_id)
+        return r if r and r.org_id == org_id else None
+
+    async def cancel(self, rec_id: str) -> None:
+        r = self._items.pop(rec_id, None)
+        if r:
+            await r.close()
+
+    async def sweep(self) -> None:
+        now = time.monotonic()
+        for rid, r in list(self._items.items()):
+            if now - r.last_used > IDLE_SECONDS:
+                await self.cancel(rid)
+
+
+recordings = RecordingManager()

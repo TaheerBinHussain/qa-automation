@@ -1,0 +1,240 @@
+"""Record login (client delivery, part 1): a person signs in once in a live browser; the session and the steps are kept,
+health-checked before and during runs, renewed by replaying the steps (no AI), and a run without a valid session is not
+scored."""
+import asyncio
+
+import pytest
+from fastapi import FastAPI, Form, Request
+from fastapi.responses import HTMLResponse, RedirectResponse
+
+from tests.sites.harness import serve
+from tests.test_integration import db_ready  # noqa: F401  (the test database, for the API check)
+
+pytestmark = pytest.mark.browser
+
+PASSWORD = {"value": "s3cret-Pass!"}
+SESSIONS: set[str] = set()
+
+
+def _site() -> FastAPI:
+    app = FastAPI(docs_url=None, redoc_url=None)
+
+    @app.get("/", response_class=HTMLResponse)
+    def home():
+        return """<html><head><title>Shop</title></head><body><header><form action="/search"><input name="q"
+          placeholder="Search"><button>Search</button></form></header><h1>Shop</h1><a href="/login">Sign in</a></body></html>"""
+
+    @app.get("/login", response_class=HTMLResponse)
+    def login():
+        return """<html><head><title>Sign in</title></head><body><h1>Sign in</h1>
+          <div class="box"><label for="user">User</label><input id="user" name="user">
+          <label for="pw">Password</label><input id="pw" name="pw" type="password">
+          <button id="go" type="button" onclick="document.getElementById('f').submit()">Sign in</button></div>
+          <form id="f" method="post" action="/auth" style="display:none"></form>
+          <script>document.getElementById('f').addEventListener('submit', () => {});
+            document.getElementById('go').onclick = () => { const f = document.getElementById('f');
+              f.innerHTML = '<input name="user" value="' + document.getElementById('user').value + '">' +
+                            '<input name="pw" value="' + document.getElementById('pw').value + '">'; f.submit(); };</script>
+          </body></html>"""
+
+    @app.post("/auth")
+    def auth(user: str = Form(""), pw: str = Form("")):
+        if user == "jane" and pw == PASSWORD["value"]:
+            sid = f"s{len(SESSIONS) + 1}-{id(object())}"
+            SESSIONS.add(sid)
+            r = RedirectResponse("/account", status_code=303)
+            r.set_cookie("sid", sid)
+            return r
+        return RedirectResponse("/login", status_code=303)
+
+    @app.get("/account", response_class=HTMLResponse)
+    def account(request: Request):
+        if request.cookies.get("sid") not in SESSIONS:
+            return RedirectResponse("/login")
+        return """<html><head><title>Account</title></head><body><h1>Your account</h1><p>Orders: 3</p>
+          <a href="/logout">Log out</a></body></html>"""
+
+    return app
+
+
+async def _center(page, sel):
+    box = await page.locator(sel).bounding_box()
+    return box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+
+
+async def _record(base):
+    from app.services.login_recording import Recording
+    from app.services.scope import Scope
+
+    rec = Recording(id="r1", org_id="o", project_id="p", environment_id="e", user_id="u", start_url=base + "/login",
+                    scope=Scope(["127.0.0.1"], allow_private=True))
+    await rec.start()
+    try:
+        assert (await rec.frame())[:2] == b"\xff\xd8"  # the dashboard is sent JPEG frames
+        for sel, text in (("#user", "jane"), ("#pw", PASSWORD["value"])):
+            x, y = await _center(rec.page, sel)
+            await rec.act({"type": "click", "x": x, "y": y})
+            await rec.act({"type": "type", "text": text})
+        x, y = await _center(rec.page, "#go")
+        await rec.act({"type": "click", "x": x, "y": y})
+        await rec.page.wait_for_url("**/account")
+        with pytest.raises(ValueError):
+            await rec.act({"type": "goto", "url": "https://elsewhere.test/"})  # outside the scope
+        return await rec.finish()
+    finally:
+        await rec.close()
+
+
+def test_a_recorded_login_is_kept_checked_and_renewed_without_ai():
+    from playwright.async_api import async_playwright
+
+    from app.services.execution.browser import launch_browser
+    from app.services.login_recording import public_steps, replay_login, session_ok
+    from app.services.scope import Scope
+
+    async def main(base):
+        recorded = await _record(base)
+        steps = recorded["steps"]
+        assert [s["action"] for s in steps] == ["fill", "fill", "click"], steps
+        assert steps[1]["secret"] and not steps[0]["secret"] and steps[1]["value"] == PASSWORD["value"]
+        assert all(s.get("value") in (None, "•••") for s in public_steps(steps))  # nothing typed is shown
+        assert recorded["check"]["url"].endswith("/account") and recorded["check"]["logout_seen"]
+        scope = Scope(["127.0.0.1"], allow_private=True)
+        async with async_playwright() as pw:
+            b = await launch_browser(pw, "chromium")
+            ok, _ = await session_ok(b, recorded["storage_state"], recorded["check"], scope)
+            assert ok
+            SESSIONS.clear()  # the site ends every session
+            ok, why = await session_ok(b, recorded["storage_state"], recorded["check"], scope)
+            assert not ok and "login page" in why
+            state, problem = await replay_login(b, recorded, scope)  # the recorded steps, replayed exactly
+            assert state and not problem
+            assert (await session_ok(b, state, recorded["check"], scope))[0]
+            PASSWORD["value"] = "changed-Pass!"  # the account's password changed: replay cannot work
+            SESSIONS.clear()
+            state, problem = await replay_login(b, recorded, scope)
+            assert state is None and "login page" in problem
+            PASSWORD["value"] = "s3cret-Pass!"
+            await b.close()
+
+    with serve(_site()) as base:
+        asyncio.run(main(base))
+
+
+def test_a_run_renews_an_ended_session_and_a_lost_one_makes_the_run_not_valid():
+    from app.services.execution.adapter import ExecutableTest, ExecutionContext, ExecutionSettings
+    from app.services.execution.browser import AuthConfig
+    from app.services.execution.playwright_adapter import PlaywrightAdapter
+    from app.services.reports.insights import run_validity
+    from app.services.scope import Scope
+
+    def t(key):
+        steps = [{"action": "goto", "value": "/account"}, {"action": "assert_text", "value": "Orders: 3"}]
+        return ExecutableTest(key, key, key, 1, "Account shows orders", "functional", "P2", steps, {}, "x", "/account",
+                              True, False)
+
+    async def go(base, recorded, state):
+        results = []
+
+        async def ev(*a):
+            return {"artifact_id": "x", "kind": a[2]}
+
+        async def sink(test, raw):
+            results.append(raw)
+
+        ctx = ExecutionContext("r", "RUN-T", base, Scope(["127.0.0.1"], allow_private=True),
+                               ExecutionSettings(retries=0, workers=1, session_spacing_ms=0, trace_on_failure=False,
+                                                 confirm_failures=False),
+                               ev, sink, lambda: False, auth=AuthConfig(auth_type="recorded", recorded=recorded),
+                               auth_storage_state=state)
+        await PlaywrightAdapter().execute([t("A"), t("B")], ctx)
+        return ctx, {r["test_id"]: r["status"] for r in results if r["is_final"]}
+
+    with serve(_site()) as base:
+        recorded = asyncio.run(_record(base))
+        SESSIONS.clear()  # ended before the run's tests used it
+        ctx, by = asyncio.run(go(base, recorded, recorded["storage_state"]))
+        assert by == {"A": "PASSED", "B": "PASSED"}, by
+        assert [e["event"] for e in ctx.session_log] == ["renewed"] and not ctx.session_lost
+        PASSWORD["value"] = "changed-Pass!"
+        SESSIONS.clear()
+        try:
+            ctx, by = asyncio.run(go(base, recorded, recorded["storage_state"]))
+        finally:
+            PASSWORD["value"] = "s3cret-Pass!"
+        assert ctx.session_lost and set(by.values()) == {"BLOCKED"}, by
+    lost = {"status": "lost", "reason": ctx.auth_error}
+    assert any("lost during the run" in r for r in run_validity([], {"pages": [{"route": "/"}]}, lost))
+    assert any("not valid before the run" in r for r in run_validity([], {"pages": [{"route": "/"}]},
+                                                                     {"status": "failed", "reason": "expired"}))
+
+
+def test_only_secret_steps_of_a_recording_are_scrubbed():
+    from app.core.redaction import redact_text, secret_registry
+    from app.services.secrets import _register_values
+
+    rec = {"start_url": "https://shop.test/login", "check": {"url": "https://shop.test/account"},
+           "steps": [{"action": "fill", "selectors": ["#user"], "value": "jane", "secret": False},
+                     {"action": "fill", "selectors": ["#pw"], "value": "Zx9-recorded-pw", "secret": True}],
+           "storage_state": {"cookies": []}}
+    _register_values({"recorded": rec})
+    try:
+        out = redact_text("https://shop.test/account #user #pw jane typed Zx9-recorded-pw")
+        assert "https://shop.test/account" in out and "#user" in out and "jane" in out
+        assert "Zx9-recorded-pw" not in out
+    finally:
+        secret_registry.unregister("Zx9-recorded-pw")
+
+
+def test_the_dashboard_records_a_login_through_the_api(db_ready, monkeypatch):
+    """The endpoints the dashboard uses: start, frames, clicks and typing, save; then 'Test login' checks the session."""
+    from fastapi.testclient import TestClient
+
+    from app.core.config import settings
+    from app.main import app
+    from tests.test_integration import make_project, signup
+
+    monkeypatch.setattr(settings, "allow_private_network_targets", True)
+    site = _site()
+
+    @site.get("/fixed-login", response_class=HTMLResponse)
+    def fixed_login():  # fields at known places, so clicks on the "picture" can be given as coordinates
+        return """<html><body style="margin:0"><input id="user" style="position:absolute;left:10px;top:10px;width:200px;height:30px">
+          <input id="pw" type="password" style="position:absolute;left:10px;top:60px;width:200px;height:30px">
+          <button id="go" style="position:absolute;left:10px;top:110px;width:100px;height:30px">Sign in</button>
+          <script>document.getElementById('go').onclick = () => { const f = document.createElement('form');
+            f.method = 'post'; f.action = '/auth'; f.innerHTML = '<input name="user" value="' + user.value + '"><input name="pw" value="'
+            + pw.value + '">'; document.body.appendChild(f); f.submit(); };</script></body></html>"""
+
+    with serve(site) as base, TestClient(app) as client:
+        h, _ = signup(client)
+        pid, target, env = make_project(client, h, url=base + "/")
+        r = client.post(f"/api/v1/targets/{target['id']}/authorize", headers=h,
+                        json={"confirm": True, "statement": "I own this application and authorize testing."})
+        assert r.status_code == 200, r.text
+        r = client.post(f"/api/v1/projects/{pid}/login-recordings", headers=h, json={"start_url": base + "/fixed-login"})
+        assert r.status_code == 201, r.text
+        rid = r.json()["id"]
+        f = client.get(f"/api/v1/login-recordings/{rid}/frame", headers=h)
+        assert f.status_code == 200 and f.headers["content-type"] == "image/jpeg" and "/fixed-login" in f.headers["x-page-url"]
+        for x, y, text in ((50, 25, "jane"), (50, 75, PASSWORD["value"])):
+            assert client.post(f"/api/v1/login-recordings/{rid}/input", headers=h, json={"type": "click", "x": x, "y": y}).status_code == 204
+            assert client.post(f"/api/v1/login-recordings/{rid}/input", headers=h, json={"type": "type", "text": text}).status_code == 204
+        early = client.post(f"/api/v1/login-recordings/{rid}/save", headers=h, json={"name": "Jane"})
+        assert early.status_code == 422 and "password" in early.json()["detail"]  # not signed in yet
+        assert client.post(f"/api/v1/login-recordings/{rid}/input", headers=h, json={"type": "click", "x": 40, "y": 125}).status_code == 204
+        import time as _t
+        for _ in range(20):
+            if client.get(f"/api/v1/login-recordings/{rid}/frame", headers=h).headers["x-page-url"].endswith("/account"):
+                break
+            _t.sleep(0.3)
+        r = client.post(f"/api/v1/login-recordings/{rid}/save", headers=h, json={"name": "Jane"})
+        assert r.status_code == 200, r.text
+        assert [s["action"] for s in r.json()["steps"]] == ["fill", "fill", "click"]
+        assert client.get(f"/api/v1/login-recordings/{rid}/frame", headers=h).status_code == 404  # closed after saving
+        creds = client.get(f"/api/v1/projects/{pid}/credentials", headers=h).json()
+        assert creds[0]["auth_type"] == "recorded" and PASSWORD["value"] not in str(creds)
+        envs = client.get(f"/api/v1/projects/{pid}/environments", headers=h).json()
+        assert envs[0]["credential_id"] == creds[0]["id"]
+        t = client.post(f"/api/v1/credentials/{creds[0]['id']}/test", headers=h).json()
+        assert t["ok"], t

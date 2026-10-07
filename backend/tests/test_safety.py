@@ -81,11 +81,17 @@ def test_production_defaults_protect_the_live_site():
     plan = plan_run(suite(), SafetyPolicy.from_settings("production", {"max_form_submissions": 2}))
     assert "allow_data_creation" in plan.skip["TC-0001"]
     assert "allow_login_attempts" in plan.skip["TC-0005"] and "allow_security_probes" in plan.skip["TC-0006"]
-    # Validation-only submissions share the limit, highest priority first.
-    assert "TC-0002" not in plan.skip and "TC-0003" not in plan.skip and "limit reached" in plan.skip["TC-0004"]
-    assert "TC-0007" not in plan.skip and plan.submissions_allowed == 2
+    # Validation-only submissions run with every data-sending request stopped in the browser (client delivery,
+    # part 4): nothing reaches the live server, so they need no share of the submission limit.
+    assert {"TC-0002", "TC-0003", "TC-0004"} <= plan.block_writes and not {"TC-0002", "TC-0003", "TC-0004"} & set(plan.skip)
+    assert "TC-0007" not in plan.skip and plan.submissions_allowed == 0
     assert {"TC-0001", "TC-0002", "TC-0003", "TC-0004"} <= plan.no_retry and "TC-0007" not in plan.no_retry
-    assert plan.summary()["skipped"] == 4
+    assert plan.summary()["skipped"] == 3
+    # With the project's opt-in they reach the server and share the limit, highest priority first.
+    opted = plan_run(suite(), SafetyPolicy.from_settings("production", {"max_form_submissions": 2,
+                                                                        "allow_validation_submits": True}))
+    assert "TC-0002" not in opted.skip and "TC-0003" not in opted.skip and "limit reached" in opted.skip["TC-0004"]
+    assert opted.submissions_allowed == 2 and not opted.block_writes
 
 
 def test_opt_ins_and_test_email():

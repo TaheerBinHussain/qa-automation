@@ -131,6 +131,11 @@ def handle_discovery(db: Session, job: Job) -> dict:
     _require_authorization(target)
     cred = db.get(Credential, env.credential_id) if env and env.credential_id else None
     auth = build_auth_config(db, cred)
+    if auth and auth.auth_type == "recorded":
+        # Record login: a session that passes its health check (or a replay of the recorded steps), never a guess.
+        state, msg = get_session_state(db, cred, auth, scope_for(target, env, project.settings), env.id)
+        auth.storage_state = state
+        auth.recorded = {**(auth.recorded or {}), "problem": "" if state else msg}
     dr.status, dr.started_at, dr.job_id = "running", _now(), job.id
     db.commit()
     storage = get_storage()
@@ -517,11 +522,15 @@ def handle_execution(db: Session, job: Job) -> dict:
     done_ids = {tc for tc, _ in done}
     pending_by_profile = {pr["key"]: [p for p in planned if (p["test_case_id"], pr["key"]) not in done] for pr in profiles}
     pending = [p for pr in profiles for p in pending_by_profile[pr["key"]]]
-    if auth and any(p.get("requires_auth") for p in pending) and auth.auth_type in ("form_login", "storage_state"):
+    session: dict | None = None
+    if auth and any(p.get("requires_auth") for p in pending) and auth.auth_type in ("form_login", "storage_state", "recorded"):
         jobsvc.update_progress(job.id, 2, "Establishing authenticated session")
         storage_state, msg = get_session_state(db, cred, auth, scope, env.id)
         if not storage_state:
             auth_error = msg
+        # What happened to the signed-in session, for the run's validity: a run whose session was not valid is not scored.
+        session = {"auth_type": auth.auth_type, "status": "ok" if storage_state else "failed", "renewals": 0,
+                   "reason": "" if storage_state else msg, "checked_before_run": True}
         db.commit()
 
     run.status = "running"
@@ -560,6 +569,7 @@ def handle_execution(db: Session, job: Job) -> dict:
         for t in tests_by_profile[pr["key"]]:
             t.safety_skip = safety.skip.get(t.test_key, "")
             t.no_retry = t.test_key in safety.no_retry
+            t.block_writes = t.test_key in safety.block_writes
             if i and not t.safety_skip and t.test_key in safety.no_retry:
                 t.safety_skip = (f"Runs in one browser and screen size only ({profiles[0]['label']}): it submits a form, "
                                  "so other profiles do not repeat it")
@@ -673,9 +683,18 @@ def handle_execution(db: Session, job: Job) -> dict:
                                    auth_storage_state=storage_state, auth_error=auth_error,
                                    env_vars=env.variables or {}, progress=progress, profile=pr["key"])
             asyncio.run(get_adapter(cfg.get("adapter", "playwright")).execute(tests_by_profile[pr["key"]], ctx))
+            storage_state, auth_error = ctx.auth_storage_state, ctx.auth_error  # a renewed session carries on
+            if session is not None:
+                session["renewals"] += sum(1 for e in ctx.session_log if e["event"] == "renewed")
+                if ctx.session_lost:
+                    session.update(status="lost", reason=ctx.auth_error)
     finally:
         if auth:
             secret_registry.unregister(*auth.secret_values())
+        if session is not None:
+            r = db.get(TestRun, run.id)
+            r.config = {**(r.config or {}), "session": session}
+            db.commit()
     elapsed = int((time.monotonic() - started) * 1000)
     db.expire_all()
     record_usage(db, org.id, UsageKind.EXECUTION_MS.value, elapsed, project_id=project.id, run_id=run.id)
