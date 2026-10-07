@@ -463,16 +463,33 @@ async def perform_form_login(page: Page, auth: AuthConfig, timeout_ms: int = 200
         "input[autocomplete=username], input[type=text]")
     pass_sel = auth.password_selector or "input[type=password]"
     try:
-        await page.locator(user_sel).first.fill(auth.username, timeout=timeout_ms)
-        await page.locator(pass_sel).first.fill(auth.password, timeout=timeout_ms)
+        password = page.locator(pass_sel).locator("visible=true").first
+        await password.wait_for(state="visible", timeout=timeout_ms)
+        # The login form is what holds the password field: its own form, or the nearest block that also has a button.
+        # Fields and buttons are looked for there first, never in a newsletter or search form elsewhere on the page.
+        box = password.locator("xpath=ancestor::form[1]")
+        if not await box.count():
+            box = password.locator(
+                "xpath=ancestor::*[(.//button or .//input[@type='submit' or @type='button'] or .//*[@role='button']) and "
+                ".//input[not(@type) or @type='text' or @type='email' or @type='tel']][1]")
+        area = box if await box.count() else page
+        user = area.locator(user_sel).locator("visible=true")
+        await (user.first if await user.count() else page.locator(user_sel).first).fill(auth.username, timeout=timeout_ms)
+        await password.fill(auth.password, timeout=timeout_ms)
         if auth.submit_selector:
             await page.locator(auth.submit_selector).first.click(timeout=timeout_ms)
         else:
-            submit = page.locator("button[type=submit], input[type=submit]")
+            # A submit button first; otherwise a plain button of the login block (release bar round 2, site 1: a
+            # <button> with a script handler and no form, where Enter does nothing).
+            submit = area.locator("button[type=submit], input[type=submit]").locator("visible=true")
+            if not await submit.count() and area is not page:
+                plain = area.locator("button:not([type=reset]), input[type=button], [role=button]").locator("visible=true")
+                worded = plain.filter(has_text=re.compile(r"\w"))  # not an icon-only "show password" toggle
+                submit = worded if await worded.count() else plain
             if await submit.count():
                 await submit.first.click(timeout=timeout_ms)
             else:
-                await page.locator(pass_sel).first.press("Enter")
+                await password.press("Enter")
         try:
             await page.wait_for_load_state("networkidle", timeout=min(timeout_ms, 10000))
         except Exception:

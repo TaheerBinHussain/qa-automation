@@ -219,11 +219,11 @@ class PlaywrightAdapter(ExecutionAdapter):
         context.set_default_navigation_timeout(s.navigation_timeout_ms)
         try:
             if kind in ("links", "images"):
-                return describe(*await check_resources(context, kind, data, url))
+                return describe(*await check_resources(context, kind, data, url, scope))
             if kind == "document":
-                return describe(*await check_document(context, data, url))
+                return describe(*await check_document(context, data, url, scope))
             if kind == "resource":
-                return describe(*await check_resource(context, data))
+                return describe(*await check_resource(context, data, scope))
             page = await context.new_page()
             secrets = ctx.auth.secret_values() if ctx.auth else []
             telemetry = PageTelemetry(secrets=secrets, classifier=self._origins, baseline=self._baseline, report_baseline=True)

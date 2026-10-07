@@ -126,6 +126,21 @@ def build_locator(page: Page, loc: Locator) -> PWLocator:
     return page.locator(v)
 
 
+_NAMED = {"role", "label", "placeholder", "text", "alt", "title"}
+
+
+def url_regex(expected: str) -> re.Pattern:
+    """What an expected address means. '/^https?://.../' is a pattern; a path such as '/practice/' (no pattern
+    characters between the slashes) is looked for in the address's path, never in its host: '/practice/' is not in
+    'https://practicetestautomation.com/' (release bar round 2, site 1). Anything else: contained anywhere."""
+    if len(expected) > 2 and expected.startswith("/") and expected.endswith("/") and re.search(r"[\^$\[\]()\\*+?|{}]",
+                                                                                               expected[1:-1]):
+        return re.compile(expected[1:-1])
+    if expected.startswith("/"):
+        return re.compile(r"^[a-zA-Z][\w+.-]*://[^/]*.*?" + re.escape(expected))
+    return re.compile(re.escape(expected))
+
+
 def describe_locator(loc: Locator) -> str:
     if loc.strategy == "role":
         return f"role={loc.role}[name={loc.value!r}]"
@@ -154,7 +169,13 @@ async def resolve_locator(page: Page, step: TestStep, timeout_ms: int, *, state:
     match is often a hidden copy (a quick-view modal's form, the closed mobile menu), which would time out."""
     candidates = [step.locator] + list(step.fallback_locators)
     candidates = [c for c in candidates if c is not None]
-    built = [build_locator(page, c) for c in candidates]
+    tries: list[tuple[Locator, PWLocator]] = []
+    for c in candidates:
+        if c.strategy in _NAMED and c.value and not c.exact:
+            # An element named exactly so comes first: 'Practice' must not pick the logo 'Practice Test Automation'
+            # (release bar round 2, site 1: Back then landed before the start page).
+            tries.append((c, build_locator(page, c.model_copy(update={"exact": True}))))
+        tries.append((c, build_locator(page, c)))
 
     def meta(c: Locator, n: int) -> dict:
         return {"used": describe_locator(c), "fallback": c is not candidates[0], "matches": n, "element_ref": c.element_ref}
@@ -163,7 +184,7 @@ async def resolve_locator(page: Page, step: TestStep, timeout_ms: int, *, state:
     hidden_matches = 0
     while True:
         hidden_matches = 0
-        for c, b in zip(candidates, built):
+        for c, b in tries:
             if state == "visible":
                 el, n = await _first_visible(b)
                 if el is not None:
@@ -270,8 +291,7 @@ async def execute_step(ctx: StepContext, step: TestStep) -> dict:
     if a == "wait_for_url":
         pattern = value or ""
         try:
-            await page.wait_for_url(re.compile(re.escape(pattern) if not pattern.startswith("/") else pattern[1:-1]),
-                                    timeout=timeout)
+            await page.wait_for_url(url_regex(pattern), timeout=timeout)
         except Exception as exc:
             raise StepFailure(f"URL did not match {pattern!r}", kind="assertion", actual=page.url) from exc
         return meta
@@ -294,10 +314,7 @@ async def execute_step(ctx: StepContext, step: TestStep) -> dict:
     if a == "assert_url":
         expected = value or ""
         try:
-            if expected.startswith("/") and expected.endswith("/") and len(expected) > 2:
-                await expect(page).to_have_url(re.compile(expected[1:-1]), timeout=timeout)
-            else:
-                await expect(page).to_have_url(re.compile(re.escape(expected)), timeout=timeout)
+            await expect(page).to_have_url(url_regex(expected), timeout=timeout)
         except AssertionError as exc:
             raise StepFailure(f"Expected URL to contain {expected!r}", kind="assertion", actual=page.url) from exc
         return meta

@@ -14,6 +14,7 @@ from urllib.parse import urljoin, urlparse
 
 from playwright.async_api import Page
 
+from app.services.execution.verification import fetch_in_scope
 from app.services.scope import Scope
 
 ASSETS = Path(__file__).resolve().parents[2] / "assets"
@@ -391,9 +392,11 @@ async def audit_links(page: Page, scope: Scope, limit: str | None) -> AuditResul
         if target in checked or len(checked) >= max_checks:
             continue
         try:
-            r = await page.context.request.get(target, timeout=15000, max_redirects=5)
+            r, _, off_site = await fetch_in_scope(page.context.request, target, scope)
             checked[target] = r.status
-            if r.status in (401, 403, 407):
+            if off_site:
+                external.append({"href": href[:200], "text": l["text"], "redirects_to": off_site[:200]})
+            elif r.status in (401, 403, 407):
                 needs_login.append({"href": target, "text": l["text"], "status": r.status})  # protected, not broken
             elif r.status == 405:
                 pass  # "method not allowed": the address exists for another method (an API endpoint), not broken

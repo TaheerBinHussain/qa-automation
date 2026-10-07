@@ -154,3 +154,50 @@ right content. A check that was already true before the action it should confirm
   - After the fix, two runs were correctly not scored (hotel; ParaBank, wrongly, now fixed).
   - One site was refused for an invalid certificate.
 - **AI spend:** about $0.16 for the seven runs.
+
+# Round 2 (October 2026)
+
+**The aim:** five more unseen sites with the round-1 build. At least three have a published demo login. Same rules:
+- one run each, in safe mode;
+- every confirmed defect checked by hand;
+- failures fixed generally, never re-tuned on a site.
+
+| # | Site | Kind | Run | Confirmed causes (real / false) | Unchecked passes | Created on site | Validity | Bar |
+|---|---|---|---|---|---|---|---|---|
+| 1 | practicetestautomation.com | blog and practice pages with demo login | RUN-2026-000047 | 5 real / **9 false** | **25** | nothing | not valid, not scored (correct verdict; the login failure was the platform's) | **failed** |
+
+## Round 2 site notes
+
+### 1. practicetestautomation.com (RUN-2026-000047)
+- **Real (hand-checked):**
+  - missing nosniff and frame protection headers;
+  - an unlabeled text field on /contact/ (reCAPTCHA's visually hidden input, still met by screen readers);
+  - no meta description on the login, practice and blog pages;
+  - no `<h1>` on the login and blog pages.
+- **False:**
+  - "/course/python-for-testers/ answers 404", "/sharer/sharer.php answers 404" and "/6h5rs59m answers 404". These are
+    Udemy, Facebook and Luma pages, reached through links that redirect off the site. Browsers follow redirects
+    without consulting the scope, so discovery mapped them under the site's host, and their paths, opened on the site,
+    answered 404. The meta-description cause also listed the Luma page.
+  - Five "broken" share links (`?share=facebook` → 400). On the site they redirect to Facebook and work for a visitor
+    (checked by hand). The 400 was Facebook's answer to a robot.
+  - "Browser back/forward between / and /practice/". The test's 'Practice' link matched the logo 'Practice Test
+    Automation' (a link to /). `assert_url '/practice/'` was read as a pattern and matched the host
+    *practice*testautomation.com, so the wrong click passed, and Back then left the site. By hand, back and forward
+    work.
+- **Passes that didn't check their titles:** 25 link, image and performance checks "on" the Udemy, Luma, Facebook and
+  LinkedIn pages. They ran on the site's 404 page instead (same cause as the false 404s).
+- **Validity:** the demo login failed, so the run was "not valid" and not scored (correct). But the failure was the
+  platform's: the login button is a plain `<button>` with a script handler and no form, so pressing Enter does nothing.
+  By hand the login works.
+- **Fixes (general, each with a fixture check):**
+  - A page whose address ends outside the scope is not a page of the site; it's listed as "redirects off site"
+    (test_self_checks).
+  - Links and independent checks follow redirects only within the scope. A link that redirects to another site is
+    judged by the site's own answer, and the other site is never contacted (test_self_checks).
+  - Named locators try the exact name first (test_self_checks).
+  - An expected address such as `/practice/` is matched in the address's path, never its host; only `/…/` with pattern
+    characters is a pattern (test_self_checks).
+  - The login fills and submits the block that holds the password field: its form, or the nearest block with the
+    username field and a button. A plain worded button is used when there's no submit button (test_login_obstacles).
+- **Created on the site:** nothing. Empty-form submits were stopped by the page's own validation (no request sent).

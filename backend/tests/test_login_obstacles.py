@@ -157,3 +157,54 @@ def test_a_login_that_redirects_by_script_right_after_submit_succeeds():
     with serve(app) as base:
         ok, msg = asyncio.run(main(base))
     assert ok, msg
+
+
+def test_a_login_block_with_a_plain_button_and_no_form_works():
+    """Release bar round 2, site 1 (practicetestautomation): the login button is a <button> with a script handler and no
+    form, so Enter does nothing; the page also has a newsletter form whose fields and button come first."""
+    import asyncio
+
+    from fastapi import FastAPI
+    from fastapi.responses import HTMLResponse
+    from playwright.async_api import async_playwright
+
+    from app.services.execution.browser import AuthConfig, perform_form_login
+    from tests.sites.harness import serve
+
+    app = FastAPI()
+
+    @app.get("/login/", response_class=HTMLResponse)
+    def login():
+        return """<html><body>
+        <header><form action="/subscribed" method="get"><input type="email" name="email" placeholder="Your email">
+          <button type="submit">Subscribe</button></form></header>
+        <section id="login"><h2>Test login</h2>
+          <div><label for="username">Username</label><input type="text" name="username" id="username"></div>
+          <div><label for="password">Password</label><input type="password" name="password" id="password">
+               <button class="eye" aria-label="Show password" onclick="password.type='text'"></button></div>
+          <button id="submit" class="btn">Submit</button></section>
+        <script>document.getElementById('submit').onclick = () => {
+          if (username.value === 'student' && password.value === 'pw-123456') location.href = '/logged-in/'; };</script>
+        </body></html>"""
+
+    @app.get("/logged-in/", response_class=HTMLResponse)
+    def done():
+        return "<html><body><h1>Logged in</h1></body></html>"
+
+    @app.get("/subscribed", response_class=HTMLResponse)
+    def subscribed():
+        return "<html><body><h1>Thanks for subscribing</h1></body></html>"
+
+    async def main(base):
+        async with async_playwright() as pw:
+            b = await pw.chromium.launch()
+            p = await b.new_page()
+            r = await perform_form_login(p, AuthConfig(auth_type="form_login", username="student", password="pw-123456",
+                                                       login_url=base + "/login/", success_url_contains="logged-in"),
+                                         timeout_ms=8000)
+            await b.close()
+            return r
+
+    with serve(app) as base:
+        ok, msg = asyncio.run(main(base))
+    assert ok, msg

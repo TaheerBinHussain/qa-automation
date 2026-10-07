@@ -329,6 +329,7 @@ class Crawler:
         self._robots_sitemaps: list[str] = []
         self.errors: list[dict] = []
         self.non_html: list[dict] = []
+        self.left_site: list[dict] = []  # links that redirect to another site
         self.traps = TrapGuard(samples_per_template=config.samples_per_template,
                                max_query_variants=config.max_query_variants)
         self.sitemap_seeds: list[str] = []
@@ -550,6 +551,7 @@ class Crawler:
             # Hosts treated as the site's own besides its domain (brand-named CDN/storage hosts), so it is visible.
             "first_party_hosts_learned": sorted(self.origins.learned_hosts) if self.origins else [],
             "non_html_resources": self.non_html[:100],
+            "redirects_off_site": self.left_site[:100],
             "protected_pages": self.protected[:50],
             "unreachable_pages": self.unreachable[:50],
             # State-changing requests discovery's clicks would have sent; all were blocked.
@@ -740,6 +742,13 @@ class Crawler:
             resp = await page.goto(url, wait_until="domcontentloaded", timeout=self.cfg.page_timeout_ms * self._timeout_scale)
             status = resp.status if resp else None
             headers = {k.lower(): v for k, v in ((resp.headers if resp else {}) or {}).items()}
+            if not self.scope.is_url_allowed(page.url):
+                # A link that redirects to another site (browsers follow redirects without asking the scope) or a
+                # navigation the scope stopped: not a page of this site. Release bar round 2, site 1: Udemy, Luma and
+                # Facebook pages were mapped under the site's host and their paths then "answered 404".
+                self.left_site.append({"url": redact_text(url, extra_secrets=self.secrets),
+                                       "to": redact_text(page.url.split("?")[0], extra_secrets=self.secrets)[:200]})
+                return None
             if status in (401, 407) or (status == 403 and "www-authenticate" in headers):
                 # A protected area (HTTP authentication): it needs a login, it is not a page to audit or a broken link.
                 self.protected.append({"url": redact_text(url, extra_secrets=self.secrets), "status": status,

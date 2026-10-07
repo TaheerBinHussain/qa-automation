@@ -74,12 +74,35 @@ def failure_kind(raw: dict) -> tuple[str, dict]:
     return "functional", {}
 
 
-async def _fetch(context, url: str) -> tuple[int | None, str, str, bytes]:
-    """(status, content type, final url, body) via the session's own request API (scope applies), or (None, ...)."""
+async def fetch_in_scope(request, url: str, scope, *, timeout: int = 15000, hops: int = 5):
+    """GET that follows redirects only within the scope: (response, final url, off-site address or '').
+
+    The request API follows redirects to any host and is not covered by the browser's scope routing. A link that
+    redirects to another site (a share button to Facebook, a course to Udemy) is judged by the site's own answer, the
+    redirect; the other site is never contacted, and what it would answer a robot is not the site's defect (release bar
+    round 2, site 1: Facebook answered 400 and five working share links were reported broken)."""
+    r = None
+    for _ in range(hops + 1):
+        r = await request.get(url, timeout=timeout, max_redirects=0)
+        loc = (r.headers or {}).get("location")
+        if not (300 <= r.status < 400 and loc):
+            return r, url, ""
+        nxt = urljoin(url, loc)
+        if scope is not None and not scope.is_url_allowed(nxt):
+            return r, url, nxt
+        url = nxt
+    return r, url, ""
+
+
+async def _fetch(context, url: str, scope=None) -> tuple[int | None, str, str, bytes]:
+    """(status, content type, final url, body) via the session's own request API, or (None, ...). A redirect off the
+    site counts as a normal answer (status 200, no body)."""
     try:
-        r = await context.request.get(url, timeout=20000, max_redirects=5)
+        r, final, off_site = await fetch_in_scope(context.request, url, scope, timeout=20000)
+        if off_site:
+            return 200, "redirect", off_site, b""
         body = await r.body()
-        return r.status, (r.headers or {}).get("content-type", ""), r.url, body[:200000]
+        return r.status, (r.headers or {}).get("content-type", ""), final, body[:200000]
     except Exception:
         return None, "", "", b""
 
@@ -89,7 +112,7 @@ def _title(body: bytes) -> str:
     return re.sub(r"\s+", " ", m.group(1).decode("utf-8", "replace")).strip().lower() if m else ""
 
 
-async def check_resources(context, kind: str, data: dict, page_url: str) -> tuple[str, str]:
+async def check_resources(context, kind: str, data: dict, page_url: str, scope=None) -> tuple[str, str]:
     """Links and images: fetch each failing address directly. Agreed when at least one still fails the same way."""
     items = data.get("broken") or []
     soft_title = None
@@ -97,8 +120,8 @@ async def check_resources(context, kind: str, data: dict, page_url: str) -> tupl
         url = urljoin(page_url, item.get("href") or item.get("src") or item.get("name") or "")
         if not url.startswith(("http://", "https://")):
             continue
-        status, ctype, _, body = await _fetch(context, url)
-        if status is None:
+        status, ctype, _, body = await _fetch(context, url, scope)
+        if status is None or ctype == "redirect":
             continue
         if kind == "images":
             if status >= 400 or not body or ("image" not in ctype and "svg" not in ctype and "octet" not in ctype):
@@ -109,15 +132,15 @@ async def check_resources(context, kind: str, data: dict, page_url: str) -> tupl
         if "not-found page" in str(item.get("status", "")):
             if soft_title is None:  # the site's own not-found page, fetched independently
                 p = urlparse(page_url)
-                _, _, _, nf = await _fetch(context, f"{p.scheme}://{p.netloc}/qa-check-{uuid.uuid4().hex[:8]}")
+                _, _, _, nf = await _fetch(context, scope=scope, url=f"{p.scheme}://{p.netloc}/qa-check-{uuid.uuid4().hex[:8]}")
                 soft_title = _title(nf)
             if soft_title and _title(body) == soft_title:
                 return AGREED, f"fetched {url} directly: it shows the site's not-found page"
     return DISAGREED, "fetched each failing address directly and it loaded normally"
 
 
-async def check_document(context, data: dict, url: str) -> tuple[str, str]:
-    status, _, _, _ = await _fetch(context, url)
+async def check_document(context, data: dict, url: str, scope=None) -> tuple[str, str]:
+    status, _, _, _ = await _fetch(context, url, scope)
     if status is None:
         return NOT_POSSIBLE, "the page could not be fetched again"
     if status >= 400 and status != 429:
@@ -125,8 +148,8 @@ async def check_document(context, data: dict, url: str) -> tuple[str, str]:
     return DISAGREED, f"fetched {url} directly: HTTP {status}"
 
 
-async def check_resource(context, data: dict) -> tuple[str, str]:
-    status, _, _, _ = await _fetch(context, data["url"])
+async def check_resource(context, data: dict, scope=None) -> tuple[str, str]:
+    status, _, _, _ = await _fetch(context, data["url"], scope)
     if status is not None and status >= 400:
         return AGREED, f"fetched {data['url']} directly: HTTP {status}"
     return (DISAGREED, f"fetched {data['url']} directly: HTTP {status}") if status else \

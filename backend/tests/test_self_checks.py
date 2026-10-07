@@ -123,3 +123,119 @@ def test_a_run_whose_test_login_failed_is_not_valid():
     """Release bar site 4 (OrangeHRM): the login failed, only the login page was tested, and the run was scored."""
     m = dict(MAP, authentication={"status": "failed", "reason": "Login failed: Timeout 30000ms exceeded."})
     assert any("signing in with the test account failed" in r for r in run_validity([_row(i) for i in range(6)], m))
+
+
+def _off_site_app():
+    """A site on 127.0.0.1 whose links redirect to another host (localhost, outside the scope): a course page on another
+    site, and a share button whose target answers a robot with 400. Its logo is named like a menu link."""
+    from fastapi import FastAPI, Request
+    from fastapi.responses import HTMLResponse, RedirectResponse
+
+    app = FastAPI()
+
+    @app.get("/", response_class=HTMLResponse)
+    def home():
+        return """<html><head><title>Home</title></head><body><a href="/">Practice Hub</a>
+        <nav><a href="/practice/">Practice</a> <a href="/go/course">Course</a> <a href="/?share=facebook">Share</a></nav>
+        <h1>Home</h1></body></html>"""
+
+    @app.get("/practice/", response_class=HTMLResponse)
+    def practice():
+        return "<html><head><title>Practice</title></head><body><a href='/'>Practice Hub</a><h1>Practice</h1></body></html>"
+
+    @app.get("/go/course")
+    def course(request: Request):
+        return RedirectResponse(f"http://localhost:{request.url.port}/course/python/", status_code=302)
+
+    @app.get("/course/python/", response_class=HTMLResponse)
+    def other_site():
+        return "<html><head><title>Python course on another site</title></head><body><h1>Course</h1></body></html>"
+
+    @app.get("/sharer")
+    def sharer():
+        return HTMLResponse("bad request", status_code=400)
+
+    @app.middleware("http")
+    async def share(request, call_next):
+        if request.query_params.get("share"):
+            return RedirectResponse(f"http://localhost:{request.url.port}/sharer", status_code=302)
+        return await call_next(request)
+
+    return app
+
+
+def test_links_that_redirect_to_another_site_are_not_pages_of_the_site_and_not_broken():
+    """Release bar round 2, site 1 (practicetestautomation): Udemy, Luma and Facebook pages reached through redirects
+    were mapped as the site's own pages, their paths then "answered 404" on the site, and share links "answered 400"."""
+    import asyncio
+
+    import pytest
+    from playwright.async_api import async_playwright
+
+    from app.services.discovery.crawler import Crawler, DiscoveryConfig
+    from app.services.execution.audits import audit_links
+    from app.services.execution.browser import new_isolated_context
+    from app.services.scope import Scope
+    from tests.sites.harness import serve
+
+    pytest.importorskip("playwright")
+    app = _off_site_app()
+
+    async def links(base):
+        async with async_playwright() as pw:
+            b = await pw.chromium.launch()
+            scope = Scope(["127.0.0.1"], allow_private=True)
+            ctx = await new_isolated_context(b, scope)
+            p = await ctx.new_page()
+            await p.goto(base + "/")
+            r = await audit_links(p, scope, None)
+            await b.close()
+            return r
+
+    with serve(app) as base:
+        cfg = DiscoveryConfig(start_url=base + "/", allowed_domains=["127.0.0.1"], max_pages=10, page_timeout_ms=5000,
+                              capture_screenshots=False, explore_interactions=False, use_sitemap=False,
+                              respect_robots=False)
+        m = asyncio.run(Crawler(cfg).run())
+        ok, msg, details = asyncio.run(links(base))
+    assert all("127.0.0.1" in p["url"] for p in m["pages"]), [p["url"] for p in m["pages"]]
+    assert "Python course on another site" not in [p["title"] for p in m["pages"]]
+    assert any("/go/course" in x["url"] for x in m["redirects_off_site"])
+    assert ok, msg
+
+
+def test_a_named_locator_prefers_the_exact_name_and_a_path_is_not_found_in_the_host():
+    """Release bar round 2, site 1: 'Practice' clicked the logo 'Practice Test Automation', and assert_url '/practice/'
+    passed on https://practicetestautomation.com/ (read as a pattern, it matched the host)."""
+    import asyncio
+
+    from app.services.execution.actions import url_regex
+    from app.services.execution.adapter import ExecutableTest, ExecutionContext, ExecutionSettings
+    from app.services.execution.playwright_adapter import PlaywrightAdapter
+    from app.services.scope import Scope
+    from tests.sites.harness import serve
+
+    assert not url_regex("/practice/").search("https://practicetestautomation.com/")
+    assert url_regex("/practice/").search("https://practicetestautomation.com/practice/")
+    assert url_regex("/^https?://[^/]+/?([?#].*)?$/").search("https://x.test/")
+    steps = [{"action": "goto", "value": "/"},
+             {"action": "click", "locator": {"strategy": "role", "role": "link", "value": "Practice"}},
+             {"action": "assert_url", "value": "/practice/"},
+             {"action": "go_back"},
+             {"action": "assert_url", "value": "/^https?://[^/]+/?([?#].*)?$/"}]
+    test = ExecutableTest("BF", "BF", "BF", 1, "Back/forward", "navigation", "P2", steps, {}, "x", "/", False, False)
+    results = []
+
+    async def ev(*a):
+        return {"artifact_id": "x", "kind": a[2]}
+
+    async def sink(t, raw):
+        results.append(raw)
+
+    with serve(_off_site_app()) as base:
+        ctx = ExecutionContext("r", "RUN-T", base, Scope(["127.0.0.1"], allow_private=True),
+                               ExecutionSettings(retries=0, workers=1, session_spacing_ms=0, trace_on_failure=False),
+                               ev, sink, lambda: False)
+        asyncio.run(PlaywrightAdapter().execute([test], ctx))
+    final = next(r for r in results if r["is_final"])
+    assert final["status"] == "PASSED", final.get("error_message")
