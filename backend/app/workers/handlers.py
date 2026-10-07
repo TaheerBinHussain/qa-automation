@@ -334,19 +334,35 @@ def handle_generation(db: Session, job: Job) -> dict:
 # TEST_VALIDATION
 # ---------------------------------------------------------------------------------------------------------------------
 def retire_outdated_rule_tests(db: Session, project_id: str, rule_candidates: list, dr) -> list[str]:
-    """Rule-based tests nobody edited that a new discovery no longer produces (a page now known to be dead, a check the
-    platform now builds differently) are disabled, with the reason, instead of running forever as they were. Tests a
-    person wrote or edited, and AI tests, are never touched. Only when this generation ran the rule-based generator."""
+    """Rule-based tests no person ever edited are kept in step with the latest discovery: one the new discovery no
+    longer produces (a page now known to be dead) is disabled with the reason; one it produces with different steps (a
+    rule the platform now builds differently) gets the new steps as a new version. Tests a person wrote or edited, and AI
+    tests, are never touched. Only when this generation ran the rule-based generator. Returns the retired keys; refreshed
+    ones are tagged "refreshed"."""
     from app.services.generation.validator import title_key
+    from app.services.test_cases import _add_version
 
     if dr is None or not rule_candidates:
         return []
-    keys = {title_key(v[1].get("title", "")) for v in rule_candidates} | {v[2].dedupe_hash for v in rule_candidates}
+    by_title = {title_key(v[1].get("title", "")): v for v in rule_candidates}
+    hashes = {v[2].dedupe_hash for v in rule_candidates} - {""}
+    edited = set(db.scalars(select(TestCaseVersion.test_case_id).where(TestCaseVersion.created_by.is_not(None))))
     out = []
     for t in db.scalars(select(TestCase).where(TestCase.project_id == project_id, TestCase.deleted_at.is_(None),
-                                               TestCase.origin == "heuristic", TestCase.current_version == 1,
-                                               TestCase.is_enabled.is_(True))):
-        if title_key(t.title) in keys or t.dedupe_hash in keys:
+                                               TestCase.origin == "heuristic", TestCase.is_enabled.is_(True))):
+        if t.id in edited or t.dedupe_hash in hashes:
+            continue  # a person's version, or exactly what discovery produces now
+        fresh = by_title.get(title_key(t.title))
+        if fresh is not None and not fresh[1].get("steps"):
+            continue
+        if fresh is not None:
+            # Same check, built differently now (Pilot 3: link checks kept a not-found fingerprint fixed since).
+            t.steps, t.dedupe_hash = fresh[1]["steps"], fresh[2].dedupe_hash
+            t.expected_result = fresh[1].get("expected_result", t.expected_result)
+            t.current_version += 1
+            t.tags = list(dict.fromkeys(list(t.tags or []) + ["refreshed"]))
+            _add_version(db, t, reason=f"refreshed by the discovery of {dr.created_at:%Y-%m-%d %H:%M}", user_id=None,
+                         by_ai=False, generation_id=None)
             continue
         t.is_enabled = False
         t.tags = list(dict.fromkeys(list(t.tags or []) + ["outdated"]))

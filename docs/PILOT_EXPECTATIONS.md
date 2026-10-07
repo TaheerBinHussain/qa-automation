@@ -265,6 +265,9 @@ Predicted from the documentation above; the scorecards check each one.
 | 57 | Pilot 3 automationexercise run 1 | API endpoints answering 405 (another method) reported as broken links and mapped as pages; JSON labelled text/html mapped as pages | 405 is not broken; 405 responses and JSON bodies are recorded as endpoints, not pages | fixed |
 | 58 | Pilot 3 automationexercise run 1 | Ad-network scripts (googlesyndication…) loaded as "static files" and counted in page weight | advertising hosts stay blocked like trackers | fixed |
 | 59 | Pilot 3 automationexercise run 1 | A shop with prices in plain text ("Rs. 500") was not a store (cart tests held), although the site kind was "store" | prices in text count; a store-kind site has a store | fixed |
+| 60 | Pilot 3 automationexercise run 2 | Rule-based tests kept their old steps when a later discovery built the same check differently: the home page stayed a "broken link" after bug 56 was fixed (platform fixes never reached existing projects) | a rule-based test no person edited gets the new steps as a new version ("refreshed") | fixed |
+| 61 | Pilot 3 automationexercise run 2 | **False defect** "Add to cart → Continue Shopping filters the list to 37 items": a carousel's own changes were taken for a filter | a filter effect must still hold 1.5 s later | fixed |
+| 62 | Pilot 3 automationexercise runs 1–2 | **False defect** "'Kids' link scrolls to the #Kids section": accordion toggles (href="#Kids", data-toggle) tested as scroll links | disclosure toggles and links to hidden sections are not scroll links | fixed |
 
 ## Scorecards
 
@@ -346,3 +349,27 @@ Predicted from the documentation above; the scorecards check each one.
 - **Unresolved**: signed-in area (wrong address, no runs left); the Chainsaws category's client-side "not found" view is
   not detected (no HTTP error); the Home link that opens Contact, the reversed sort, the inactive price filter and the
   misleading "add to cart" error were not reached, mostly because of bugs 51–52.
+
+### automationexercise – Pilot 3 (2026-10-07), 2 runs used
+- Real findings (checked against the pages): unnamed icon buttons and links, low contrast on most pages, a form field
+  without a label, no `<h1>`, http resources on https pages, page weight over budget (3.6 MB), no visible keyboard
+  focus, unknown addresses answer with the home page instead of a not-found page.
+- Run 1: false broken links (the home page, bug 56; API endpoints, bug 57), API endpoints mapped as pages (bug 57),
+  ads loaded as static files (bug 58), shop not recognised (bug 59). All gone in run 2 except the home page (bug 60).
+- Run 2: false defects from a carousel (bug 61) and an accordion (bug 62); 5 test issues (AI tests on a product grid
+  and a checkout modal). Bugs 60–62 are fixed and covered by the apishop fixture, **not verified on the live site**.
+- Not tested by design: sign-up, login, contact form and checkout (they create data or log in; safe mode on production).
+
+## Pilot summary (2026-10-04 to 2026-10-07)
+
+| Site | Runs | Right at the end | Wrong or unresolved at the end |
+|---|---|---|---|
+| the-internet | 2 + 1 failed discovery (host down) | every known defect found: broken images, script error, status-code links, dead links on Disappearing Elements and Hovers; HTTP-auth pages listed as needing a login | load timings measured on a slow host and a false Critical on the host's 503 page (both fixed after, bugs 29, 36; not re-verified) |
+| saucedemo standard_user | 2 | run 1 clean: no false defects; cart and every checkout step discovered; real header, focus, contrast and heading findings | run 2 ran signed out (bugs 44–46, fixed, not re-verified); "order with an empty cart" needs the final purchase, never run on production (by design) |
+| saucedemo problem_user | 2 | cart items that cannot be added, broken sorting, spaces-only names (needs review); no false defects | "Last Name overwrites First Name": the new test exists (bug 47) but timed out in run 2 (bug 48): unverified on the live site |
+| practicesoftwaretesting (bugs) | 2 (first blocked by a false bot-wall) | planted broken images and planted accessibility defects found; data API reached automatically | signed-in area not tested (wrong login address in this document, now corrected); Chainsaws client-side not-found view, wrong Home link, reversed sort, inactive price filter not reached |
+| automationexercise | 2 | real accessibility, page-weight, mixed-content and soft-404 findings; ads blocked; API endpoints not treated as pages | false defects from stale tests, a carousel and an accordion (bugs 60–62, fixed, not re-verified) |
+
+Bugs found by the pilot: 62 (all fixed generally, each with a fixture or unit check). Also seen and not investigated:
+the run number jumped from RUN-2026-000003 to RUN-2026-000036 after the database was rebuilt (the counter is kept
+outside the database); harmless but worth a look.

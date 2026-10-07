@@ -1179,12 +1179,24 @@ class Crawler:
             bc, ac = counts(before), counts(after)
             count_changes = {n: {"before": bc.get(n, 0), "after": ac.get(n, 0)} for n in set(bc) | set(ac)
                              if max(bc.get(n, 0), ac.get(n, 0)) >= 2 and bc.get(n, 0) != ac.get(n, 0)}
+            if count_changes and not revealed_raw:
+                # Counts that keep changing by themselves (a rotating carousel) are not a filter the click applied.
+                await page.wait_for_timeout(1500)
+                try:
+                    again = counts(await snapshot())
+                except Exception:
+                    again = ac
+                if any(again.get(n, 0) != v["after"] for n, v in count_changes.items()):
+                    count_changes = {}
             hidden_count = len(before_css - after_css)
             changes = [{"css": e["css"], "before": before_names[e["css"]][:80], "after": e["accessible_name"][:80]}
                        for e in after["elements"] if e["css"] in before_names and e["visible"]
                        and before_names[e["css"]] != e["accessible_name"] and e["accessible_name"]][:5]
             scrolled_to = ""
-            if not revealed_raw and abs(await page.evaluate("() => window.scrollY") - before_scroll) > 150:
+            toggles = await page.evaluate("""(css) => { const e = document.querySelector(css); return !!e && ['data-toggle',
+                'data-bs-toggle', 'aria-controls', 'aria-expanded'].some(a => e.hasAttribute(a)); }""", trig["css"])
+            # A disclosure toggle (accordion, collapsible panel) opens content; any scroll is a side effect, not a link.
+            if not revealed_raw and not toggles and abs(await page.evaluate("() => window.scrollY") - before_scroll) > 150:
                 scrolled_to = await page.evaluate("""() => { const c = Array.from(document.querySelectorAll('[id]'))
                     .filter(e => { const b = e.getBoundingClientRect(); const pos = getComputedStyle(e).position;
                       return pos !== 'fixed' && pos !== 'sticky' && b.top >= -80 && b.top < innerHeight / 2 && b.height > 40; });

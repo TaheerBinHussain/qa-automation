@@ -27,9 +27,20 @@ def _cards():
                    for name, price in ITEMS)
 
 
+# A strip whose visible items change by themselves (a carousel), a button that does nothing, and an accordion link
+# that opens a hidden panel (like automationexercise's category sidebar).
+_LIVELY = """<div id="strip">""" + "".join(f'<span class="feat" style="display:none">Featured item</span> ' for _ in range(6)) + \
+    """</div><button type="button" id="continue-shopping">Continue Shopping</button>
+<p style="height:900px">Categories below.</p>
+<a href="#Kids" data-toggle="collapse" id="kids-toggle" onclick="var k=document.getElementById('Kids');k.style.display=k.style.display==='block'?'none':'block'">Kids</a>
+<div id="Kids" class="collapse" style="display:none"><a href="/products">Kids tops</a></div>
+<script>let tick = 0; setInterval(() => { tick++; document.querySelectorAll('.feat').forEach((e, i) =>
+  e.style.display = i <= tick % 6 ? 'inline' : 'none'); }, 500);</script>"""
+
+
 @app.get("/", response_class=HTMLResponse)
 def home(request: Request):
-    return P(request, "Welcome to API Shop", "<p>Featured items</p>" + _cards())
+    return P(request, "Welcome to API Shop", "<p>Featured items</p>" + _cards() + _LIVELY)
 
 
 @app.get("/products", response_class=HTMLResponse)
@@ -71,4 +82,7 @@ def extra_checks(run) -> list[str]:
     if not run.app_map.get("site", {}).get("has_store"):
         problems.append(f"a shop with prices and Add to cart links was not recognised: {run.app_map.get('site')}")
     problems += [f"false broken link: {f['key']}" for f in run.insights["key_findings"] if f["key"].startswith("links|")]
+    titles = [sp["title"] for sp in run.specs]
+    problems += [f"a carousel's own changes taken for a filter: {t}" for t in titles if "filters the list" in t]
+    problems += [f"an accordion toggle taken for a scroll link: {t}" for t in titles if "scrolls to the #Kids" in t]
     return problems

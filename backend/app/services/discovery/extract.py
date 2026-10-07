@@ -280,9 +280,12 @@ EXTRACT_JS = r"""
               lang: document.documentElement.lang || '', dir: document.documentElement.dir || getComputedStyle(document.documentElement).direction || 'ltr',
               nav_links: document.querySelectorAll('nav a, aside a').length};
     })(),
+    // In-page links to visible sections; not disclosure toggles (accordions) whose "target" is a hidden panel.
     fragment_targets: Array.from(new Set(Array.from(document.querySelectorAll('a[href*="#"]'))
-      .filter(a => a.pathname === location.pathname && a.hash.length > 1).map(a => decodeURIComponent(a.hash.slice(1)))))
-      .filter(id => document.getElementById(id)),
+      .filter(a => a.pathname === location.pathname && a.hash.length > 1
+        && !['data-toggle', 'data-bs-toggle', 'aria-controls', 'aria-expanded'].some(x => a.hasAttribute(x)))
+      .map(a => decodeURIComponent(a.hash.slice(1)))))
+      .filter(id => { const t = document.getElementById(id); return t && t.getClientRects().length > 0; }),
   };
 }
 """

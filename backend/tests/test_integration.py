@@ -942,8 +942,15 @@ def test_rule_based_tests_a_new_discovery_no_longer_produces_are_retired(client,
         assert r.status_code == 201, r.text
         made[title] = r.json()["id"]
     with SessionLocal() as db:
+        from app.services.test_cases import create_test_case
+
         for title in ("Regression guard: /about/ has no failing resources", "No broken links: Home"):
-            db.get(TestCase, made[title]).origin = "heuristic"
+            db.get(TestCase, made[title]).deleted_at = datetime.now(timezone.utc)  # replaced by a generator-made copy
+            tc = create_test_case(db, pid, {"title": title, "category": "links", "expected_result": "No errors",
+                                            "steps": [{"action": "goto", "value": "/"}, {"action": "assert_http_ok"}]},
+                                  origin="heuristic", report=ValidationReport(), reason="generated (heuristic)")
+            tc.status = "approved"
+            made[title] = tc.id
         db.commit()
         rep = ValidationReport()
         retired = retire_outdated_rule_tests(db, pid, [("c1", {"title": "No broken links: Home"}, rep, "heuristic", None)],
@@ -954,3 +961,14 @@ def test_rule_based_tests_a_new_discovery_no_longer_produces_are_retired(client,
     assert state["Regression guard: /about/ has no failing resources"] == (False, True)
     assert state["No broken links: Home"] == (True, False)
     assert state["Hand-written check"] == (True, False)  # a person's test is never retired
+
+    # The same rule-based check built differently now: refreshed with the new steps as a new version.
+    new_steps = [{"action": "goto", "value": "/"}, {"action": "audit_links", "value": None}]
+    rep2 = ValidationReport()
+    rep2.dedupe_hash = "new-hash"
+    with SessionLocal() as db:
+        retire_outdated_rule_tests(db, pid, [("c1", {"title": "No broken links: Home", "steps": new_steps}, rep2,
+                                              "heuristic", None)], db.get(DiscoveryRun, dr_id))
+        db.commit()
+        t = db.get(TestCase, made["No broken links: Home"])
+        assert t.steps == new_steps and t.current_version == 2 and "refreshed" in t.tags
