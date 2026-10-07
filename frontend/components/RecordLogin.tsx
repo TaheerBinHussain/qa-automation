@@ -22,10 +22,14 @@ export function RecordLogin({ projectId, envs, onSaved, onClose }: { projectId: 
   const flushTimer = useRef<any>(null);
   const live = useRef(true);
 
+  // A dropdown's own option list opens outside the page and is not in the picture: its options are shown here instead.
+  const [chooser, setChooser] = useState<{ x: number; y: number; options: { label: string; value: string; disabled: boolean }[] } | null>(null);
+
   const send = useCallback(async (ev: any) => {
     if (!rec) return;
     try {
-      await api(`/login-recordings/${rec.id}/input`, { body: ev });
+      const r: any = await api(`/login-recordings/${rec.id}/input`, { body: ev });
+      if (r && r.select) setChooser(r.select);
     } catch (e: any) {
       setError(e.message);
     }
@@ -146,6 +150,13 @@ export function RecordLogin({ projectId, envs, onSaved, onClose }: { projectId: 
           onClick={(e) => { (e.currentTarget.parentElement as HTMLElement).focus(); flushTyped(); send({ type: "click", ...point(e) }); }}
           onWheel={(e) => send({ type: "scroll", dy: e.deltaY })} /> : <div className="p-8 text-center text-sm text-ink-muted">Opening the page…</div>}
       </div>
+      {chooser && <div className="rounded border border-brand bg-white p-2 text-sm shadow">
+        <div className="mb-1 font-medium">Choose an option in the dropdown you clicked:</div>
+        <div className="flex max-h-48 flex-wrap gap-1 overflow-y-auto">
+          {chooser.options.map((o, i) => <Button key={i} size="sm" variant="ghost" disabled={o.disabled}
+            onClick={() => { send({ type: "select", x: chooser.x, y: chooser.y, value: o.value }); setChooser(null); }}>{o.label || "(empty)"}</Button>)}
+          <Button size="sm" variant="ghost" onClick={() => setChooser(null)}>Close</Button>
+        </div></div>}
       <Callout tone="info">Click a field in the picture, then type. When you see a page that only signed-in users see, save. Your typing goes straight to
         the browser on the server; passwords are stored encrypted and never shown again.</Callout>
       <ErrorBox error={error} />

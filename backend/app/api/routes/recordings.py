@@ -27,7 +27,8 @@ class RecordingIn(BaseModel):
 
 
 class InputIn(BaseModel):
-    type: str = Field(pattern="^(click|type|key|scroll|back|goto)$")
+    type: str = Field(pattern="^(click|type|key|scroll|back|goto|select)$")
+    value: str = Field(default="", max_length=500)
     x: float = 0
     y: float = 0
     dy: float = 0
@@ -91,11 +92,13 @@ async def recording_frame(rec_id: str, p: Principal = Depends(get_principal)):
                                                            "X-Steps": str(len(r.steps))})
 
 
-@router.post("/login-recordings/{rec_id}/input", status_code=204)
+@router.post("/login-recordings/{rec_id}/input")
 async def recording_input(rec_id: str, body: InputIn, p: Principal = Depends(get_principal)):
     r = _rec(rec_id, p)
     try:
-        await r.act(body.model_dump())
+        out = await r.act(body.model_dump())
+        if out:
+            return out  # a dropdown was clicked: its options, for the dashboard to show
     except ValueError as exc:
         raise HTTPException(422, str(exc))
     except Exception as exc:

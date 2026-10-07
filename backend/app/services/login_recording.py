@@ -307,14 +307,30 @@ class Recording:
                 self.page = pages[-1]
         return await self.page.screenshot(type="jpeg", quality=60, timeout=10000)
 
-    async def act(self, ev: dict) -> None:
-        """One input from the dashboard: click, type, key, scroll, back, or open an address within the scope."""
+    async def act(self, ev: dict) -> dict | None:
+        """One input from the dashboard: click, type, key, scroll, back, choose in a dropdown, or open an address
+        within the scope. A click on a dropdown returns its options instead: the browser's own option list opens
+        outside the page and never appears in the picture, so the dashboard shows the options and sends the choice."""
         self.last_used = time.monotonic()
         kind = ev.get("type")
         async with self.lock:
             p = self.page
+            x, y = float(ev.get("x", 0)), float(ev.get("y", 0))
             if kind == "click":
-                await p.mouse.click(float(ev.get("x", 0)), float(ev.get("y", 0)))
+                options = await p.evaluate("""([x, y]) => { const e = document.elementFromPoint(x, y);
+                    const s = e && e.closest('select'); if (!s || s.disabled) return null;
+                    return Array.from(s.options).map((o) => ({label: o.text.trim(), value: o.value, disabled: o.disabled})); }""",
+                                           [x, y])
+                if options is not None:
+                    return {"select": {"x": x, "y": y, "options": options[:200]}}
+                await p.mouse.click(x, y)
+            elif kind == "select":
+                handle = await p.evaluate_handle("""([x, y]) => { const e = document.elementFromPoint(x, y);
+                    return e && e.closest('select'); }""", [x, y])
+                el = handle.as_element()
+                if el is None:
+                    raise ValueError("The dropdown is no longer there")
+                await el.select_option(value=str(ev.get("value", "")))  # fires the change the recorder captures
             elif kind == "type":
                 await p.keyboard.type(str(ev.get("text", ""))[:500], delay=20)
             elif kind == "key":
@@ -331,6 +347,7 @@ class Recording:
                 if not self.scope.is_url_allowed(url):
                     raise ValueError("That address is outside the project's allowed domains")
                 await p.goto(url, wait_until="domcontentloaded", timeout=30000)
+        return None
 
     async def finish(self) -> dict:
         """What to keep: the session, the steps (with values), and how to recognise the signed-in page."""

@@ -238,3 +238,56 @@ def test_the_dashboard_records_a_login_through_the_api(db_ready, monkeypatch):
         assert envs[0]["credential_id"] == creds[0]["id"]
         t = client.post(f"/api/v1/credentials/{creds[0]['id']}/test", headers=h).json()
         assert t["ok"], t
+
+
+def test_a_login_chosen_from_a_dropdown_can_be_recorded_and_replayed():
+    """Proof site XYZ Bank: the customer is chosen from a dropdown; the browser's own option list never appears in the
+    streamed picture, so a click on a dropdown returns its options and the choice is sent back."""
+    from playwright.async_api import async_playwright
+
+    from app.services.execution.browser import launch_browser
+    from app.services.login_recording import Recording, replay_login, session_ok
+    from app.services.scope import Scope
+
+    app = FastAPI(docs_url=None, redoc_url=None)
+
+    @app.get("/bank", response_class=HTMLResponse)
+    def bank():
+        return """<html><body style="margin:0"><div id="app"></div><script>
+          const draw = () => { const who = localStorage.who;
+            document.getElementById('app').innerHTML = who && location.hash === '#/account'
+              ? '<h1>Welcome ' + who + '</h1><button>Logout</button>'
+              : '<select id="who" style="position:absolute;left:10px;top:10px;width:200px;height:30px"><option value="">---Your Name---</option>'
+                + '<option value="1">Hermoine Granger</option><option value="2">Harry Potter</option></select>'
+                + '<button id="login" style="position:absolute;left:10px;top:60px;width:100px;height:30px">Login</button>';
+            const b = document.getElementById('login');
+            if (b) b.onclick = () => { const s = document.getElementById('who');
+              if (s.value) { localStorage.who = s.options[s.selectedIndex].text; location.hash = '#/account'; } }; };
+          window.onhashchange = draw; draw();</script></body></html>"""
+
+    async def main(base):
+        scope = Scope(["127.0.0.1"], allow_private=True)
+        rec = Recording(id="r2", org_id="o", project_id="p", environment_id="e", user_id="u", start_url=base + "/bank",
+                        scope=scope)
+        await rec.start()
+        try:
+            out = await rec.act({"type": "click", "x": 50, "y": 25})
+            assert [o["label"] for o in out["select"]["options"]][-1] == "Harry Potter"
+            await rec.act({"type": "select", "x": 50, "y": 25, "value": "2"})
+            await rec.act({"type": "click", "x": 40, "y": 75})
+            await rec.page.wait_for_function("location.hash === '#/account'")
+            recorded = await rec.finish()
+        finally:
+            await rec.close()
+        assert [s["action"] for s in recorded["steps"]] == ["select", "click"], recorded["steps"]
+        assert recorded["check"]["url"].endswith("#/account")
+        async with async_playwright() as pw:
+            b = await launch_browser(pw, "chromium")
+            assert not (await session_ok(b, {"cookies": [], "origins": [{"origin": base, "localStorage": []}]},
+                                         recorded["check"], scope))[0]  # signed out: sent back to the chooser
+            state, problem = await replay_login(b, recorded, scope)
+            assert state and not problem
+            await b.close()
+
+    with serve(app) as base:
+        asyncio.run(main(base))
