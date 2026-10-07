@@ -1,0 +1,84 @@
+"""Rule-based functional checks (client delivery, part 3): generated from what discovery saw, judged without AI; they
+pass on a clean shop and catch each deliberate defect of the same shop served with bugs."""
+import asyncio
+
+import pytest
+
+from tests.sites import ruleshop
+from tests.sites.harness import serve
+
+pytestmark = pytest.mark.browser
+
+
+def _run_rule_tests(buggy: bool) -> dict[str, dict]:
+    from app.services.discovery.crawler import Crawler, DiscoveryConfig
+    from app.services.execution.adapter import ExecutableTest, ExecutionContext, ExecutionSettings
+    from app.services.execution.playwright_adapter import PlaywrightAdapter
+    from app.services.generation.heuristic import generate_heuristic
+    from app.services.scope import Scope
+
+    with serve(ruleshop.make(buggy)) as base:
+        cfg = DiscoveryConfig(start_url=base + "/", allowed_domains=["127.0.0.1"], max_pages=10, capture_screenshots=False,
+                              explore_interactions=False, use_sitemap=False, respect_robots=False)
+        app_map = asyncio.run(Crawler(cfg).run())
+        specs = [t for t in generate_heuristic(app_map, has_credentials=False) if "rule-check" in t.get("tags", [])]
+        tests = [ExecutableTest(f"R{i}", f"R{i}", f"R{i}", 1, t["title"], "functional", "P1", t["steps"], {},
+                                t["expected_result"], t["target_url"], False, False) for i, t in enumerate(specs)]
+        results = []
+
+        async def ev(*a):
+            return {"artifact_id": "x", "kind": a[2]}
+
+        async def sink(test, raw):
+            results.append(raw)
+
+        ctx = ExecutionContext("r", "RUN-T", base, Scope(["127.0.0.1"], allow_private=True),
+                               ExecutionSettings(retries=0, workers=3, session_spacing_ms=0, trace_on_failure=False,
+                                                 environment_type="staging"),
+                               ev, sink, lambda: False)
+        asyncio.run(PlaywrightAdapter().execute(tests, ctx))
+    by_key = {r["test_id"]: r for r in results if r["is_final"]}
+    titles = [t.title for t in tests]
+    assert len(titles) == len(set(titles)), "every rule check needs its own title"
+    return {t.title: by_key[t.test_key] for t in tests}
+
+
+def _status(results: dict[str, dict], starts: str) -> list[str]:
+    return [r["status"] for title, r in results.items() if title.startswith(starts)]
+
+
+def test_rule_checks_pass_on_a_clean_shop_and_catch_each_defect_of_a_buggy_one():
+    clean = _run_rule_tests(False)
+    titles = list(clean)
+    for kind in ("Sorting by 'Name (A to Z)'", "Sorting by 'Price (high to low)'", "Narrowing the price range",
+                 "Add to cart on / (item 2 of 4)", "Each field of the", "Searching for", "Items on / show their own",
+                 "'Home' links on", "The cart at /cart adds up"):
+        assert any(t.startswith(kind) for t in titles), (kind, titles)
+    wrong = {t: (r["status"], r.get("error_message", "")[:160]) for t, r in clean.items() if r["status"] != "PASSED"}
+    assert not wrong, wrong  # no false defect on the clean shop
+
+    buggy = _run_rule_tests(True)
+    failed = {t: r.get("error_message", "") for t, r in buggy.items() if r["status"] == "FAILED"}
+    expect = {"Sorting by 'Name (A to Z)'": "did not change the order",
+              "Narrowing the price range": "items costing more are still listed",
+              "Add to cart on / (item 2 of 4)": "did nothing",
+              "Add to cart on / (item 3 of 4)": "showed an error",
+              "Each field of the": "wrong place",
+              "Searching for": "found nothing",
+              "Items on / show their own": "same picture",
+              "'Home' links on": "does not lead to the start page"}
+    for start, words in expect.items():
+        hit = [m for t, m in failed.items() if t.startswith(start)]
+        assert hit and words in hit[0], (start, hit, list(failed))
+    # Items that work in the buggy shop still pass: a check fails only where the defect is.
+    assert _status(buggy, "Add to cart on / (item 1 of 4)") == ["PASSED"]
+    assert _status(buggy, "Add to cart on / (item 4 of 4)") == ["PASSED"]
+
+
+def test_sort_intent_and_prices_are_read_in_common_formats():
+    from app.services.execution.functional_rules import parse_price, sort_intent
+
+    assert sort_intent("Name (A to Z)") == ("name", False) and sort_intent("Name (Z - A)") == ("name", True)
+    assert sort_intent("Price (High - Low)") == ("price", True) and sort_intent("Price (low to high)") == ("price", False)
+    assert sort_intent("Featured") is None and sort_intent("Course Name") is None
+    assert parse_price("$1,234.50") == 1234.5 and parse_price("1.234,50 €") == 1234.5 and parse_price("Rs. 500") == 500

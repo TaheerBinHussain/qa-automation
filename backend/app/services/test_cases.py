@@ -76,7 +76,7 @@ def create_test_case(db: Session, project_id: str, spec: dict, *, origin: str, r
     tc.is_enabled = not tc.is_destructive and not (report and report.blocking)
     db.add(tc)
     db.flush()
-    _add_version(db, tc, reason=reason, user_id=user_id, by_ai=origin == "ai_generated", generation_id=generation_id,
+    _add_version(db, tc, reason=reason, user_id=user_id, by_ai=origin in ("ai_generated", "ai_explored"), generation_id=generation_id,
                  prompt_version=prompt_version)
     return tc
 

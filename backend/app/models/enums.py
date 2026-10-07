@@ -136,6 +136,7 @@ class TestCaseStatus(StrEnum):
 
 class TestOrigin(StrEnum):
     AI_GENERATED = "ai_generated"
+    AI_EXPLORED = "ai_explored"  # guided exploration: built from observed steps, kept after two replays
     HEURISTIC = "heuristic"
     MANUAL = "manual"
     IMPORTED = "imported"

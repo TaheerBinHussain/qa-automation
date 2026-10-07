@@ -53,7 +53,7 @@ from app.services.discovery.crawler import DiscoveryConfig, discover
 from app.services.execution.adapter import ExecutableTest, ExecutionContext, ExecutionSettings, get_adapter
 from app.services.execution.safety import SafetyPolicy, plan_run
 from app.services.generation.generator import analyze_discovery, generate_tests
-from app.services.llm.budget import generation_budget, max_ai_tests, run_budget
+from app.services.llm.budget import ai_enabled, generation_budget, max_ai_tests, run_budget
 from app.services.generation.validator import PRIORITY_ORDER, cap_per_condition, dedupe, scenario_key, validate_test
 from app.services.inputs.openapi import generate_api_tests
 from app.services.llm.client import cap
@@ -283,6 +283,42 @@ def _requirements_for_generation(db: Session, project_id: str) -> tuple[list[dic
     return context, api_tests
 
 
+def _explore(db: Session, project: Project, dr: DiscoveryRun, app_map: dict, requirements: list[dict], budget, job: Job):
+    """Guided exploration with the project's safety settings and, for signed-in goals, a checked session."""
+    from app.services.generation.explorer import Explorer, plan_goals
+
+    target = db.get(Target, dr.target_id)
+    env = db.get(Environment, target.environment_id)
+    scope = scope_for(target, env, project.settings)
+    s = project.settings or {}
+    env_type = s.get("environment_type") or "production"
+    sm = s.get("safe_mode") or {}
+    data_allowed = env_type != "production" or bool(sm.get("allow_data_creation"))
+    state = None
+    cred = db.get(Credential, env.credential_id) if env and env.credential_id else None
+    auth = build_auth_config(db, cred)
+    try:
+        if auth and auth.auth_type in ("form_login", "storage_state", "recorded"):
+            state, _ = get_session_state(db, cred, auth, scope, env.id)
+            db.commit()
+        reqs = []
+        for doc in requirements:
+            for n, it in enumerate(doc.get("items") or [], start=1):
+                text = it if isinstance(it, str) else (it.get("text") or it.get("statement") or it.get("title") or "")
+                if text:
+                    reqs.append({"text": text, "ref": f"{doc['ref']}#{n}"})
+        goals = plan_goals(app_map, reqs, signed_in=bool(state), data_allowed=data_allowed,
+                           max_goals=int(s.get("exploration_goals", 10)))
+        ex = Explorer(db, base_url=env.base_url, scope=scope, org_id=project.org_id, project_id=project.id, job_id=job.id,
+                      budget=budget, storage_state=state, block_writes=not data_allowed,
+                      allow_purchases=bool(sm.get("allow_purchases")) and env_type != "production",
+                      environment_type=env_type)
+        return asyncio.run(ex.run(goals))
+    finally:
+        if auth:
+            secret_registry.unregister(*auth.secret_values())
+
+
 def _prior_failures(db: Session, project_id: str) -> list[dict]:
     last = db.scalars(select(TestRun).where(TestRun.project_id == project_id, TestRun.status.in_(["completed", "partial"]))
                       .order_by(TestRun.created_at.desc()).limit(1)).first()
@@ -318,14 +354,30 @@ def handle_generation(db: Session, job: Job) -> dict:
                                                                    TestCase.deleted_at.is_(None))).all())
     jobsvc.update_progress(job.id, 10, "Generating test cases")
     budget = generation_budget(db, project, job.id)
+    # Client delivery, part 2: functional tests come from guided exploration (the AI makes one small decision per call
+    # on elements actually on the page; a test is kept only if it replays twice). The older mode, where the AI writes
+    # whole tests, stays available as a project setting.
+    explore = (project.settings or {}).get("functional_tests", "explore") == "explore" and dr is not None \
+        and ai_enabled(project.settings) and bool(app_map.get("pages"))
     outcome = generate_tests(db, app_map=app_map, requirements=requirements, prior_failures=_prior_failures(db, project.id),
                              existing_titles=existing_titles, org_id=project.org_id, project_id=project.id, job_id=job.id,
                              max_tests=max_tests, has_credentials=has_creds,
                              include_baseline=job.input.get("include_baseline", True), focus=job.input.get("focus", ""),
-                             budget=budget, max_ai_tests=max_ai_tests(project.settings),
+                             budget=budget, max_ai_tests=0 if explore else max_ai_tests(project.settings),
                              use_cache=not job.input.get("bypass_cache", False),
                              coverage=(project.settings or {}).get("coverage"))
     candidates = [{"spec": c.spec.model_dump(), "origin": c.origin, "generation_id": c.generation_id} for c in outcome.candidates]
+    if explore:
+        jobsvc.update_progress(job.id, 40, "Exploring the site to build functional tests (one AI decision per step)")
+        ex = _explore(db, project, dr, app_map, requirements, budget, job)
+        candidates += [{"spec": spec, "origin": "ai_explored", "generation_id": (ex.generation_ids or [None])[0]}
+                       for spec in ex.specs]
+        outcome.coverage_notes.append(
+            f"Guided exploration: {ex.stats['goals']} goal(s), {ex.stats['ai_calls']} AI decision(s), "
+            f"{ex.stats['refused']} refused, {ex.stats['kept']} test(s) kept after two replays"
+            + (f"; dropped: {', '.join(f'{k} {v}' for k, v in ex.stats['discarded'].items())}" if ex.stats["discarded"] else ""))
+        outcome.coverage_notes += ex.notes[:10]
+        outcome.llm_used = outcome.llm_used or ex.stats["ai_calls"] > 0
     candidates += [{"spec": t, "origin": "api_spec", "generation_id": None} for t in api_tests]
     payload = {"discovery_run_id": dr.id if dr else None, "candidates": candidates, "conflicts": outcome.conflicts,
                "rejected": outcome.rejected, "coverage_notes": outcome.coverage_notes, "assumptions": outcome.assumptions,

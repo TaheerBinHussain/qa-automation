@@ -161,6 +161,10 @@ def classify_test(steps: list[dict], *, category: str = "", tags: list[str] | No
             flags.add(PROBE)
         if action == "upload_file":
             flags |= {SUBMITS_FORM, CREATES_DATA}  # an uploaded file is stored on (or processed by) the site
+        if action == "audit_add_to_cart":
+            flags.add(SUBMITS_FORM)  # may send the cart to the site: stopped in the browser on production by default
+        if action == "audit_form_response":
+            flags |= {SUBMITS_FORM, CREATES_DATA}  # sends the filled-in form
         if action in ("fill", "type", "select_option", "check"):
             fills.append(value)
         if action == "api_request" and str(st.get("method") or "GET").upper() in ("POST", "PUT", "PATCH", "DELETE"):

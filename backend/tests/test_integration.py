@@ -171,14 +171,19 @@ class FakeLLM:
         return LLMResponse(data=data, raw_text=json.dumps(data), provider="groq", model="fake-model", tokens_in=100, tokens_out=50)
 
 
-def _seed_project_with_map(client, app_map):
+def _seed_project_with_map(client, app_map, functional_tests="ai_written", url="http://localhost:8088/"):
+    """These pipeline tests check the AI-written mode with a fake model; guided exploration (the default, which opens
+    a browser on the site) has its own test with a real fixture site."""
     from app.db.session import SessionLocal
     from app.models import DiscoveryRun, Project
 
     h, _ = signup(client)
-    pid, target, env = make_project(client, h)
+    pid, target, env = make_project(client, h, url=url)
     client.post(f"/api/v1/targets/{target['id']}/authorize", headers=h, json={"confirm": True, "statement": "Authorized for tests."})
     with SessionLocal() as db:
+        proj = db.get(Project, pid)
+        proj.settings = {**(proj.settings or {}), "functional_tests": functional_tests}
+        db.commit()
         dr = DiscoveryRun(project_id=pid, target_id=target["id"], status="completed", app_map=app_map,
                           pages_found=len(app_map["pages"]))
         db.add(dr)

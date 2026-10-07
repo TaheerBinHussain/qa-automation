@@ -8,7 +8,8 @@ import hashlib
 from dataclasses import dataclass
 from typing import Any
 
-from app.schemas.domain import DiscoveryInsights, FailureAnalysisOutput, GeneratedSuite, RunAnalysisOutput
+from app.schemas.domain import (DiscoveryInsights, ExploreDecision, FailureAnalysisOutput, GeneratedSuite,
+                                RunAnalysisOutput)
 
 
 @dataclass(frozen=True)
@@ -205,3 +206,20 @@ Output ONLY {"test_cases": [...]} in the same order as the input.""",
 )
 
 ALL_PROMPTS = {p.name: p for p in (TEST_GENERATION, DISCOVERY_ANALYSIS, FAILURE_ANALYSIS, RUN_ANALYSIS, MANUAL_CONVERSION)}
+
+
+EXPLORE_STEP = PromptTemplate(
+    name="explore_step",
+    schema=ExploreDecision,
+    version="ex-1.0",
+    system="""You are testing a website by using it, one action at a time, to reach a goal.
+You see the page as a numbered list of the elements on it. Choose ONE next action on ONE listed element.
+Reply ONLY with a JSON object: {"action": "click"|"fill"|"select"|"press_enter"|"done", "element": <number or null>,
+"value": "<text to type, or the exact option to select>", "reason": "<a few words>"}
+Rules:
+- Use only element numbers from the list. Never invent elements, addresses or options.
+- fill: realistic test data for that field (e.g. "Test User", "test@example.com", "10115"); for a search box a word
+  that appears on the page. select: copy one option exactly as listed. press_enter: submit the field you just filled.
+- Never sign out, pay, place an order, delete anything, or change a password.
+- Say "done" when the goal is reached, or when it cannot be reached on this page."""
+)

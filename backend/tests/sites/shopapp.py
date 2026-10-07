@@ -168,7 +168,9 @@ def RUN(base: str) -> dict:
 
 
 EXPECT = Expect(defects=[Planted("http", "rendered"), Planted("a11y", "label", "/checkout-step-one.html"),
-                         Planted("text", "not rejected as incomplete", "/address.html")],
+                         Planted("text", "not rejected as incomplete", "/address.html"),
+                         # the same planted defect, found by the rule check that types into every field
+                         Planted("text", "keeps what is typed", "/address.html")],
                 verdicts=("ready", "caution", "blocked"))
 
 

@@ -19,7 +19,9 @@ AGREED, DISAGREED, NOT_POSSIBLE = "agreed", "disagreed", "not_possible"
 _SCRIPT_ERR = re.compile(r"uncaught first-party script error\(s\): (.+)$", re.S)
 _DOC_ERR = re.compile(r"main document returned HTTP (\d{3})|answers HTTP (\d{3}) when opened directly")
 _REQ_ERR = re.compile(r"required (?:script|stylesheet) failed: GET (\S+) ->")
-_AUDIT_TYPES = {"accessibility", "seo", "security", "performance", "keyboard", "layout", "horizontal_scroll"}
+# "rule": a rule-based functional check that acts and judges on its own, repeated as is on a plain load. ("rule_flow"
+# depends on the steps before it and is confirmed by repeating the whole test.)
+_AUDIT_TYPES = {"accessibility", "seo", "security", "performance", "keyboard", "layout", "horizontal_scroll", "rule"}
 
 
 # ------------------------------------------------------------------------------------------------- pass verification
@@ -61,7 +63,10 @@ def unchecked_pass_reason(steps: list[dict], step_results: list[dict], *, requir
         action = st.get("action") if isinstance(st, dict) else getattr(st, "action", "")
         if not str(action).startswith("audit_") or not entry:
             continue
-        checks = ((entry.get("details") or {}).get("checks") or {})
+        details = entry.get("details") or {}
+        checks = details.get("checks") or {}
+        if details.get("not_judged"):
+            return f"the check could not judge: {details['not_judged']}"
         if "total" in checks and checks["total"] == 0:
             what = {"audit_images": "images", "audit_links": "links", "audit_keyboard": "focusable elements"}.get(
                 str(action), "items")

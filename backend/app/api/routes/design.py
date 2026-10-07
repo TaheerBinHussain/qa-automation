@@ -336,7 +336,7 @@ def generate(project_id: str, body: GenerateIn, p: Principal = Depends(get_princ
     if body.replace_drafts:
         now = datetime.now(timezone.utc)
         for tc in db.scalars(select(TestCase).where(TestCase.project_id == project.id, TestCase.status == "draft",
-                                                    TestCase.origin.in_(["ai_generated", "heuristic"]),
+                                                    TestCase.origin.in_(["ai_generated", "ai_explored", "heuristic"]),
                                                     TestCase.deleted_at.is_(None))):
             tc.deleted_at = now
     job = jobsvc.create_job(db, JobType.TEST_GENERATION, org_id=project.org_id, project_id=project.id,

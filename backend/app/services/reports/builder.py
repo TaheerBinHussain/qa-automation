@@ -521,7 +521,8 @@ def authorization_record(db: Session, run: TestRun) -> dict:
 
 _AUDIT_LABELS = {"accessibility": "Accessibility scan (WCAG)", "performance": "Performance budget", "seo": "SEO and metadata",
                  "security": "Security headers and HTTPS", "links": "Broken-link check", "images": "Image loading check",
-                 "responsive": "Layout on phone, tablet and wide screens", "keyboard": "Keyboard access"}
+                 "responsive": "Layout on phone, tablet and wide screens", "keyboard": "Keyboard access",
+                 "functional_rules": "Rule-based functional checks (sorting, filters, cart, forms, search)"}
 
 
 def coverage_notes(config: dict, rows: list[dict]) -> list[str]:
@@ -748,6 +749,9 @@ def methodology(run, rows: list[dict], executed_tests, all_attempts, per_failure
               f"(standard audits and observed behaviour)")
     if origins.get("ai_generated"):
         design += f" and {origins['ai_generated']} were written by AI"
+    if origins.get("ai_explored"):
+        design += (f"; {origins['ai_explored']} came from guided exploration (built from observed steps, each kept only "
+                   "after passing two replays)")
     if origins.get("manual") or origins.get("imported"):
         design += f", {origins.get('manual', 0) + origins.get('imported', 0)} by people"
     design += (". Every test was checked against what discovery observed and de-duplicated before it ran; "
@@ -854,7 +858,8 @@ def _fmt_dt(value: str | None) -> str:
 
 
 AUDIENCES = ("full", "client")
-_ORIGIN_LABELS = {"heuristic": "rule-based", "ai_generated": "AI-written", "manual": "written by a person",
+_ORIGIN_LABELS = {"heuristic": "rule-based", "ai_generated": "AI-written", "ai_explored": "explored (AI-guided, replayed)",
+                  "manual": "written by a person",
                   "imported": "imported", "api_spec": "from the API specification"}
 
 

@@ -334,7 +334,7 @@ def analyze_failures(db: Session, run: TestRun, results: list[TestResult], *, or
         for m in members:
             mv = verdicts[m.id]
             m_cls, m_bucket, m_reason, m_dev, m_test, m_unsure = final_cls, bucket, reason, dev_actions, test_actions, ""
-            if confirmed and tests[m.test_case_id].origin == "ai_generated" and not independent_evidence(facts[m.id]):
+            if confirmed and tests[m.test_case_id].origin in ("ai_generated", "ai_explored") and not independent_evidence(facts[m.id]):
                 # An AI-written test that only failed its own expectation is not proof of a defect, whoever says so
                 # (decided per test: a cluster can mix tests with and without independent evidence).
                 m_unsure = (ai_gate := "Written by AI and failed only its own expectation; no first-party HTTP error, "

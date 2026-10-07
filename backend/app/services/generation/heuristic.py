@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 from typing import Any
+from urllib.parse import urlparse
 
 from app.services.discovery.crawlcontrol import is_error_page
 
@@ -882,12 +883,141 @@ class _Builder:
                                  requires_auth=auth, source=src, target_url=p["route"], confidence=0.75, tags=["interaction", "close"],
                                  expected_result="The opened panel closes again.", risk="Users get stuck in a dialog or panel.")
 
+    def functional_rules(self) -> None:
+        """Rule-based functional checks (client delivery, part 3): behaviour any site must have, judged without AI.
+        Each test opens a page and runs one self-contained check (execution/functional_rules.py)."""
+        from app.services.discovery.sitekind import _BUY
+        from app.services.execution.functional_rules import sort_intent
+
+        def test(title: str, p: dict, check: dict, *, cond: str, risk: str, expected: str, priority: str = "P1",
+                 before: list[dict] | None = None) -> None:
+            self.add(title=title, test_condition=cond, category="functional", priority=priority,
+                     steps=[_step("goto", f"Open {p['route']}", value=p["route"])] + (before or []) + [check],
+                     requires_auth=p.get("requires_auth", False), target_url=p["route"], confidence=0.9,
+                     source={"type": "discovered", "page_refs": [p["page_key"]], "notes": "Rule-based functional check (no AI)"},
+                     expected_result=expected, risk=risk, tags=["rule-check"])
+
+        buy_pages, home_done, stuck_done, searched = [], 0, 0, False
+        for p in self.representative:
+            els = [e for e in p.get("elements", []) if e.get("visible", True) and not e.get("disabled")]
+            where = p["route"]
+            # Sorting: every option whose label says which order it promises.
+            for e in els:
+                if e.get("tag") != "select":
+                    continue
+                opts = [o.get("label") if isinstance(o, dict) else str(o) for o in (e.get("options") or [])]
+                for o in [o for o in opts if o and sort_intent(o)][:4]:
+                    test(f"Sorting by '{o}' on {where} puts the list in that order", p,
+                         _step("audit_sort", f"Choose '{o}' and check the order of the listed items", e, value=o),
+                         cond="Verify sorting", risk="Visitors cannot find items in the order they asked for.",
+                         expected=f"After choosing '{o}', the listed items are in that order.")
+            # Price range: the upper handle of a slider, or a range input.
+            sliders = [e for e in els if e.get("role") == "slider" or e.get("input_type") == "range"]
+            if sliders:
+                test(f"Narrowing the price range on {where} hides items outside it", p,
+                     _step("audit_price_filter", "Lower the highest price and check every listed price", sliders[-1]),
+                     cond="Verify catalogue filtering", risk="The price filter shows items the visitor ruled out.",
+                     expected="After lowering the highest price, no listed item costs more.")
+            # Add to cart: each distinct button (up to 6), so items that cannot be added are found.
+            buys = [e for e in els if _BUY.search(e.get("text") or e.get("label") or "")]
+            if buys:
+                buy_pages.append((p, buys))
+            for n, e in enumerate(buys[:6], start=1):
+                test(f"Add to cart on {where} (item {n} of {min(len(buys), 6)}) visibly adds the item", p,
+                     _step("audit_add_to_cart", f"Click '{_name(e)}' (item {n}) and check that something changes", e),
+                     cond="Verify cart and ordering behaviour", risk="Items cannot be added to the cart.",
+                     expected="The cart count, the button or a message shows the item was added, without an error.")
+            # Typing goes where it is typed: every form with two or more text fields (not login, search or payment).
+            for f in p.get("forms") or []:
+                if f.get("purpose") in ("login", "search", "payment") or f.get("has_password") or not f.get("css"):
+                    continue
+                texts = [x for x in self.form_fields(p, f) if x.get("element_type") in ("input", "textarea")
+                         and x.get("input_type") in ("", "text", "email", "tel", "search", "url", "number", None)]
+                kind = f.get("purpose") if f.get("purpose") not in (None, "", "other") else "form"
+                if len(texts) >= 2:
+                    test(f"Each field of the {kind} on {where} keeps what is typed into it", p,
+                         _step("audit_field_integrity", "Type into every field and read them all back",
+                               locator={"strategy": "css", "value": f["css"]}),
+                         cond="Verify form input", risk="What a visitor types ends up in the wrong field or is lost.",
+                         expected="Every field shows exactly what was typed into it; no other field changes.")
+                submit = next((x for x in p.get("elements", []) if x["element_key"] == f.get("submit_element_key")), None)
+                if submit is not None and f.get("purpose") not in ("newsletter",):
+                    fills = [st for x in self.form_fields(p, f) for st in self._fill_valid(x)]
+                    if fills:
+                        test(f"Sending the {kind} on {where} gets a visible response", p,
+                             _step("audit_form_response", "Send the completed form and check that the page answers",
+                                   submit), before=fills, priority="P2",
+                             cond="Verify form submission with valid data", risk="Visitors get no answer after sending.",
+                             expected="After sending, a new page, a message or a field error is shown.")
+            # Search: a word from an item name shown on the site must be found.
+            for f in p.get("forms") or []:
+                if f.get("purpose") != "search" or searched:
+                    continue  # one search check per site: the same box is usually on every page
+                box = next((x for x in self.form_fields(p, f) if x.get("element_type") == "input"), None)
+                term = self._item_word()
+                if box is not None and term:
+                    searched = True
+                    test(f"Searching for '{term}' (shown on the site) finds it", p,
+                         _step("audit_search", f"Search for '{term}' and read the results", box, value=term),
+                         cond="Verify search functionality", risk="Visitors cannot find items that exist.",
+                         expected=f"The results list an item containing '{term}', or say clearly that nothing matched.")
+                break
+            if {"catalog", "product_list", "listing"} & set(p.get("page_kinds") or []) or len(buys) >= 3:
+                test(f"Items on {where} show their own pictures", p,
+                     _step("audit_listing_images", "Compare the pictures of the listed items"), priority="P2",
+                     cond="Verify catalogue content", risk="Every item shows the same (wrong) picture.",
+                     expected="Different items do not all show the same picture.")
+            if home_done < 3 and any(re.match(r"(?i)^(home|start|startseite|accueil|inicio)$", (e.get("text") or "").strip())
+                                     for e in els if e.get("role") == "link"):
+                home_done += 1
+                test(f"'Home' links on {where} lead to the start page", p,
+                     _step("audit_home_links", "Check where every link named Home or Start leads"), priority="P2",
+                     cond="Verify navigation between pages", risk="Visitors who click Home end up somewhere else.",
+                     expected="Every link named Home or Start leads to the start page.")
+            if stuck_done < 8:
+                stuck_done += 1
+                test(f"{where} settles and offers a way on", p,
+                     _step("audit_not_stuck", "No loading indicator after 10 s, and at least one link or button"),
+                     priority="P2", cond="Verify pages load without errors",
+                     risk="Visitors are stuck on a page that never finishes loading or has no way out.",
+                     expected="No loading indicator is still showing after 10 s, and the page has a link or button.")
+        # Cart totals: add two items, open the cart, and check the arithmetic.
+        cart = next((p for p in self.pages if "cart" in (p.get("page_kinds") or [])
+                     or re.search(r"(?i)/(cart|basket|bag)\b", p["route"])), None)
+        if cart and buy_pages:
+            p, buys = buy_pages[0]
+            adds = [_step("click", f"Add item {n} to the cart", e) for n, e in enumerate(buys[:2], start=1)]
+            self.add(title=f"The cart at {cart['route']} adds up after adding {len(adds)} item(s)", test_condition="Verify cart and ordering behaviour",
+                     category="functional", priority="P1", tags=["rule-check"], confidence=0.9,
+                     steps=[_step("goto", f"Open {p['route']}", value=p["route"])] + adds +
+                           [_step("goto", "Open the cart", value=cart["route"]),
+                            _step("audit_cart_totals", "Check the cart's count and subtotal against its items")],
+                     requires_auth=bool(p.get("requires_auth") or cart.get("requires_auth")), target_url=cart["route"],
+                     source={"type": "discovered", "page_refs": [p["page_key"], cart["page_key"]],
+                             "notes": "Rule-based functional check (no AI)"},
+                     expected_result="The cart's count matches its items and the line prices add up to the subtotal.",
+                     risk="Visitors are charged or shown amounts that do not add up.")
+
+    def _item_word(self) -> str:
+        """A word from an item shown on the site (a product link), for a search that must find it."""
+        for p in self.representative:
+            if not ({"catalog", "product_list", "listing"} & set(p.get("page_kinds") or [])):
+                continue
+            for e in p.get("elements", []):
+                path = urlparse(e.get("href") or "").path  # the address's path: a port number is not an item id
+                if e.get("role") == "link" and re.search(r"(?i)product|item|/p/|/\d+(/|$)", path):
+                    for w in re.findall(r"[A-Za-zÀ-ÿ]{4,}", e.get("text") or ""):
+                        if w.lower() not in {"view", "details", "more", "product", "item", "shop", "cart", "home", "back"}:
+                            return w
+        return ""
+
     def build(self) -> list[dict]:
         self.smoke()
         self.navigation()
         self.forms()
         self.standalone_controls()
         self.interactive_states()
+        self.functional_rules()
         self.anchors_and_contacts()
         self.auth_scope()
         self.error_handling()
@@ -948,6 +1078,11 @@ def _finalize(t: dict) -> dict:
 AUDIT_OF_ACTION = {"audit_accessibility": "accessibility", "audit_performance": "performance", "audit_seo": "seo",
                    "audit_security": "security", "audit_links": "links", "audit_images": "images",
                    "assert_no_horizontal_scroll": "responsive", "audit_keyboard": "keyboard"}
+# Rule-based functional checks: bounded by the generator (one per control or page), never cut by the per-condition limit.
+AUDIT_OF_ACTION.update({a: "functional_rules" for a in ("audit_sort", "audit_price_filter", "audit_add_to_cart",
+                                                         "audit_cart_totals", "audit_field_integrity", "audit_search",
+                                                         "audit_home_links", "audit_listing_images", "audit_not_stuck",
+                                                         "audit_form_response")})
 
 
 def audit_kind(test: dict) -> str:

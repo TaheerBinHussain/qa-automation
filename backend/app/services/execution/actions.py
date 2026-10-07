@@ -18,7 +18,7 @@ from urllib.parse import urljoin, urlparse
 from playwright.async_api import Locator as PWLocator
 from playwright.async_api import Page, expect
 
-from app.schemas.domain import AUDIT_ACTIONS, Locator, TestStep
+from app.schemas.domain import AUDIT_ACTIONS, RULE_ACTIONS, Locator, TestStep
 from app.services.execution import audits
 from app.services.execution.browser import AuthConfig, PageTelemetry, rate_limit_reason, wait_for_stable
 from app.services.execution.access import detect_wall
@@ -391,6 +391,8 @@ async def execute_step(ctx: StepContext, step: TestStep) -> dict:
         return await _api_request(ctx, step, value or "", timeout)
     if a in AUDIT_ACTIONS and a != "assert_in_viewport":
         return await _run_audit(ctx, a, value)
+    if a in RULE_ACTIONS:
+        return await _run_rule(ctx, step, a, value, timeout)
 
     if a == "assert_validation_message" and step.locator is None:
         # Page-level: any visible validation / error message (or an invalid form field) counts.
@@ -659,6 +661,50 @@ async def _run_audit(ctx: StepContext, action: str, value: str | None) -> dict:
         c["warnings"] = c.get("warnings", 0) + c["failed"]
         c["passed"] = c["total"]
         c["failed"] = 0
+    details = details | {"message": msg}
+    if not ok:
+        raise StepFailure(msg, kind="quality", actual=msg, details=details)
+    return {"audit": details}
+
+
+async def _run_rule(ctx: StepContext, step: TestStep, action: str, value: str | None, timeout: int) -> dict:
+    """A rule-based functional check: it acts and judges itself (services/execution/functional_rules.py)."""
+    from app.services.execution import functional_rules as fr
+
+    page = ctx.page
+    await ctx.telemetry.wait_for_quiet(page, timeout_ms=4000)
+    doc = ctx.telemetry.last_document_status
+    if doc and (doc >= 500 or doc == 429):
+        raise StepFailure(f"Site not answering normally: the page answered HTTP {doc}, so {action} was not judged",
+                          kind="environment", actual=f"HTTP {doc}")
+    el = None
+    if step.locator is not None:
+        el, used = await resolve_locator(page, step, timeout, state="visible")
+    try:
+        if action == "audit_sort":
+            ok, msg, details = await fr.check_sort(page, el, value or "")
+        elif action == "audit_price_filter":
+            ok, msg, details = await fr.check_price_filter(page, el)
+        elif action == "audit_add_to_cart":
+            ok, msg, details = await fr.check_add_to_cart(page, el)
+        elif action == "audit_cart_totals":
+            ok, msg, details = await fr.check_cart_totals(page)
+        elif action == "audit_field_integrity":
+            ok, msg, details = await fr.check_field_integrity(page, el)
+        elif action == "audit_search":
+            ok, msg, details = await fr.check_search(page, el, value or "")
+        elif action == "audit_home_links":
+            ok, msg, details = await fr.check_home_links(page, ctx.data.base_url)
+        elif action == "audit_listing_images":
+            ok, msg, details = await fr.check_listing_images(page)
+        elif action == "audit_not_stuck":
+            ok, msg, details = await fr.check_not_stuck(page)
+        else:
+            ok, msg, details = await fr.check_form_response(page, el)
+    except StepFailure:
+        raise
+    except Exception as exc:
+        raise StepFailure(f"{action} could not run: {_first_line(exc)}", kind="action") from exc
     details = details | {"message": msg}
     if not ok:
         raise StepFailure(msg, kind="quality", actual=msg, details=details)

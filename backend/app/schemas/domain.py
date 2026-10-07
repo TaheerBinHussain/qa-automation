@@ -58,11 +58,16 @@ BROWSER_ACTIONS = {
     "audit_accessibility", "audit_performance", "audit_seo", "audit_security", "audit_links", "audit_images",
     "audit_keyboard", "assert_no_horizontal_scroll", "assert_in_viewport",
 }
+# Rule-based functional checks (client delivery, part 3): each performs its own action and judges the result, no AI.
+RULE_ACTIONS = {"audit_sort", "audit_price_filter", "audit_add_to_cart", "audit_cart_totals", "audit_field_integrity",
+                "audit_search", "audit_home_links", "audit_listing_images", "audit_not_stuck", "audit_form_response"}
+RULE_LOCATOR_REQUIRED = {"audit_sort", "audit_price_filter", "audit_add_to_cart", "audit_search", "audit_form_response"}
+BROWSER_ACTIONS |= RULE_ACTIONS
 AUDIT_ACTIONS = {"audit_accessibility", "audit_performance", "audit_seo", "audit_security", "audit_links", "audit_images",
                  "audit_keyboard", "assert_no_horizontal_scroll", "assert_in_viewport"}
 API_ACTIONS = {"api_request"}
 ALL_ACTIONS = BROWSER_ACTIONS | API_ACTIONS
-LOCATOR_REQUIRED = {
+LOCATOR_REQUIRED = RULE_LOCATOR_REQUIRED | {
     "click", "dblclick", "fill", "clear", "type", "select_option", "check", "uncheck", "hover", "upload_file",
     "wait_for", "scroll_into_view", "assert_visible", "assert_hidden", "assert_value", "assert_enabled",
     "assert_disabled", "assert_checked", "assert_unchecked", "assert_count", "assert_attribute", "assert_in_viewport",
@@ -376,3 +381,14 @@ class DiscoveryInsights(BaseModel):
     journeys: list[dict[str, Any]] = Field(default_factory=list)
     candidate_scenarios: list[str] = Field(default_factory=list)
     risks: list[str] = Field(default_factory=list)
+
+
+class ExploreDecision(BaseModel):
+    """Guided exploration: ONE next action, on ONE element the platform listed (client delivery, part 2)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    action: Literal["click", "fill", "select", "press_enter", "done"]
+    element: int | None = None
+    value: str = Field(default="", max_length=120)
+    reason: str = Field(default="", max_length=300)
