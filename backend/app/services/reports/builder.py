@@ -565,6 +565,14 @@ def discovery_notes(app_map: dict) -> list[str]:
     elif access.get("pages_blocked"):
         out.append(f"{access['pages_blocked']} page(s) were behind bot protection or a CAPTCHA and could not be evaluated "
                    f"({access.get('reason')}).")
+    auth = app_map.get("authentication") or {}
+    if auth.get("status") == "authenticated" and app_map.get("pages") and \
+            not any(p.get("discovered_in") == "authenticated" or p.get("requires_auth") for p in app_map["pages"]):
+        # Release bar round 2 (practice.expandtesting.com): signing in worked, but no signed-in page was mapped, and the
+        # report did not say so.
+        why = " (discovery's time budget ran out before it)" if (app_map.get("crawl") or {}).get("time_budget_reached") else ""
+        out.append("Signed-in area: not tested. Signing in with the test account worked, but no page that needs a login "
+                   f"was mapped{why}, so every result here is for pages anyone can see.")
     gone = app_map.get("unreachable_pages") or []
     if gone:
         out.append(f"{len(gone)} page(s) could not be loaded during discovery ({gone[0]['reason']}), so they were not tested: "

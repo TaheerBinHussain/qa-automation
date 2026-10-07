@@ -167,6 +167,9 @@ right content. A check that was already true before the action it should confirm
 | 1 | practicetestautomation.com | blog and practice pages with demo login | RUN-2026-000047 | 5 real / **9 false** | **25** | nothing | not valid, not scored (correct verdict; the login failure was the platform's) | **failed** |
 | 2 | katalon-demo-cura.herokuapp.com | healthcare booking demo with demo login | RUN-2026-000048 | 5 real / 0 false | **2** | nothing | not valid, not scored (correct verdict; the login failure was the platform's) | **failed** |
 | 3 | automationintesting.online | B&B booking site with admin login | RUN-2026-000049 | 7 real / 0 false | **2** | nothing (2 invalid contact submits rejected with 400) | not valid, not scored (correct verdict; both causes were the platform's) | **failed** |
+| 4 | petstore.octoperf.com (JPetStore) | classic store with demo login | (no run) | — | — | nothing | not tested: robots.txt disallows all crawlers, correctly respected, no score | met (abstained) |
+| 5 | webscraper.io (test store and product site) | store test site and marketing pages | RUN-2026-000050 | 8 real / 0 false | **1** | nothing | valid, scored 76 (correct) | **failed** |
+| 6 (reserve for 4) | practice.expandtesting.com | practice web app with demo login | RUN-2026-000051 | 15 real / **1 false** | 0 | nothing | scored 59; signed-in area never explored and not reported (now fixed) | **failed** |
 
 ## Round 2 site notes
 
@@ -251,3 +254,50 @@ right content. A check that was already true before the action it should confirm
 - **Created on the site:** nothing. Two "invalid email" tests submitted the contact form with `not-an-email`. The site
   rejected both (HTTP 400). Safe mode deliberately allows a limited number of submits with invalid data as validation
   checks. A site without server-side validation would have stored them; that's a policy question for the owner.
+
+### 4. petstore.octoperf.com (no run)
+- The site's robots.txt says `User-agent: *` / `Disallow: /`. Discovery respected it: it opened no page, tested
+  nothing and gave no score. That's the required "abstain" behaviour, but it measured nothing.
+- **Platform problem:** the message blamed the configuration ("check the start URL, the allowed domains…"). It now
+  says that robots.txt asks crawlers not to visit, and how an owner can allow it (test_runtime_robustness).
+- Replaced by the agreed reserve site, practice.expandtesting.com.
+
+### 5. webscraper.io (RUN-2026-000050)
+- **Real (hand-checked, own contrast maths):**
+  - low contrast: blue nav links on grey 4.29:1, the "Blocked" badge 3.80:1, marketplace filter buttons 3.11:1, grey
+    flow labels 3.18:1, and large cyan headings 1.86:1 on white, across the store and five product pages;
+  - SVG `<g>` elements with `aria-label` and no role;
+  - scrollable code and table boxes with no keyboard access.
+- **False confirmed defects:** none. The site sends its security headers, and none were reported.
+- **Pass that didn't check its title:** "Verify filtering products by category" clicked the Computers link and checked
+  that the same link was visible. Fixed in the run itself: a pass whose checks after the action only look at the
+  element the action used is "not checked", whatever its title says (test_self_checks). A second test, "Verify
+  product filtering functionality", whose check was already true before the click, was correctly "not checked".
+- **Validity:** valid, scored 76, "release with caution" (correct).
+- **Created on the site:** nothing (no step sent data).
+
+### 6. practice.expandtesting.com (RUN-2026-000051, reserve for site 4)
+- **Real (hand-checked):**
+  - the orange "Buy us a coffee" button at 3.01:1 on every page;
+  - 375px layout: a 500px block makes the page scroll sideways (a sideways wheel moved it 127px);
+  - two images answering 404 on /broken-images (deliberate on this practice site, but real);
+  - `#edit` and `#delete` links with no target on /challenging-dom;
+  - an unlabeled editor input on /xpath-css-tester;
+  - on the Swagger API docs page: a nameless dark-mode button, nested interactive controls, low contrast (3.76:1), and
+    no meta description or viewport tag;
+  - missing nosniff and frame protection headers.
+- **False:** "'Collapse operation' updates 'Collapse operation' to 'Expand operation'". The Swagger toggle works. It's
+  an icon-only button whose name lives in its `title` attribute; the check read its (empty) text. Fixed: for an
+  element with no visible text, what it "shows" is its own label (aria-label, title, alt or value)
+  (test_self_checks).
+- **Hand-check correction:** my first hand check of the 375px layout used a script scroll, which the site's smooth
+  scrolling reports as 0, and I briefly took the defect for false. A real sideways scroll showed it's real. The change
+  I had made to the layout check was reverted before it was committed.
+- **Passes:** all check their titles.
+- **Signed-in area:** signing in worked, but discovery spent its whole 15-minute budget on 190 public pages, so no
+  signed-in page was mapped or tested. The report didn't say so. Fixed:
+  - with a test login, the public pages get at most half of discovery's time;
+  - when signing in works but no signed-in page is mapped, "Not tested" says the signed-in area wasn't tested, and why
+    (test_self_checks).
+- **Created on the site:** nothing. Empty submits of the registration and login forms were rejected, and the invalid
+  newsletter email was stopped by the browser (checked by hand).

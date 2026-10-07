@@ -497,7 +497,16 @@ async def execute_step(ctx: StepContext, step: TestStep) -> dict:
         elif a == "assert_visible":
             await expect(el).to_be_visible(timeout=timeout)
         elif a == "assert_text":
-            await expect(el).to_contain_text(re.compile(re.escape(value or ""), re.I), timeout=timeout)
+            try:
+                await expect(el).to_contain_text(re.compile(re.escape(value or ""), re.I), timeout=timeout)
+            except AssertionError:
+                # An icon-only control shows its label, not text: what it "shows" is its aria-label, title, alt or value
+                # (release bar round 2, Swagger's "Collapse operation" → "Expand operation" toggle had no text at all).
+                label = await el.evaluate("""e => (e.innerText || '').trim() ? null :
+                    [e.getAttribute('aria-label'), e.getAttribute('title'), e.getAttribute('alt'), e.value]
+                    .filter(Boolean).join(' ')""")
+                if not label or (value or "").lower() not in label.lower():
+                    raise
         elif a == "assert_not_text":
             await expect(el).not_to_contain_text(re.compile(re.escape(value or ""), re.I), timeout=timeout)
         elif a == "assert_value":

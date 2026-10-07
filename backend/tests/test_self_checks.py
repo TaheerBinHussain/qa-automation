@@ -332,3 +332,120 @@ def test_a_signed_in_test_that_ended_on_a_late_drawn_login_form_is_not_checked()
         asyncio.run(PlaywrightAdapter().execute([test], ctx))
     final = next(r for r in results if r["is_final"])
     assert final["status"] == "PASSED" and final["environment"]["verification"]["pass_checked"] is False
+
+
+def test_a_pass_that_only_looks_at_the_element_it_used_is_not_checked():
+    """Release bar round 2, site 5 (webscraper.io): "Verify filtering products by category" clicked the Computers link
+    and checked that the same link was visible."""
+    link = {"strategy": "css", "value": 'a[href="/computers"]'}
+    steps = [{"action": "goto", "value": "/"}, {"action": "click", "locator": link},
+             {"action": "assert_visible", "locator": link}]
+    ok = [{"status": "passed"}] * 3
+    assert "element it used" in unchecked_pass_reason(steps, ok, requires_auth=False, on_login_page=False)
+    revealed = steps[:2] + [{"action": "assert_visible", "locator": {"strategy": "text", "value": "Laptops: 12 items"}}]
+    assert unchecked_pass_reason(revealed, ok, requires_auth=False, on_login_page=False) == ""
+
+
+def test_an_icon_only_control_shows_its_label():
+    """Release bar round 2, reserve site (practice.expandtesting.com): Swagger's icon-only toggle changed its title from
+    "Collapse operation" to "Expand operation"; the check read its (empty) text and reported a defect."""
+    import asyncio
+
+    from fastapi import FastAPI
+    from fastapi.responses import HTMLResponse
+
+    from app.services.execution.adapter import ExecutableTest, ExecutionContext, ExecutionSettings
+    from app.services.execution.playwright_adapter import PlaywrightAdapter
+    from app.services.scope import Scope
+    from tests.sites.harness import serve
+
+    app = FastAPI(docs_url=None, redoc_url=None)
+
+    @app.get("/api-docs", response_class=HTMLResponse)
+    def docs():
+        return """<html><body><h3>Health <button id="t" title="Collapse operation" aria-expanded="true"
+          onclick="this.title = this.title === 'Collapse operation' ? 'Expand operation' : 'Collapse operation'">
+          <svg width="20" height="20" aria-hidden="true"><path d="M0 0h20v20z"/></svg></button></h3></body></html>"""
+
+    def t(key, expect):
+        steps = [{"action": "goto", "value": "/api-docs"}, {"action": "click", "locator": {"strategy": "css", "value": "#t"}},
+                 {"action": "assert_text", "value": expect, "locator": {"strategy": "css", "value": "#t"}}]
+        return ExecutableTest(key, key, key, 1, key, "functional", "P2", steps, {}, "x", "/", False, False)
+
+    results = []
+
+    async def ev(*a):
+        return {"artifact_id": "x", "kind": a[2]}
+
+    async def sink(test, raw):
+        results.append(raw)
+
+    with serve(app) as base:
+        ctx = ExecutionContext("r", "RUN-T", base, Scope(["127.0.0.1"], allow_private=True),
+                               ExecutionSettings(retries=0, workers=2, session_spacing_ms=0, trace_on_failure=False,
+                                                 step_timeout_ms=2000),
+                               ev, sink, lambda: False)
+        asyncio.run(PlaywrightAdapter().execute([t("TOGGLE", "Expand operation"), t("WRONG", "Delete")], ctx))
+    by = {r["test_id"]: r["status"] for r in results if r["is_final"]}
+    assert by == {"TOGGLE": "PASSED", "WRONG": "FAILED"}, [(r["test_id"], r.get("error_message")) for r in results]
+
+
+def test_the_signed_in_area_gets_discovery_time_and_its_absence_is_reported():
+    """Release bar round 2 (practice.expandtesting.com): 190 public pages used the whole discovery time budget, the
+    signed-in phase never ran, and the report did not say the signed-in area was untested."""
+    import asyncio
+    import time as _time
+
+    from fastapi import FastAPI, Form, Request
+    from fastapi.responses import HTMLResponse, RedirectResponse
+
+    from app.services.discovery.crawler import Crawler, DiscoveryConfig
+    from app.services.execution.browser import AuthConfig
+    from app.services.reports.builder import discovery_notes
+    from tests.sites.harness import serve
+
+    note = discovery_notes({"authentication": {"status": "authenticated"}, "crawl": {"time_budget_reached": True},
+                            "pages": [{"route": "/", "discovered_in": "anonymous"}]})
+    assert any("Signed-in area: not tested" in n and "time budget" in n for n in note)
+
+    app = FastAPI()
+
+    @app.get("/", response_class=HTMLResponse)
+    def home():
+        links = "".join(f"<a href='/tip/{i}'>Tip {i}</a> " for i in range(200))
+        return f"<html><head><title>Home</title></head><body><h1>Home</h1><a href='/login'>Login</a> {links}</body></html>"
+
+    @app.get("/tip/{i}", response_class=HTMLResponse)
+    def tip(i: int):
+        _time.sleep(0.6)  # a slow public page
+        return f"<html><head><title>Tip {i}</title></head><body><h1>Tip {i}</h1><a href='/'>Home</a></body></html>"
+
+    @app.get("/login", response_class=HTMLResponse)
+    def login():
+        return """<html><head><title>Login</title></head><body><form method="post" action="/authenticate">
+          <input name="username" id="username"><input type="password" name="password" id="password">
+          <button type="submit">Login</button></form></body></html>"""
+
+    @app.post("/authenticate")
+    def authenticate(username: str = Form(""), password: str = Form("")):
+        r = RedirectResponse("/secure", status_code=303)
+        if username == "practice" and password == "pw-123456":
+            r.set_cookie("sid", "ok")
+        return r
+
+    @app.get("/secure", response_class=HTMLResponse)
+    def secure(request: Request):
+        if request.cookies.get("sid") != "ok":
+            return RedirectResponse("/login")
+        return "<html><head><title>Secure area</title></head><body><h1>Secure area</h1><a href='/logout'>Logout</a></body></html>"
+
+    with serve(app) as base:
+        cfg = DiscoveryConfig(start_url=base + "/", allowed_domains=["127.0.0.1"], max_pages=200, max_seconds=30,
+                              page_timeout_ms=5000, capture_screenshots=False, explore_interactions=False,
+                              use_sitemap=False, respect_robots=False,
+                              auth=AuthConfig(auth_type="form_login", username="practice", password="pw-123456",
+                                              login_url=base + "/login", success_url_contains="secure"))
+        m = asyncio.run(Crawler(cfg).run())
+    assert m["authentication"]["status"] == "authenticated"
+    assert any(p["route"] == "/secure" and p.get("discovered_in") == "authenticated" for p in m["pages"]), \
+        [(p["route"], p.get("discovered_in")) for p in m["pages"]][-5:]

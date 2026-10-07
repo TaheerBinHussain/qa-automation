@@ -23,6 +23,19 @@ _AUDIT_TYPES = {"accessibility", "seo", "security", "performance", "keyboard", "
 
 
 # ------------------------------------------------------------------------------------------------- pass verification
+def _action(st) -> str:
+    return (st.get("action") if isinstance(st, dict) else getattr(st, "action", "")) or ""
+
+
+def _loc_key(st) -> str:
+    loc = st.get("locator") if isinstance(st, dict) else getattr(st, "locator", None)
+    if loc is None:
+        return ""
+    if hasattr(loc, "model_dump"):
+        loc = loc.model_dump()
+    return f"{loc.get('strategy')}|{loc.get('role') or ''}|{loc.get('value') or ''}"
+
+
 def unchecked_pass_reason(steps: list[dict], step_results: list[dict], *, requires_auth: bool, on_login_page: bool,
                           category: str = "") -> str:
     """Why a passing test proves nothing ('' if it observed what it checks)."""
@@ -36,6 +49,14 @@ def unchecked_pass_reason(steps: list[dict], step_results: list[dict], *, requir
         if after and all(e.get("non_discriminating") for e in after):
             return ("its checks after the action were already true before it (for example text that is always in the "
                     "menu), so they prove nothing about what the action did")
+        # Checks only of the element the action used (still shown, same link address) say nothing about its effect
+        # (release bar round 2: "Verify filtering products by category" clicked a link and checked that link).
+        used = {_loc_key(steps[i]) for i in acted} - {""}
+        later = [st for st in steps[acted[0] + 1:] if str(_action(st)).startswith(("assert_", "audit_"))
+                 and _action(st) not in ("assert_http_ok", "assert_no_console_errors")]
+        if used and later and all(_action(st) in ("assert_visible", "assert_attribute", "assert_enabled")
+                                  and _loc_key(st) in used for st in later):
+            return "its checks after the action only look at the element it used, not at what using it did"
     for st, entry in zip(steps, step_results):
         action = st.get("action") if isinstance(st, dict) else getattr(st, "action", "")
         if not str(action).startswith("audit_") or not entry:

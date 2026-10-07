@@ -304,6 +304,7 @@ def test_a_discovery_with_no_pages_says_why():
     timeouts = {"errors": [{"stage": "visit", "error": "Page.goto: Timeout 30000ms exceeded."}] * 2}
     assert "did not respond in time" in no_pages_reason(timeouts)
     assert "blocks automated browsers" in no_pages_reason({"access": {"blocked": True, "reason": "a CAPTCHA"}})
+    assert "robots.txt" in no_pages_reason({"skipped_links": {"robots_disallowed": 1}})  # release bar round 2: JPetStore
     cert = {"errors": [{"stage": "visit", "error": "Page.goto: net::ERR_CERT_COMMON_NAME_INVALID at https://x.test/"}]}
     assert "security certificate is not valid" in no_pages_reason(cert)
 

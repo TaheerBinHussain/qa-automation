@@ -250,6 +250,11 @@ def no_pages_reason(app_map: dict) -> str:
     if visits and any("ERR_CERT" in (e.get("error") or "") for e in visits):
         return ("Discovery mapped no pages: the site's security certificate is not valid for its address (a problem on "
                 "the site's side), so the platform did not open it. Nothing was tested.")
+    if (app_map.get("skipped_links") or {}).get("robots_disallowed") and not visits:
+        # Release bar round 2, site 4 (JPetStore): robots.txt says "Disallow: /" for every crawler.
+        return ("Discovery mapped no pages: the site's robots.txt asks automated crawlers not to visit it, and the "
+                "platform respects that. Nothing was tested. If you own the site, allow the crawler in robots.txt or "
+                "turn off 'respect robots.txt' for this target.")
     if visits:
         return f"Discovery mapped no pages: the start page could not be loaded ({(visits[0].get('error') or '').splitlines()[0][:200]})."
     return "Discovery mapped no pages: check the start URL, the allowed domains and the excluded paths."

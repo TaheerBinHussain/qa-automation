@@ -347,6 +347,7 @@ class Crawler:
         self._start_retried = False
         self._timeout_scale = 1
         self.deadline = 0.0
+        self._phase_share = False
         self.time_budget_reached = False  # linked non-HTML resources (feeds, PDFs, JSON)
         self.element_counter = 0
         self.form_counter = 0
@@ -476,9 +477,15 @@ class Crawler:
         async with async_playwright() as pw:
             browser = await launch_browser(pw, self.cfg.browser)
             try:
+                full_deadline = self.deadline
                 for phase, phase_auth, budget in phases:
                     if self.cancelled():
                         break
+                    # With a test login, the public pages get at most half the time: release bar round 2
+                    # (practice.expandtesting.com) spent all of it on 190 public pages and never signed in.
+                    self.deadline = (min(full_deadline, time.monotonic() + (full_deadline - time.monotonic()) / 2)
+                                     if phase == "anonymous" and auth else full_deadline)
+                    self._phase_share = self.deadline < full_deadline
                     seeds: list[tuple[str, int, str | None]] = [(start, 0, None)]
                     # Sitemap URLs fill in after the link crawl: pages the site links to are sampled first.
                     self._sitemap_pending = [normalize_url(u) for u in self.sitemap_seeds]
@@ -641,6 +648,8 @@ class Crawler:
                 self.errors.append({"stage": "crawl", "error": "cancelled by user"})
                 return
             if time.monotonic() > self.deadline:
+                if self._phase_share:
+                    return  # the public pages' share is used up; the signed-in phase gets the rest
                 self.time_budget_reached = True
                 self.errors.append({"stage": "crawl", "error": f"time budget of {self.cfg.max_seconds}s reached"})
                 return
