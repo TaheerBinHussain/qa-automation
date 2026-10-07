@@ -473,8 +473,19 @@ async def perform_form_login(page: Page, auth: AuthConfig, timeout_ms: int = 200
                 "xpath=ancestor::*[(.//button or .//input[@type='submit' or @type='button'] or .//*[@role='button']) and "
                 ".//input[not(@type) or @type='text' or @type='email' or @type='tel']][1]")
         area = box if await box.count() else page
-        user = area.locator(user_sel).locator("visible=true")
-        await (user.first if await user.count() else page.locator(user_sel).first).fill(auth.username, timeout=timeout_ms)
+        # In order of the selector list (a field named "user" before any text box), visible and editable only: a
+        # page that shows the demo login in read-only boxes above the form (release bar round 2, site 2: CURA).
+        user = None
+        for where in (area, page):
+            for sel in [s.strip() for s in user_sel.split(",")] if not auth.username_selector else [user_sel]:
+                cand = where.locator(f"{sel}:not([readonly]):not([disabled])" if not auth.username_selector else sel)
+                cand = cand.locator("visible=true")
+                if await cand.count():
+                    user = cand.first
+                    break
+            if user is not None:
+                break
+        await (user or page.locator(user_sel).first).fill(auth.username, timeout=timeout_ms)
         await password.fill(auth.password, timeout=timeout_ms)
         if auth.submit_selector:
             await page.locator(auth.submit_selector).first.click(timeout=timeout_ms)

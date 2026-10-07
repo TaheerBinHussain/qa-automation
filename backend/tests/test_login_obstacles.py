@@ -208,3 +208,48 @@ def test_a_login_block_with_a_plain_button_and_no_form_works():
     with serve(app) as base:
         ok, msg = asyncio.run(main(base))
     assert ok, msg
+
+
+def test_read_only_demo_login_boxes_above_the_form_are_not_typed_into():
+    """Release bar round 2, site 2 (CURA): the page shows the demo login in read-only text boxes before the real fields;
+    the first text box was filled and the login timed out."""
+    import asyncio
+
+    from fastapi import FastAPI
+    from fastapi.responses import HTMLResponse
+    from playwright.async_api import async_playwright
+
+    from app.services.execution.browser import AuthConfig, perform_form_login
+    from tests.sites.harness import serve
+
+    app = FastAPI()
+
+    @app.get("/profile", response_class=HTMLResponse)
+    def login():
+        return """<html><body><form action="/login" method="get"><p>Demo account</p>
+        <input type="text" value="John Doe" readonly><input type="text" value="secret-demo" readonly>
+        <input type="text" id="txt-username" name="username"><input type="password" id="txt-password" name="password">
+        <button type="submit">Login</button></form></body></html>"""
+
+    @app.get("/login", response_class=HTMLResponse)
+    def do_login(username: str = "", password: str = ""):
+        ok = username == "John Doe" and password == "secret-demo"
+        return f"<html><body><script>location.href = '{'/home#appointment' if ok else '/profile'}';</script></body></html>"
+
+    @app.get("/home", response_class=HTMLResponse)
+    def home():
+        return "<html><body><h1>Make appointment</h1></body></html>"
+
+    async def main(base):
+        async with async_playwright() as pw:
+            b = await pw.chromium.launch()
+            p = await b.new_page()
+            r = await perform_form_login(p, AuthConfig(auth_type="form_login", username="John Doe", password="secret-demo",
+                                                       login_url=base + "/profile", success_url_contains="appointment"),
+                                         timeout_ms=8000)
+            await b.close()
+            return r
+
+    with serve(app) as base:
+        ok, msg = asyncio.run(main(base))
+    assert ok, msg

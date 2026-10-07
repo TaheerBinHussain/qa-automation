@@ -165,6 +165,7 @@ right content. A check that was already true before the action it should confirm
 | # | Site | Kind | Run | Confirmed causes (real / false) | Unchecked passes | Created on site | Validity | Bar |
 |---|---|---|---|---|---|---|---|---|
 | 1 | practicetestautomation.com | blog and practice pages with demo login | RUN-2026-000047 | 5 real / **9 false** | **25** | nothing | not valid, not scored (correct verdict; the login failure was the platform's) | **failed** |
+| 2 | katalon-demo-cura.herokuapp.com | healthcare booking demo with demo login | RUN-2026-000048 | 5 real / 0 false | **2** | nothing | not valid, not scored (correct verdict; the login failure was the platform's) | **failed** |
 
 ## Round 2 site notes
 
@@ -201,3 +202,22 @@ right content. A check that was already true before the action it should confirm
   - The login fills and submits the block that holds the password field: its form, or the nearest block with the
     username field and a button. A plain worded button is used when there's no submit button (test_login_obstacles).
 - **Created on the site:** nothing. Empty-form submits were stopped by the page's own validation (no request sent).
+
+### 2. katalon-demo-cura.herokuapp.com (RUN-2026-000048)
+- **Real (hand-checked):**
+  - icon-only links without names (menu toggle and close, social icons, back to top);
+  - a menu `<ul>` with a link as a direct child;
+  - grey copyright text at 4.48:1;
+  - missing nosniff and frame protection headers.
+- **False confirmed defects:** none.
+- **Passes that didn't check their titles:**
+  - "Verify email format validation" only checked a link's `mailto:` address;
+  - "Verify email link functionality" clicked the mail link and checked the same `href` it already had.
+  - Fixed: a test claiming behaviour or validation whose checks only look at things, or only at the element it used,
+    is retitled "…: shown (behaviour not checked)" (test_discovery_generic).
+- **Validity:** the demo login failed, so the run was "not valid" and not scored (correct). The failure was the
+  platform's: the page shows the demo login in two read-only text boxes above the form, and the platform typed into
+  the first one. Fixed: the login uses visible, editable fields only, and tries username-like fields (by name, id or
+  autocomplete) before any text box (test_login_obstacles). By hand, the login works.
+- **Created on the site:** nothing. The one data-sending step was an empty login submit. It was not repeated and not
+  counted ("not checked").

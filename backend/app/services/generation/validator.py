@@ -512,7 +512,8 @@ _CHECKED = re.compile(r"\b(checked|ticked|selected)\b", re.I)
 _EXPECTS_FAILURE = re.compile(r"\b(404|4\d\d|5\d\d|broken|fails? to load|not found|error (code|status|response))\b", re.I)
 # "no broken links", "without errors", "does not return 404": the step checks that there is NO failure.
 _NEGATED = re.compile(r"\b(no|not|without|never|none of the|free of|does not|doesn't|don't)\b(\s+\w+){0,3}", re.I)
-_BEHAVIOUR_CLAIM = re.compile(r"\b(functional|functionality|functions|works?|working|usable|can be used|operates)\b", re.I)
+_BEHAVIOUR_CLAIM = re.compile(r"\b(functional|functionality|functions|works?|working|usable|can be used|operates|"
+                              r"validat(?:ion|es|ed|e|ing))\b", re.I)
 _SMOKE_CLAIM = re.compile(r"\b(loads?|loaded|without errors?|console|no errors?|smoke)\b", re.I)
 _PRESENCE = re.compile(r"\b(presen(ce|t)|shown|displayed|visible|appears?|exists?)\b", re.I)
 _SUBMIT_WORD = re.compile(r"\b(submit|send|save|continue|sign up|register|subscribe|upload|confirm|place order|finish)\b", re.I)
@@ -566,10 +567,20 @@ def _check_claims(spec: dict, steps: list[dict], rep: ValidationReport) -> None:
             or a in ("upload_file",) for s, a in zip(steps, actions)):
         rep.review("The title claims a form submission, but no step submits a form")
         return
-    presence = {"assert_visible", "assert_title", "assert_http_ok", "assert_no_console_errors", "assert_text"}
+    presence = {"assert_visible", "assert_title", "assert_http_ok", "assert_no_console_errors", "assert_text",
+                "assert_attribute"}
     acts = any(a in ("click", "dblclick", "press", "fill", "type", "select_option", "check", "uncheck", "hover",
                      "upload_file") for a in actions)
-    if not acts and set(checks) <= presence and _BEHAVIOUR_CLAIM.search(claim):
+    # Checks on the very element that was used, of what it already showed (its own link address, its being shown),
+    # say nothing about what using it did (release bar round 2, site 2: "Verify email link functionality" clicked a
+    # mailto link and checked its href).
+    used = {json.dumps(s.get("locator"), sort_keys=True) for s, a in zip(steps, actions)
+            if a in ("click", "dblclick", "press") and s.get("locator")}
+    real = [(s, a) for s, a in zip(steps, actions) if str(a).startswith(("assert_", "audit_"))
+            and a not in ("assert_http_ok", "assert_no_console_errors")]
+    self_only = bool(used) and bool(real) and all(
+        a in ("assert_attribute", "assert_visible") and json.dumps(s.get("locator"), sort_keys=True) in used for s, a in real)
+    if (not acts or self_only) and set(checks) <= presence and _BEHAVIOUR_CLAIM.search(claim):
         # "Input field is visible and functional" that only looks at the field (release bar: TodoMVC).
         spec["title"] = f"{title.rstrip('. ')}: shown (behaviour not checked)"[:200]
         rep.issues.append("Retitled: the steps only check that things are shown; nothing is used, so behaviour is not checked")

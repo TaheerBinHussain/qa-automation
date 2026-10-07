@@ -264,6 +264,17 @@ def test_titles_must_match_what_the_steps_check():
     assert spec["title"].endswith("shown (behaviour not checked)")  # nothing was typed (release bar: TodoMVC)
     _, rep = run("Verify link navigation", [go, {"action": "click"}, {"action": "assert_url", "value": "Elemental Selenium"}])
     assert rep.needs_review
+    mail = {"strategy": "text", "value": "info@x.test"}  # release bar round 2, site 2 (CURA)
+    spec, _ = run("Verify email format validation", [go, {"action": "assert_attribute", "locator": mail,
+                                                          "value": "href=mailto:info@x.test"}])
+    assert spec["title"].endswith("shown (behaviour not checked)")
+    spec, _ = run("Verify email link functionality", [go, {"action": "click", "locator": mail},
+                                                      {"action": "assert_attribute", "locator": mail,
+                                                       "value": "href=mailto:info@x.test"}])
+    assert spec["title"].endswith("shown (behaviour not checked)")
+    spec, _ = run("Verify menu works", [go, {"action": "click", "locator": {"strategy": "css", "value": "#toggle"}},
+                                        {"action": "assert_visible", "locator": {"strategy": "text", "value": "Home"}}])
+    assert spec["title"] == "Verify menu works"  # a check of what the click revealed stays as it is
 
 
 def test_pages_served_with_404_that_the_app_shows_are_one_low_finding():
