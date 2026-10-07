@@ -115,3 +115,9 @@ def test_a_pass_whose_checks_were_true_before_the_action_is_not_checked():
     by = {r["test_id"]: r for r in results if r["is_final"]}
     assert by["WEAK"]["status"] == "PASSED" and by["WEAK"]["environment"]["verification"]["pass_checked"] is False
     assert by["STRONG"]["status"] == "PASSED" and "verification" not in by["STRONG"]["environment"]
+
+
+def test_a_run_whose_test_login_failed_is_not_valid():
+    """Release bar site 4 (OrangeHRM): the login failed, only the login page was tested, and the run was scored."""
+    m = dict(MAP, authentication={"status": "failed", "reason": "Login failed: Timeout 30000ms exceeded."})
+    assert any("signing in with the test account failed" in r for r in run_validity([_row(i) for i in range(6)], m))

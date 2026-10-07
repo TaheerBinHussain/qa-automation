@@ -484,7 +484,8 @@ async def perform_form_login(page: Page, auth: AuthConfig, timeout_ms: int = 200
         if auth.success_selector:
             await page.locator(auth.success_selector).first.wait_for(state="visible", timeout=timeout_ms)
         elif auth.success_url_contains:
-            await page.wait_for_url(f"**{auth.success_url_contains}**", timeout=timeout_ms)
+            # The address is enough: a heavy dashboard may never fire its "load" event (Release bar: OrangeHRM).
+            await page.wait_for_url(f"**{auth.success_url_contains}**", timeout=timeout_ms, wait_until="commit")
         else:
             # Heuristic: still showing a password field on the login URL => failed
             if await page.locator(pass_sel).count() and page.url.rstrip("/") == auth.login_url.rstrip("/"):

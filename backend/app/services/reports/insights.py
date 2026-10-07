@@ -200,6 +200,11 @@ def run_validity(rows: list[dict], app_map: dict | None) -> list[str]:
         reasons.append("discovery mapped no pages")
     elif len(pages) <= 1 and found >= 5:
         reasons.append(f"discovery mapped only {len(pages)} page of the {found} it found")
+    auth = app_map.get("authentication") or {}
+    if auth.get("status") == "failed":
+        # A test login was configured and did not work: the signed-in part of the site was never seen or tested.
+        why = (auth.get("reason") or "").splitlines()[0][:160]
+        reasons.append(f"signing in with the test account failed ({why})" if why else "signing in with the test account failed")
     ran = [r for r in rows if r.get("bucket") not in ("skipped", "blocked")]
     if any("[REDACTED" in (r.get("url") or "") for r in ran):
         reasons.append("the addresses in the results were redacted, so results cannot be tied to their pages")

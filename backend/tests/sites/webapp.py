@@ -62,6 +62,7 @@ def login(email: str = Form(""), password: str = Form("")):
     if email == USER and password == PASSWORD:
         r = RedirectResponse("/app", status_code=303)
         r.set_cookie("session", "valid-session", httponly=True)
+        r.set_cookie("welcome", "1")  # the first page after signing in loads very slowly (like OrangeHRM's dashboard)
         return r
     return RedirectResponse("/login?error=1", status_code=303)
 
@@ -75,7 +76,20 @@ def logout():
 
 @app.get("/app", response_class=HTMLResponse)
 def dashboard(request: Request):
-    return guard(request) or P(request, "Dashboard", "<p>3 open tasks, 1 overdue.</p>")
+    slow = '<img src="/welcome-banner.png" alt="Welcome" width="10" height="10">' if request.cookies.get("welcome") else ""
+    resp = guard(request) or P(request, "Dashboard", "<p>3 open tasks, 1 overdue.</p>" + slow)
+    resp.delete_cookie("welcome")
+    return resp
+
+
+@app.get("/welcome-banner.png")
+async def welcome_banner():
+    import asyncio
+
+    await asyncio.sleep(35)  # the page's "load" event comes after any login timeout: success is the address
+    from fastapi.responses import Response
+
+    return Response(b"", media_type="image/png")
 
 
 @app.get("/app/projects", response_class=HTMLResponse)
