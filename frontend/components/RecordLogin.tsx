@@ -127,7 +127,7 @@ export function RecordLogin({ projectId, envs, onSaved, onClose }: { projectId: 
           your steps. If that fails too, it asks you to record again. No AI is used for signing in.</p>
         <div className="grid gap-3 sm:grid-cols-2">
           <Field label="Environment"><Select value={envId} onChange={(e) => setEnvId(e.target.value)}>{envs.map((e) => <option key={e.id} value={e.id}>{e.name}</option>)}</Select></Field>
-          <Field label="Start page (optional)" hint="Leave empty to start at the target address; or give the login page."><Input value={startUrl} onChange={(e) => setStartUrl(e.target.value)} placeholder="https://…/login" /></Field>
+          <Field label="Start page (optional)" hint="A web address only. Leave empty to start at the target address. You type the login in the browser window, not here."><Input value={startUrl} onChange={(e) => setStartUrl(e.target.value)} placeholder="https://…/login" /></Field>
         </div>
         <ErrorBox error={error} />
         <div className="flex justify-end gap-2"><Button variant="ghost" onClick={onClose}>Cancel</Button><Button variant="primary" busy={busy} onClick={start}>Open browser</Button></div>

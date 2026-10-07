@@ -61,7 +61,10 @@ async def start_recording(project_id: str, body: RecordingIn, p: Principal = Dep
                   allow_private=settings.allow_private_network_targets,
                   allow_static_assets=bool((project.settings or {}).get("auto_allow_asset_hosts", True)),
                   allow_site_family=bool((project.settings or {}).get("auto_allow_site_hosts", True)))
-    start = body.start_url or target.url
+    start = (body.start_url or "").strip() or target.url
+    if not start.lower().startswith(("http://", "https://")):
+        raise HTTPException(422, "The start page must be a web address (https://…) or left empty. Type the user name "
+                                 "and password in the browser window after it opens, not here.")
     if not scope.is_url_allowed(start):
         raise HTTPException(422, "The start address must be inside the project's allowed domains")
     try:
