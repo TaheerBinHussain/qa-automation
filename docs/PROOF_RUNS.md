@@ -14,6 +14,7 @@ call), rule-based functional checks and the safety changes.
 | 3 | rahulshettyacademy.com (loginpagePractise) | RUN-2026-000054 | 28 / **2** | — (unseen) | **1** | nothing | n/a: signing in creates no session (the shop is public); the recorded login replays fine | $0.008 |
 | 4 | qa-practice.razvanvancea.ro | RUN-2026-000055 | 25 / **2** | — (unseen) | **28** | nothing | **not proven**: the site keeps the sign-in only in the open page; the shop behind it was not reached | $0.007 |
 | 5 | GlobalSQA XYZ Bank (and globalsqa.com) | RUN-2026-000056 | 17 / **8** | — (unseen) | 0 | nothing | **not proven**: signed-in pages reached but judged public, so their tests ran signed out | $0.004 |
+| 6 (extra) | Toolshop (with-bugs), demo account | RUN-2026-000057 | 23 / 0 | 4 of 5 | 0 | contact messages, cart items (allowed) | **yes**: checked before the run, no renewal needed | $0.019 |
 
 ## 1. saucedemo `problem_user` (RUN-2026-000052)
 - **Login:** recorded once. It held for the whole run. The site ends sessions after 10 minutes; the platform noticed
@@ -174,3 +175,47 @@ call), rule-based functional checks and the safety changes.
   "Search" appear after searching (weak, but it checks what its title says).
 - **Skipped by safe mode, as designed:** adding a customer (it would create data) and a script-injection probe.
 - **Created on the site:** nothing.
+
+## 6. Toolshop again (RUN-2026-000057, the one extra run allowed)
+- **Login:** I recorded it myself with the published demo account (`customer@practicesoftwaretesting.com`), through
+  Record login's own interface (start the browser, click and type, save). Clean steps: type, type, Login. It was checked
+  before the run, held for the whole run, and needed no renewal.
+- **Signed-in testing: proven, but thin.**
+  - Discovery reached the account page only, not its sub-pages (profile, invoices, favourites).
+  - Three tests ran signed in on it: one passed, and two found the real broken image (`broken.png`, 404, confirmed
+    independently).
+- **Known functional defects found:** 4 of 5.
+  - #2, sort reversed: on the start page and both category pages;
+  - #29, Home goes to the contact page;
+  - #43, an error after a successful add to cart;
+  - **#27, the price filter does nothing**, now found after the slider fix: "The price range was set to at most 12, but
+    items costing more are still listed: 'Combination Pliers' (14.15) and 4 more". Checked by hand: with the highest
+    price lowered to 40, an item at $48.41 is still listed.
+- **Still missed:** #3, the "Chainsaw" category leading nowhere.
+- **False confirmed defects:** none. All other causes are the same as run 1 and were checked by hand there.
+- **Guided exploration:** 9 goals, 67 AI decisions (7 refused), 8 tests kept after two replays.
+  - Four errors the site showed were listed for review instead of being written down as expected results: "Oeps,
+    something went wrong" (twice), and "Subject is required" after a subject was chosen (twice).
+  - But the explored tests made in run 1, before that fix, were kept and ran again. One of them (TC-0103) still
+    expects "Subject is required", so that test treats a site bug as correct. Tests made before a fix keep the old
+    behaviour until they are regenerated.
+- **Created on the site:** contact messages and cart items (allowed on this test site). No purchase.
+
+## Totals (six runs on five sites)
+
+| Measure | Result |
+|---|---|
+| Confirmed causes, all checked by hand | 136: **122 real, 14 false (10.3%)** |
+| False causes by site | saucedemo 2, Toolshop 0 + 0, Rahul Shetty 2, QA Practice 2, XYZ Bank 8 |
+| Passes that didn't check their title | **29 of 541 (5.4%)**: 28 on QA Practice (one bug), 1 on Rahul Shetty |
+| Created on a production site | nothing |
+| Created on the two test sites (allowed) | Toolshop contact messages and cart items |
+| Recorded login held for the whole run | saucedemo yes (renewed once), Toolshop extra run yes |
+| Signed-in testing | **proven:** saucedemo, Toolshop (thin). **Not proven:** QA Practice, XYZ Bank. **n/a:** Rahul Shetty (its shop is public) |
+| Runs scored that should not have been | 0 (Toolshop run 1 was correctly "not valid") |
+| Known functional defects found | saucedemo 3 of 6 (one partly), Toolshop 4 of 5 (after fixes; 3 of 5 before) |
+| Behavioural tests reaching a real verdict | **350 of 402 (87%)**; round 2 was 59% |
+| AI cost (gpt-4o-mini) | $0.055 in total; $0.004–0.019 per run |
+
+Every false cause and unchecked pass came from a platform bug that was then fixed generally, with a fixture check,
+before the next run.
