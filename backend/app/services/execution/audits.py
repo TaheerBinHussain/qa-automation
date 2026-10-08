@@ -346,6 +346,12 @@ _TEL = re.compile(r"^tel:\+?[\d\s().-]{6,20}$")
 _MAIL = re.compile(r"^mailto:[^@\s]+@[^@\s]+\.[^@\s]+")
 
 
+def _section_fragment(frag: str) -> bool:
+    """Whether "#frag" names a section of the page. "#print?share=print&nb=1" is a script's command (a share button), not
+    a section id (proof run 5)."""
+    return not re.search(r"[?=&/]", frag)
+
+
 async def audit_links(page: Page, scope: Scope, limit: str | None) -> AuditResult:
     """Checks every link: in-scope URLs must respond < 400; tel:/mailto: must be well-formed; #anchors must exist.
 
@@ -367,7 +373,7 @@ async def audit_links(page: Page, scope: Scope, limit: str | None) -> AuditResul
             frag = raw[1:]
             if frag.startswith(("/", "!/")):
                 continue  # a single-page app's client-side route, not an in-page anchor
-            if frag and frag not in anchors:
+            if frag and frag not in anchors and _section_fragment(frag):
                 missing_anchor.append({"href": raw, "text": l["text"]})
             continue
         if href.startswith("tel:"):
@@ -375,7 +381,9 @@ async def audit_links(page: Page, scope: Scope, limit: str | None) -> AuditResul
                 malformed.append({"href": href, "text": l["text"], "problem": "invalid phone number format"})
             continue
         if href.startswith("mailto:"):
-            if not _MAIL.match(href):
+            if not _MAIL.match(href) and not re.match(r"mailto:\?(subject|body)=", href, re.I):
+                # "mailto:?subject=…&body=…" (share by email) has no address on purpose: the visitor picks one
+                # (RFC 6068; proof run 5).
                 malformed.append({"href": href, "text": l["text"], "problem": "invalid email address"})
             continue
         if href.startswith("javascript:") or not href.startswith(("http://", "https://")):
@@ -383,7 +391,7 @@ async def audit_links(page: Page, scope: Scope, limit: str | None) -> AuditResul
         target = href.split("#")[0]
         if target == base:
             frag = urlparse(href).fragment
-            if frag and frag not in anchors:
+            if frag and frag not in anchors and _section_fragment(frag):
                 missing_anchor.append({"href": href, "text": l["text"]})
             continue
         if not scope.is_url_allowed(target):

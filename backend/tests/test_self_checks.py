@@ -470,3 +470,57 @@ def test_a_site_with_one_title_for_every_address_has_no_not_found_fingerprint():
         c = Crawler(DiscoveryConfig(start_url=base + "/", allowed_domains=["127.0.0.1"], respect_robots=False))
         probe = c._probe_missing_page()
     assert probe["status"] == 200 and probe["soft"] is False and "same title" in probe["unusable"]
+
+
+def test_share_links_are_not_broken_and_a_page_that_renders_empty_signed_out_needs_the_login():
+    """Proof run 5 (globalsqa.com, XYZ Bank): "mailto:?subject=…" and "#print?share=print" share links were reported broken;
+    the bank's account page renders empty signed out (no redirect, no login form) and was taken to be public."""
+    import asyncio
+
+    from fastapi import FastAPI
+    from fastapi.responses import HTMLResponse
+    from playwright.async_api import async_playwright
+
+    from app.services.discovery.crawler import Crawler, DiscoveryConfig
+    from app.services.execution.audits import audit_links
+    from app.services.scope import Scope
+    from tests.sites.harness import serve
+
+    app = FastAPI(docs_url=None)
+
+    @app.get("/post", response_class=HTMLResponse)
+    def post():
+        return """<html><body><h1>Post</h1><a href="mailto:?subject=Shared%20post&body=https%3A%2F%2Fx">Email</a>
+          <a href="#print?share=print&nb=1">Print</a><a href="#nothere">Jump</a></body></html>"""
+
+    @app.get("/bank", response_class=HTMLResponse)
+    def bank():  # the same page for everyone: what it shows depends on the sign-in kept in the page
+        return """<html><body><div id="v"></div><script>
+          const who = sessionStorage.who || '';
+          v.innerHTML = 'Home XYZ Bank ' + (who ? 'Logout Welcome ' + who + ' !! Account Number : 1004 , Balance : 0 , Currency : Dollar Transactions Deposit Withdrawl' : '');
+          </script></body></html>"""
+
+    async def links(base):
+        async with async_playwright() as pw:
+            b = await pw.chromium.launch()
+            p = await b.new_page()
+            await p.goto(base + "/post")
+            r = await audit_links(p, Scope(["127.0.0.1"], allow_private=True), None)
+            await b.close()
+            return r
+
+    with serve(app) as base:
+        ok, msg, details = asyncio.run(links(base))
+        c = Crawler(DiscoveryConfig(start_url=base + "/bank", allowed_domains=["127.0.0.1"], respect_robots=False))
+        page = {"route": "/bank", "url": base + "/bank", "discovered_in": "authenticated", "headings": [],
+                "visible_text": "Home XYZ Bank Logout Welcome Harry Potter !! Account Number : 1004 , Balance : 0 , "
+                                "Currency : Dollar Transactions Deposit Withdrawl"}
+
+        async def protect():
+            async with async_playwright() as pw:
+                b = await pw.chromium.launch()
+                await c._verify_protection(b, [page])
+                await b.close()
+        asyncio.run(protect())
+    assert not ok and "#nothere" in msg and "mailto" not in msg and "#print" not in msg, msg
+    assert page["requires_auth"] is True, page.get("auth_check")

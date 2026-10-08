@@ -40,6 +40,10 @@ If you see "Plan limit reached: 5 active projects", archive a project you no lon
 - **Allow login attempts on production**, **Allow security probes (e.g. script injection) on production**,
   **Allow tests that create data on production**: off by default. Loosening them needs an admin.
 - **Allow completing purchases or payments (never on production)**: only for a test site with test payment details.
+- **Allow form submits with invalid or empty data to reach production**: off by default. Off, forms are still tested
+  with empty or invalid values, but anything they try to send is stopped in the browser: only the browser's own
+  validation is checked, and nothing reaches the live server. A result that needed the server's answer is "skipped"
+  with that reason.
 - Click **Save** on this card.
 
 ### Coverage
@@ -67,18 +71,36 @@ If you see "Plan limit reached: 5 active projects", archive a project you no lon
    **I confirm I am authorized to test this application**, and click **Confirm authorization**.
    No discovery or run can start without this. The report shows who confirmed it and when.
 
-## 4. Enter test login details (sites with a login)
+## 4. Sign in once: Record login (sites with a login)
 
-1. In **Setup & scope**, card **Credentials**, click **Add credential**.
-2. **Name**: e.g. "standard_user". **Type**: **Login form (username + password)**.
-3. **Username**, **Password**, **Login page URL** (the page with the login form). Optional: **Success URL contains**
-   (e.g. `/inventory` – a part of the address you reach after signing in).
-4. **Use for environment**: pick the default environment. Click **Save**.
-5. Click **Test login** on the credential: "Credential works — session established" means it can sign in. If it says
-   the login needs a one-time code, single sign-on, a CAPTCHA or an emailed link, the platform will not try to get past
-   it; use a saved session instead (Type **Playwright storage state (JSON)**, optionally with a **Check page**).
+Use **Record login** for any site with a login. You sign in once, in a browser shown in the dashboard; the platform
+keeps that session and the steps you took, and uses no AI for signing in.
 
-Passwords are encrypted, never shown again, never logged and never sent to the AI.
+1. Confirm the authorisation first (section 3); recording needs it.
+2. In **Setup & scope**, card **Credentials**, click **Record login**.
+3. **Start page** (optional): leave it empty to start at the target address, or give the login page's address. Only a
+   web address goes here, never the user name or password. Click **Open browser**.
+4. A picture of the site appears. Click a field in it, then type, or paste with Ctrl+V. The box under the picture
+   ("Type or paste text, then Send") types longer values into the field you last clicked. A dropdown you click shows
+   its options on top of the picture. **← Back** goes back a page.
+5. Sign in exactly as a user would, with an existing account. Don't register or reset a password in the recording;
+   such a recording is refused, because it would be repeated every time the session is renewed.
+6. When you see a page only signed-in users see, click **I am signed in: save login**.
+
+What happens next:
+- Only the attempt that signed you in is kept. Earlier tries and detours are dropped. Typed passwords are encrypted
+  and never shown, logged or sent to the AI.
+- **Before every run** the session is checked. If it has expired, your recorded steps are repeated to sign in again.
+- **During a run** it is checked again every two minutes, and at once when a signed-in test lands on a login page.
+- If repeating the steps fails too (the password changed, the account was removed), the run is **"Run not valid"**,
+  it gets no score, and this card says **Record the login again**. Click **Record again**.
+- Some sites keep the sign-in only in the open page (it's gone when a page is opened directly). The platform notices
+  this: discovery and each signed-in test then sign in inside their own page.
+- **Test login** on the credential runs the same check at any time.
+
+Other login types (**Add credential**) remain for special cases: HTTP Basic, an API token header, session cookies, a
+saved Playwright session, or a login form filled in by the platform (it finds the fields itself, a fallback only).
+Logins that need a one-time code, a CAPTCHA or an emailed link are never worked around.
 
 ## 5. Run discovery
 
@@ -93,6 +115,29 @@ Passwords are encrypted, never shown again, never logged and never sent to the A
 2. Leave **Include rule-based baseline coverage** ticked. **Target number of AI tests** and **Focus (optional)** guide the
    AI part. Click **Generate**.
 3. New tests appear as drafts. Tests the platform could not ground in what discovery saw are flagged for review.
+
+What generation makes:
+- **Rule-based tests** (no AI): page checks and audits, plus functional checks that hold on any site. Each of these
+  does its own action and judges the result:
+  - sorting really orders the list as chosen;
+  - narrowing a price range hides dearer items;
+  - each "Add to cart" button visibly adds the item, without an error message;
+  - the cart's lines add up to its subtotal;
+  - what is typed into each field stays in that field;
+  - searching for an item shown on the site finds it;
+  - "Home" links lead to the start page;
+  - different items don't all show the same picture;
+  - pages don't stay loading;
+  - a sent form gets an answer.
+
+  A check that can't judge (too few items, say) is "not checked", never a pass.
+- **Explored tests** (AI-guided): for each goal ("search for an item shown on the site", "add a product to the cart
+  and open the cart", one per uploaded requirement…), the AI picks one element from those actually on the page at
+  each step. The platform performs the step and writes the test from what it observed. A test is kept only if it
+  then passes twice in fresh browsers. An error message seen on the way is never written down as expected; it's
+  listed in the generation notes for you to review.
+- The older mode, where the AI writes whole tests in one go, can be chosen through the API (project setting
+  `functional_tests: "ai_written"`; the default is `"explore"`). It has no dashboard control.
 
 ## 7. Review and approve tests
 

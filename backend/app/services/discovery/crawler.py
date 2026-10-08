@@ -315,6 +315,9 @@ def derive_journeys(pages: list[dict]) -> list[dict]:
     return journeys
 
 
+_LOGOUT_WORDS = re.compile(r"\b(log\s?out|sign\s?out|logoff|abmelden|d[ée]connexion|cerrar sesi[oó]n)\b", re.I)
+
+
 class Crawler:
     def __init__(self, config: DiscoveryConfig, *, progress: ProgressCb | None = None, cancelled: CancelCb | None = None,
                  screenshot_sink: ScreenshotSink | None = None) -> None:
@@ -670,8 +673,16 @@ class Crawler:
                                 "() => Array.from(document.querySelectorAll('h1,h2,h3')).filter(e => e.offsetParent)"
                                 ".map(e => e.innerText)")}
                             other_page = bool(heads) and not (heads & shown)
+                            # Signed in it offers to sign out, signed out it does not; or most of what it shows signed
+                            # in is missing signed out (proof run 5: XYZ Bank's account page renders empty, no redirect).
+                            text_out = (await page.locator("body").inner_text(timeout=3000)).lower()
+                            text_in = (p.get("visible_text") or "").lower()
+                            logout_gone = bool(_LOGOUT_WORDS.search(text_in)) and not _LOGOUT_WORDS.search(text_out)
+                            words_in = set(re.findall(r"\w{3,}", text_in))
+                            kept = len(words_in & set(re.findall(r"\w{3,}", text_out))) / max(1, len(words_in))
+                            mostly_missing = len(words_in) >= 8 and kept < 0.5
                             p["requires_auth"] = bool(moved or (login_shown and not had_login) or fails_signed_out
-                                                      or other_page)
+                                                      or other_page or logout_gone or mostly_missing)
                             p["auth_check"] = {**p.get("auth_check", {}), "method": "anonymous_browser",
                                                "redirect": route_of(page.url) if moved else "", "login_shown": login_shown}
                         except Exception:

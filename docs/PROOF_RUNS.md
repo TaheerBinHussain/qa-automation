@@ -12,7 +12,8 @@ call), rule-based functional checks and the safety changes.
 | 1 | saucedemo `problem_user` | RUN-2026-000052 | 9 / **2** | 3 of 6 (1 partly) | 0 | nothing (no server) | yes (renewed once by replay) | $0.004 |
 | 2 | Toolshop (with-bugs) | RUN-2026-000053 | 20 / 0 | 3 of 5 | 0 | contact messages and cart items (allowed on this test site) | **no**: the recorded account no longer existed; run "not valid", not scored (correct) | $0.013 |
 | 3 | rahulshettyacademy.com (loginpagePractise) | RUN-2026-000054 | 28 / **2** | — (unseen) | **1** | nothing | n/a: signing in creates no session (the shop is public); the recorded login replays fine | $0.008 |
-| 4 | qa-practice.razvanvancea.ro | RUN-2026-000055 | see notes / **2** | — (unseen) | **28** | nothing | **not proven**: the site keeps the sign-in only in the open page; the shop behind it was not reached | $0.007 |
+| 4 | qa-practice.razvanvancea.ro | RUN-2026-000055 | 25 / **2** | — (unseen) | **28** | nothing | **not proven**: the site keeps the sign-in only in the open page; the shop behind it was not reached | $0.007 |
+| 5 | GlobalSQA XYZ Bank (and globalsqa.com) | RUN-2026-000056 | 17 / **8** | — (unseen) | 0 | nothing | **not proven**: signed-in pages reached but judged public, so their tests ran signed out | $0.004 |
 
 ## 1. saucedemo `problem_user` (RUN-2026-000052)
 - **Login:** recorded once. It held for the whole run. The site ends sessions after 10 minutes; the platform noticed
@@ -138,5 +139,38 @@ call), rule-based functional checks and the safety changes.
 - **Guided exploration:** 10 goals, 54 AI decisions (20 refused), 10 tests kept after two replays.
 - **Skipped by safe mode, as designed:** login attempts, the password-recovery form, and a form that would create data.
 - **Created on the site:** nothing.
-- **Hand-check:** the site started refusing connections from this machine after the run (throttling). The
-  accessibility, header and link findings are checked by hand later, below.
+- **Real (hand-checked once the site stopped throttling this machine):**
+  - no frame protection (it does send nosniff, which was correctly not reported);
+  - a nameless button and ten nameless links;
+  - no meta description, no `lang` and no `<h1>` on the pages listed;
+  - no visible keyboard focus;
+  - unlabelled dropdowns;
+  - an image without alt text;
+  - in-page links such as `#hover-me` with no target;
+  - page weight 3.8 MB on the product list (measured).
+  - The low-contrast findings are axe measurements, not re-measured by hand.
+
+## 5. GlobalSQA XYZ Bank (RUN-2026-000056, unseen, production safe mode)
+- **Built before this run** (from site 4): sign-ins kept only in the open page are supported. Discovery signed in
+  inside its page by the recorded steps (choose "Harry Potter", Login) and reached the account and transactions pages.
+- **But signed-in testing is not proven.** Signed out, this app shows the same account page with the details empty: no
+  redirect, no login form, the same (absent) headings. The protection check judged both pages public, so their tests
+  ran signed out. Fixed afterwards, generally: a page that offers to sign out when signed in but not when signed out,
+  or loses most of what it shows, needs the login (test_self_checks).
+- **Discovery** also covered globalsqa.com itself (same host), so most findings are on its blog pages.
+- **Real (hand-checked):**
+  - missing nosniff and frame protection headers;
+  - unknown addresses redirect to a normal page instead of answering 404;
+  - on the bank: no `lang`, no viewport tag, no meta description, no `<h1>`, and an unlabelled customer dropdown;
+  - on globalsqa.com: zoom disabled (`maximum-scale=1`), a nameless button, nameless links, images without alt text;
+  - measured, not re-measured by hand: low contrast, links told apart only by colour, no visible keyboard focus.
+- **False (platform bugs, fixed generally):** 8 "broken links", all share buttons:
+  - four `#print?share=print&nb=1` links, handled by script, taken for missing sections;
+  - four `mailto:?subject=…&body=…` links, where an address-less mail link is valid (RFC 6068).
+  - Fixed: a fragment with `?`, `=`, `&` or `/` is not a section, and share mail links are valid (test_self_checks).
+- **Guided exploration:** 10 goals, but only 12 AI decisions. Six goals ended with nothing observable, because the
+  bank's controls mostly change nothing visible until a customer is chosen. Four tests were kept, two of them searches
+  on globalsqa.com. One of those checks the results ("Search results for: pinterest"); the other only that "Home" and
+  "Search" appear after searching (weak, but it checks what its title says).
+- **Skipped by safe mode, as designed:** adding a customer (it would create data) and a script-injection probe.
+- **Created on the site:** nothing.
