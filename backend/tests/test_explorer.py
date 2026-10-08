@@ -176,3 +176,24 @@ def test_generation_uses_guided_exploration_by_default(monkeypatch):
                 gens = db.scalars(select(AIGeneration).where(AIGeneration.job_id == job.id,
                                                              AIGeneration.purpose == "explore_step")).all()
                 assert gens and all(g.prompt_version == "ex-1.0" and g.model == "fake-model" for g in gens)
+
+
+def test_an_error_seen_while_exploring_is_never_an_expected_result():
+    """Proof run 2 (Toolshop): explored tests expected "Oeps, something went wrong" after Add to cart and "Subject is
+    required" after choosing a subject; steps after the last check (5 more Add to cart clicks) proved nothing."""
+    from app.services.generation.explorer import Explorer, Goal
+    from app.services.scope import Scope
+
+    ex = Explorer(None, base_url="https://x.test", scope=Scope(["x.test"]), org_id="o", project_id="p", job_id=None)
+    ex._seen_problems = []
+    after = {"url": "https://x.test/p/1", "alerts": ["Oeps, something went wrong."], "lines": ["Oeps, something went wrong.",
+                                                                                              "Cart (1)"]}
+    checks = ex._checks("https://x.test/p/1", set(), set(), after, {"action": "click"}, {"name": "Add to cart"})
+    assert [c["value"] for c in checks] == ["Cart (1)"] and ex._seen_problems == ["Oeps, something went wrong."]
+    steps = [{"action": "goto", "value": "/p/1"}, {"action": "click", "description": "Click 'Add to cart'"},
+             {"action": "assert_text", "value": "Cart (1)", "description": "x"}, {"action": "click", "description": "Click 'Add to cart'"}]
+    spec = ex._spec(Goal("G", "add", "/p/1", kind="cart"), steps)
+    assert spec["steps"][-1]["action"] == "assert_text" and spec["title"].startswith("Add to cart")
+    spec = ex._spec(Goal("G", "add", "/p/1", kind="cart"), [steps[0], {"action": "click", "description": "Click 'Details'"},
+                                                          steps[2]])
+    assert spec["title"].startswith("Interaction")  # the title names only what the steps did

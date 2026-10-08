@@ -382,8 +382,8 @@ AXE_RULES: dict[str, tuple[str, str, str]] = {
                               "Screen readers may announce the control's state or target incorrectly (WCAG 4.1.2).",
                               "Correct the ARIA attribute value on `{sample}` (e.g. aria-controls must name an existing id; "
                               "aria-expanded must be \"true\" or \"false\")."),
-    "list": ("Navigation list structure is invalid",
-             "Screen readers announce the menu's items and their count incorrectly (WCAG 1.3.1).",
+    "list": ("A list's structure is invalid",
+             "Screen readers announce the list's items and their count incorrectly (WCAG 1.3.1).",
              "Wrap the list items of `{sample}` in a <ul> or <ol>, with no other elements directly inside the list."),
     "listitem": ("List items outside a list",
                  "Screen readers announce the menu's items and their count incorrectly (WCAG 1.3.1).",

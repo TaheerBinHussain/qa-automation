@@ -37,6 +37,10 @@ _LOGOUT = re.compile(r"\b(log\s?out|sign\s?out|logoff|abmelden|d[ée]connexion|c
 _FORBIDDEN = re.compile(r"\b(pay|place (the )?order|complete (the )?(order|purchase)|confirm (order|purchase|payment)|"
                         r"buy now|checkout now|finish|delete (my )?account|close (my )?account|remove account|"
                         r"unsubscribe|change password|reset password|delete all|empty (the )?cart)\b", re.I)
+# Text that reports a problem: seen while exploring it is never written down as the expected result (a test would then
+# treat the bug as correct, proof run 2: "Oeps, something went wrong" after Add to cart); it is reported for review.
+_PROBLEM = re.compile(r"\b(error|wrong|failed|failure|invalid|not valid|required|could not|couldn't|try again|oops|oeps|"
+                      r"denied|forbidden|not found|unavailable)\b", re.I)
 _VOLATILE = re.compile(r"\d{1,2}:\d{2}|\b\d{5,}\b|\b(19|20)\d{2}-\d{2}-\d{2}\b|\b(ago|today|yesterday|seconds?|minutes?)\b",
                        re.I)
 _STOPWORDS = {"home", "about", "contact", "login", "logout", "sign", "menu", "search", "cart", "account", "more", "next",
@@ -286,6 +290,7 @@ class Explorer:
         self._call = call  # tests inject a scripted model here
         self.out = ExploreOutcome()
         self._stop = ""
+        self._seen_problems: list[str] = []
 
     async def _decide(self, goal: Goal, snap: dict, history: list[str]) -> dict:
         context = {"goal": goal.text, "page": {"address": _path(snap["url"]), "title": snap["title"][:120],
@@ -337,6 +342,8 @@ class Explorer:
             await self._settle(page)
             steps: list[dict] = [{"action": "goto", "value": goal.route, "description": f"Open {goal.route}"}]
             history: list[str] = []
+            uses: dict[tuple[str, str], int] = {}
+            self._seen_problems = []
             observed_any = False
             invalid = 0
             for _ in range(self.max_steps):
@@ -353,6 +360,11 @@ class Explorer:
                     break
                 els = {e["i"]: e for e in snap["elements"]}
                 why = _refusal(choice, els, self.allow_purchases)
+                if not why and choice.get("action") in ("click", "press_enter"):
+                    used = (choice["action"], (els[choice["element"]].get("name") or "") + "|" + els[choice["element"]]["role"])
+                    if uses.get(used, 0) >= 2:
+                        why = f"'{used[1].split('|')[0]}' was already used twice; try something else or say done"
+                    uses[used] = uses.get(used, 0) + 1
                 if why:
                     self.out.stats["refused"] += 1
                     invalid += 1
@@ -407,6 +419,10 @@ class Explorer:
                 history.append(f"{choice['action']} [{e['i']}] '{e.get('name') or e['role']}'"
                                + (f" = '{choice['value']}'" if choice.get("value") else "") + " -> "
                                + ("; ".join(seen) if seen else "nothing visible changed"))
+            if self._seen_problems:
+                # For a person to judge: an error on the way is a possible defect, never an expected result.
+                self.out.notes.append(f"Exploration ('{goal.text[:70]}') saw the page report a problem: "
+                                      f"'{self._seen_problems[0][:100]}' — not used as an expected result; please review")
             if not observed_any:
                 self.out.discard("nothing observable to check")
                 return None
@@ -428,11 +444,18 @@ class Explorer:
                      and ln.strip().lower() != typed]
         if choice["action"] == "fill":
             return out  # typing changes the field itself; the next action shows what it did
+        problems = list(dict.fromkeys(t for t in new_alerts + new_lines if _PROBLEM.search(t)))
+        self._seen_problems += [t[:120] for t in problems[:2]]
+        new_alerts = [t for t in new_alerts if t not in problems]
+        new_lines = [t for t in new_lines if t not in problems]
         for text in (new_alerts[:1] or new_lines[:2]):
             out.append({"action": "assert_text", "value": text[:80], "description": f"'{text[:60]}' is shown"})
         return out[:3]
 
     def _spec(self, goal: Goal, steps: list[dict]) -> dict:
+        # A test ends at its last check: steps after it prove nothing (and could send data for nothing).
+        last = max(i for i, s in enumerate(steps) if s["action"].startswith("assert_"))
+        steps = steps[:last + 1]
         checks = [s for s in steps if s["action"].startswith("assert_")]
         shown = [c["value"] for c in checks if c["action"] == "assert_text"][:2]
         url = next((c["value"] for c in checks if c["action"] == "assert_url"), "")
@@ -440,6 +463,10 @@ class Explorer:
                                                                               if len(checks) > 1 else "")
         label = {"search": "Search", "cart": "Add to cart", "detail": "Item details", "signed_in": "Signed-in page",
                  "requirement": "Requirement"}.get(goal.kind.split(":")[0], "Interaction")
+        if label == "Add to cart" and not any(_BUY.search(str(s.get("description") or "")) for s in steps):
+            label = "Interaction"  # the title names only what the steps did
+        if label == "Search" and not any(s["action"] in ("fill", "press") for s in steps):
+            label = "Interaction"
         return {
             "title": f"{label} on {goal.route}: {outcome}"[:200],
             "test_condition": "Verify observed behaviour (guided exploration)",

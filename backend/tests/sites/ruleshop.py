@@ -29,7 +29,8 @@ def make(buggy: bool) -> FastAPI:
           <label>Sort <select id="sort"><option value="">Featured</option><option value="az">Name (A to Z)</option>
             <option value="za">Name (Z to A)</option><option value="lohi">Price (low to high)</option>
             <option value="hilo">Price (high to low)</option></select></label>
-          <label>Max price <input type="range" id="maxprice" min="0" max="25" value="25" step="1"></label>
+          <span>Max price</span> <span id="maxprice" role="slider" tabindex="0" aria-label="Max price" aria-valuemin="0"
+            aria-valuemax="25" aria-valuenow="25" style="display:inline-block;width:20px;height:20px;background:#888"></span>
           <div id="list">{cards}</div>
           <script>
             const list = document.getElementById('list');
@@ -40,8 +41,11 @@ def make(buggy: bool) -> FastAPI:
               cards.sort((x, y) => key(x) < key(y) ? -1 : key(x) > key(y) ? 1 : 0);
               if (v === 'za' || v === 'hilo') cards.reverse();
               cards.forEach((c) => list.appendChild(c)); }};
-            document.getElementById('maxprice').oninput = (e) => {{ if (BUGGY) return;
-              Array.from(list.children).forEach((c) => c.style.display = +c.dataset.price <= +e.target.value ? '' : 'none'); }};
+            const slider = document.getElementById('maxprice');  // an ARIA slider, like Toolshop's price range
+            slider.onkeydown = (e) => {{ if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+              const v = Math.max(0, Math.min(25, +slider.getAttribute('aria-valuenow') + (e.key === 'ArrowLeft' ? -1 : 1)));
+              slider.setAttribute('aria-valuenow', v); if (BUGGY) return;
+              Array.from(list.children).forEach((c) => c.style.display = +c.dataset.price <= v ? '' : 'none'); }};
             document.querySelectorAll('.add').forEach((btn) => btn.onclick = () => {{
               const i = +btn.dataset.i;
               if (BUGGY && i === 1) return;  // this item cannot be added

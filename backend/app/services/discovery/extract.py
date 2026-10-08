@@ -145,7 +145,7 @@ EXTRACT_JS = r"""
     return '/' + segs.join('/');
   };
 
-  const selectors = 'a[href], button, input:not([type=hidden]), select, textarea, [role=button], [role=link], [role=checkbox], [role=radio], [role=tab], [role=menuitem], [role=combobox], [role=switch], [role=textbox], [contenteditable=true], summary, a:not([href]), [onclick]';
+  const selectors = 'a[href], button, input:not([type=hidden]), select, textarea, [role=button], [role=link], [role=checkbox], [role=radio], [role=tab], [role=menuitem], [role=combobox], [role=switch], [role=textbox], [role=slider], input[type=range], [contenteditable=true], summary, a:not([href]), [onclick]';
   // Icon links and click handlers without href or role (a cart icon `<a class="cart">`): kept when they look clickable.
   const looksClickable = (el) => el.hasAttribute('onclick') || el.tabIndex >= 0 || getComputedStyle(el).cursor === 'pointer'
     || TESTID_ATTRS.some(a => el.hasAttribute(a));
