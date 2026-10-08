@@ -120,7 +120,10 @@ def _term(page: dict) -> str:
 def plan_goals(app_map: dict, requirements: list[dict] | None = None, *, signed_in: bool, data_allowed: bool,
                max_goals: int = 10) -> list[Goal]:
     """What to explore, decided by rules from what discovery saw (and from uploaded requirements). No AI."""
-    pages = [p for p in app_map.get("pages", []) if not p.get("soft_404") and (p.get("status_code") or 200) < 400
+    from app.services.discovery.crawlcontrol import is_error_page
+
+    # An app page the static host answers with 404 but the app clearly shows is a page (proof: saucedemo).
+    pages = [p for p in app_map.get("pages", []) if not p.get("soft_404") and not is_error_page(p)
              and (signed_in or not p.get("requires_auth"))]
     seen_tpl: set[str] = set()
     reps = [p for p in pages if not (route_template(p["route"]) in seen_tpl or seen_tpl.add(route_template(p["route"])))]

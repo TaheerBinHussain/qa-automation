@@ -28,8 +28,15 @@ def build_auth_config(db: Session, cred: Credential | None) -> AuthConfig | None
         return None
     secret = secret_store.get(db, cred.secret_ref)
     cfg = cred.config or {}
+    user, pw = secret.get("username", ""), secret.get("password", "")
+    if cred.auth_type == "recorded" and not (user or pw):
+        # {{credential.username}} / {{credential.password}} in login tests: what was typed when the login was recorded
+        # (proof: saucedemo's "Login with valid credentials" typed empty values and became a false Critical defect).
+        steps = (secret.get("recorded") or {}).get("steps") or []
+        user = next((s.get("value", "") for s in steps if s.get("action") == "fill" and not s.get("secret")), "")
+        pw = next((s.get("value", "") for s in steps if s.get("action") == "fill" and s.get("secret")), "")
     return AuthConfig(
-        auth_type=cred.auth_type, username=secret.get("username", ""), password=secret.get("password", ""),
+        auth_type=cred.auth_type, username=user, password=pw,
         token=secret.get("token", ""), header_name=cfg.get("header_name") or "Authorization",
         cookies=secret.get("cookies", []) or [], storage_state=secret.get("storage_state"),
         login_url=cfg.get("login_url", ""), username_selector=cfg.get("username_selector", ""),

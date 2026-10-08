@@ -22,7 +22,7 @@ def make(buggy: bool) -> FastAPI:
     @app.get("/", response_class=HTMLResponse)
     def shop():
         cards = "".join(
-            f"""<div class="card" data-price="{p}"><img src="/img/{'dog.png' if buggy else img}" alt="{n}">
+            f"""<div class="card" data-price="{p}"><a href="/product/{i}"><img src="/img/{'dog.png' if buggy else img}" alt="{n}"></a>
             <h3><a href="/product/{i}">{n}</a></h3><span class="price">${p:.2f}</span>
             <button class="add" data-i="{i}">Add to cart</button></div>""" for i, (n, p, img) in enumerate(ITEMS))
         return f"""<html><head><title>Tool shop</title>{common}</head><body>{nav}<h1>Tools</h1>

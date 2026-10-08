@@ -82,3 +82,44 @@ def test_sort_intent_and_prices_are_read_in_common_formats():
     assert sort_intent("Price (High - Low)") == ("price", True) and sort_intent("Price (low to high)") == ("price", False)
     assert sort_intent("Featured") is None and sort_intent("Course Name") is None
     assert parse_price("$1,234.50") == 1234.5 and parse_price("1.234,50 €") == 1234.5 and parse_price("Rs. 500") == 500
+
+
+def test_rule_checks_and_goals_on_saucedemo_shaped_pages():
+    """Proof run 1 (saucedemo problem_user): a login page whose only control is a submit input was a "dead end"; pages
+    the app shows but the static host answers with 404 gave exploration no goals; six "Add to cart" checks collapsed
+    into one as duplicates."""
+    import asyncio
+
+    from fastapi import FastAPI
+    from fastapi.responses import HTMLResponse
+    from playwright.async_api import async_playwright
+
+    from app.services.execution.functional_rules import check_not_stuck
+    from app.services.generation.explorer import plan_goals
+    from app.services.generation.validator import build_index, scenario_key
+
+    app = FastAPI(docs_url=None)
+
+    @app.get("/", response_class=HTMLResponse)
+    def login():
+        return "<html><body><form><input name='u'><input type='password' name='p'><input type='submit' value='Login'></form></body></html>"
+
+    async def stuck(base):
+        async with async_playwright() as pw:
+            b = await pw.chromium.launch()
+            p = await b.new_page()
+            await p.goto(base + "/")
+            r = await check_not_stuck(p)
+            await b.close()
+            return r
+
+    with serve(app) as base:
+        ok, msg, _ = asyncio.run(stuck(base))
+    assert ok, msg
+    page = {"route": "/inventory.html", "status_code": 404, "app_rendered": True, "requires_auth": True,
+            "page_kinds": ["catalog"], "elements": [{"role": "button", "text": "Add to cart"}], "forms": [], "headings": []}
+    assert [g.kind for g in plan_goals({"pages": [page]}, [], signed_in=True, data_allowed=True)] == ["cart", "detail", "signed_in"]
+    steps = lambda css: [{"action": "goto", "value": "/inventory.html"},  # noqa: E731
+                         {"action": "audit_add_to_cart", "locator": {"strategy": "css", "value": css}}]
+    idx = build_index({"pages": []})
+    assert scenario_key({}, steps("#add-backpack"), idx) != scenario_key({}, steps("#add-onesie"), idx)

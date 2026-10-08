@@ -32,8 +32,12 @@ ITEMS_JS = r"""
     let card = null, c = leaf.parentElement;
     while (c && c !== document.body && priceIn(c) === 1) { card = c; c = c.parentElement; }
     if (!card || cards.some((x) => x.el === card)) continue;
-    const nameEl = card.querySelector('h1,h2,h3,h4,h5,h6,[class*="name" i],[class*="title" i],[data-test*="name" i],a');
-    const name = nameEl ? (nameEl.innerText || '').trim().replace(/\s+/g, ' ') : '';
+    // A heading or a name-like element before a plain link (an image link has no text: proof, saucedemo).
+    let name = '';
+    for (const sel of ['h1,h2,h3,h4,h5,h6', '[class*="name" i],[data-test*="name" i]', '[class*="title" i]', 'a']) {
+      const hit = Array.from(card.querySelectorAll(sel)).map((e) => (e.innerText || '').trim().replace(/\s+/g, ' ')).find((t) => t && !money.test(t));
+      if (hit) { name = hit; break; }
+    }
     if (!name || money.test(name) || name.length > 120) continue;
     const img = card.querySelector('img');
     const qty = card.querySelector('input[type=number], input[name*="qty" i], input[name*="quantity" i], [class*="quantity" i]');
@@ -420,7 +424,8 @@ async def check_not_stuck(page) -> Result:
         if not still:
             break
         await page.wait_for_timeout(500)
-    exits = await page.locator("a[href], button, [role=button], [role=link]").locator("visible=true").count()
+    exits = await page.locator("a[href], button, [role=button], [role=link], input[type=submit], input[type=button], "
+                               "input[type=image], select").locator("visible=true").count()
     checks = [{"name": "No loading indicator is still showing after 10 s", "status": "failed" if still else "passed",
                "detail": f"{still} still showing" if still else "settled"},
               {"name": "The page offers a way to go on", "status": "passed" if exits else "failed",

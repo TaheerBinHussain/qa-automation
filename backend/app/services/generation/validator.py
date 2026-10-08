@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import unquote_plus, parse_qsl, urljoin, urlparse
 
+from app.schemas.domain import RULE_ACTIONS
 from app.services.discovery.crawlcontrol import is_error_page
 from app.services.discovery.sitekind import assumes_store
 from app.services.scope import Scope
@@ -884,6 +885,10 @@ def scenario_key(spec: dict, steps: list[dict], idx: MapIndex) -> str:
             parts.append(["goto", "" if only_global else route])
         elif a in ("assert_http_ok", "assert_no_console_errors", "wait", "screenshot", "scroll_into_view"):
             continue  # generic guards and waits do not make a scenario different
+        elif a in RULE_ACTIONS and s.get("locator"):
+            # A rule check on one particular control: six "Add to cart" buttons are six checks (proof: saucedemo).
+            loc = s["locator"]
+            parts.append([a, _loc_key(loc) + "|" + str(loc.get("element_ref") or ""), _norm_value(s.get("value"))])
         else:
             parts.append([a, target(s.get("locator")), _norm_value(s.get("value"))])
     return hashlib.sha256(json.dumps(parts, default=str).encode()).hexdigest()[:24]
