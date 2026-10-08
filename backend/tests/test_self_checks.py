@@ -449,3 +449,24 @@ def test_the_signed_in_area_gets_discovery_time_and_its_absence_is_reported():
     assert m["authentication"]["status"] == "authenticated"
     assert any(p["route"] == "/secure" and p.get("discovered_in") == "authenticated" for p in m["pages"]), \
         [(p["route"], p.get("discovered_in")) for p in m["pages"]][-5:]
+
+
+def test_a_site_with_one_title_for_every_address_has_no_not_found_fingerprint():
+    """Proof run 3 (rahulshettyacademy.com): every address, unknown ones included, is sent with the same <title> and the
+    real one is set by script; the home page and /consulting were reported as "showing the not-found page"."""
+    from fastapi import FastAPI
+    from fastapi.responses import HTMLResponse
+
+    from app.services.discovery.crawler import Crawler, DiscoveryConfig
+    from tests.sites.harness import serve
+
+    app = FastAPI(docs_url=None)
+
+    @app.get("/{path:path}", response_class=HTMLResponse)
+    def any_page(path: str):
+        return "<html><head><title>Academy | Online Training</title></head><body><div id=app></div></body></html>"
+
+    with serve(app) as base:
+        c = Crawler(DiscoveryConfig(start_url=base + "/", allowed_domains=["127.0.0.1"], respect_robots=False))
+        probe = c._probe_missing_page()
+    assert probe["status"] == 200 and probe["soft"] is False and "same title" in probe["unusable"]

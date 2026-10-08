@@ -186,10 +186,12 @@ def test_an_error_seen_while_exploring_is_never_an_expected_result():
 
     ex = Explorer(None, base_url="https://x.test", scope=Scope(["x.test"]), org_id="o", project_id="p", job_id=None)
     ex._seen_problems = []
-    after = {"url": "https://x.test/p/1", "alerts": ["Oeps, something went wrong."], "lines": ["Oeps, something went wrong.",
-                                                                                              "Cart (1)"]}
+    after = {"url": "https://x.test/p/1", "alerts": ["Oeps, something went wrong."],
+             "lines": ["Oeps, something went wrong.", "Cart (1)", "Capturing Screenshots on Test Failure"]}
     checks = ex._checks("https://x.test/p/1", set(), set(), after, {"action": "click"}, {"name": "Add to cart"})
-    assert [c["value"] for c in checks] == ["Cart (1)"] and ex._seen_problems == ["Oeps, something went wrong."]
+    # an error message is not a check; a blog title that happens to say "failure" is not an error message
+    assert [c["value"] for c in checks] == ["Cart (1)", "Capturing Screenshots on Test Failure"]
+    assert ex._seen_problems == ["Oeps, something went wrong."]
     steps = [{"action": "goto", "value": "/p/1"}, {"action": "click", "description": "Click 'Add to cart'"},
              {"action": "assert_text", "value": "Cart (1)", "description": "x"}, {"action": "click", "description": "Click 'Add to cart'"}]
     spec = ex._spec(Goal("G", "add", "/p/1", kind="cart"), steps)

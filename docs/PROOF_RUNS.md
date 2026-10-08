@@ -11,6 +11,7 @@ call), rule-based functional checks and the safety changes.
 |---|---|---|---|---|---|---|---|---|
 | 1 | saucedemo `problem_user` | RUN-2026-000052 | 9 / **2** | 3 of 6 (1 partly) | 0 | nothing (no server) | yes (renewed once by replay) | $0.004 |
 | 2 | Toolshop (with-bugs) | RUN-2026-000053 | 20 / 0 | 3 of 5 | 0 | contact messages and cart items (allowed on this test site) | **no**: the recorded account no longer existed; run "not valid", not scored (correct) | $0.013 |
+| 3 | rahulshettyacademy.com (loginpagePractise) | RUN-2026-000054 | 28 / **2** | — (unseen) | **1** | nothing | n/a: signing in creates no session (the shop is public); the recorded login replays fine | $0.008 |
 
 ## 1. saucedemo `problem_user` (RUN-2026-000052)
 - **Login:** recorded once. It held for the whole run. The site ends sessions after 10 minutes; the platform noticed
@@ -86,3 +87,33 @@ call), rule-based functional checks and the safety changes.
   observation-based tests can lock in a bug; this is listed under the limits.
 - **Created on the site:** contact-form messages and cart items, both allowed on this test site as agreed. No
   purchase.
+
+## 3. rahulshettyacademy.com (RUN-2026-000054, unseen, production safe mode)
+- **Login:** recorded once (type, type, tick the terms box, Sign In). Signing in there creates no session: the shop
+  behind it (`/angularpractice/shop`) is open to anyone. So "health check" means the recording replays, which it did.
+  Discovery mapped the shop in its signed-in phase, and the signed-out check correctly found it public.
+- **Discovery** covered the whole marketing site on the same host (the scope is the host), not only the practice page.
+- **Real (hand-checked):**
+  - missing nosniff and frame protection headers;
+  - eight blog links answering 410 Gone;
+  - unknown addresses answering 200;
+  - on the practice login page: no `lang`, no viewport tag, no meta description, no `<h1>`, an unlabelled dropdown,
+    the white-on-teal Sign In button (about 3.9:1), and content 612px wide at 375px that scrolls sideways (237px by
+    hand);
+  - the career page scrolling 400px sideways at 768px;
+  - nameless buttons and social-icon links;
+  - low-contrast small text.
+- **False (platform bug, fixed generally):** "https://rahulshettyacademy.com/ (and /consulting) shows the not-found
+  page". The site sends every address, unknown ones included, with the same `<title>` and sets the real title by
+  script, so the not-found fingerprint matched the home page. When real pages share the not-found page's title, the
+  fingerprint is now not used (test_self_checks).
+- **Pass that didn't check its title:** the explored test "Interaction on /consulting: leads to blank". A click went
+  to an outside site, the scope stopped it, and the blank page was "checked". Fixed: a step that leaves the site ends
+  the exploration there (test_explorer).
+- **Guided exploration:** 6 goals, 34 AI decisions (3 refused), and 4 tests kept after two replays, two of them on the
+  shop.
+  - Two were dropped because they failed a replay (the site's content changed between runs).
+  - The "problem seen" note fired on a blog title containing "Failure". The rule now looks only at the page's message
+    areas.
+- **Skipped by safe mode, as designed:** login attempts, and contact forms that would send a message.
+- **Created on the site:** nothing. Invalid-email and empty-form checks were stopped by the browser's own validation.

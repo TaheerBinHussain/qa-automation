@@ -392,6 +392,11 @@ class Explorer:
                     history.append(f"{choice['action']} [{e['i']}] failed: {str(exc).splitlines()[0][:80]}")
                     continue
                 await self._settle(page)
+                if not page.url.startswith("http") or not self.scope.is_url_allowed(page.url):
+                    # The step left the site (an outside link the scope stopped, a blank page): nothing about the site
+                    # to check; the exploration of this goal ends with the steps before it (proof run 3).
+                    history.append(f"{choice['action']} [{e['i']}] left the site")
+                    break
                 if len(writes) > n_writes:
                     # The step tried to send data and safe mode stopped it: what follows is not the site's real answer.
                     history.append(f"{choice['action']} [{e['i']}] '{e.get('name')}': the site tried to send data; "
@@ -444,7 +449,8 @@ class Explorer:
                      and ln.strip().lower() != typed]
         if choice["action"] == "fill":
             return out  # typing changes the field itself; the next action shows what it did
-        problems = list(dict.fromkeys(t for t in new_alerts + new_lines if _PROBLEM.search(t)))
+        # Messages the page shows (alerts, status areas), not any new line: a blog title with "failure" in it is no error.
+        problems = list(dict.fromkeys(t for t in new_alerts if _PROBLEM.search(t)))
         self._seen_problems += [t[:120] for t in problems[:2]]
         new_alerts = [t for t in new_alerts if t not in problems]
         new_lines = [t for t in new_lines if t not in problems]

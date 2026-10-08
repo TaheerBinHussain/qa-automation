@@ -409,8 +409,24 @@ class Crawler:
         m = re.search(r"<title[^>]*>(.*?)</title>", r.text[:20000], re.I | re.S)
         title = re.sub(r"\s+", " ", m.group(1)).strip() if m else ""
         soft = r.status_code < 400 and "html" in r.headers.get("content-type", "")
-        return {"status": r.status_code, "soft": soft, "title": title[:200],
-                "redirected_to": route_of(str(r.url)) if str(r.url) != url else ""}
+        out = {"status": r.status_code, "soft": soft, "title": title[:200],
+               "redirected_to": route_of(str(r.url)) if str(r.url) != url else ""}
+        if soft and title:
+            # A site that sends one <title> for every address and sets the real one by script (proof run 3:
+            # rahulshettyacademy.com) has no telltale not-found title: its home page would "be" the not-found page.
+            home = f"{p.scheme}://{p.netloc}/"
+            for page_url in dict.fromkeys([self.cfg.start_url, home]):
+                if not self.scope.is_url_allowed(page_url):
+                    continue
+                try:
+                    hm = re.search(r"<title[^>]*>(.*?)</title>", httpx.get(page_url, timeout=15, follow_redirects=True)
+                                   .text[:20000], re.I | re.S)
+                except Exception:
+                    continue
+                if hm and re.sub(r"\s+", " ", hm.group(1)).strip() == title:
+                    out.update(soft=False, unusable="real pages are sent with the same title as the not-found page")
+                    break
+        return out
 
     async def _mutation_guard(self, route, request) -> None:
         """While discovery clicks controls, any request that would change data (POST/PUT/PATCH/DELETE, except a
