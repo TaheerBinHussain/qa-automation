@@ -348,6 +348,7 @@ class Crawler:
         self._timeout_scale = 1
         self.deadline = 0.0
         self._phase_share = False
+        self._keep_page_memory = False  # a sign-in kept only in the open page: never reload between in-page routes
         self.time_budget_reached = False  # linked non-HTML resources (feeds, PDFs, JSON)
         self.element_counter = 0
         self.form_counter = 0
@@ -526,6 +527,19 @@ class Crawler:
                                 auth_status, auth_reason = "failed", (phase_auth.recorded or {}).get("problem", "")
                                 self.errors.append({"stage": "authentication", "error": auth_reason})
                                 break
+                            if (phase_auth.recorded or {}).get("memory_only"):
+                                # The site keeps the sign-in only in the open page (proof run 4): sign in here, by
+                                # the recorded steps (the login's own request allowed), and move between its
+                                # in-page addresses without reloading.
+                                from app.services.discovery.crawler_signin import sign_in_here
+
+                                ok, why = await sign_in_here(page, phase_auth.recorded, self._mutation_guard)
+                                if not ok:
+                                    auth_status, auth_reason = "failed", why
+                                    self.errors.append({"stage": "authentication", "error": why})
+                                    break
+                                self._keep_page_memory = True
+                                seeds.insert(0, (normalize_url(page.url), 0, None))
                             auth_status = "authenticated"  # health-checked just before discovery started
                             check = ((phase_auth.recorded or {}).get("check") or {}).get("url")
                             if check:
@@ -649,7 +663,15 @@ class Crawler:
                             login_shown = await page.evaluate(
                                 "() => Array.from(document.querySelectorAll('input[type=password]')).some(e => e.offsetParent)")
                             had_login = bool((p.get("signals") or {}).get("password_fields"))
-                            p["requires_auth"] = bool(moved or (login_shown and not had_login) or fails_signed_out)
+                            # None of the headings it has signed in are there signed out: a visitor sees something
+                            # else (a login without a password field, such as choosing a name; proof run 5).
+                            heads = {h.strip().lower() for h in (p.get("headings") or [])[:6] if h and h.strip()}
+                            shown = {h.strip().lower() for h in await page.evaluate(
+                                "() => Array.from(document.querySelectorAll('h1,h2,h3')).filter(e => e.offsetParent)"
+                                ".map(e => e.innerText)")}
+                            other_page = bool(heads) and not (heads & shown)
+                            p["requires_auth"] = bool(moved or (login_shown and not had_login) or fails_signed_out
+                                                      or other_page)
                             p["auth_check"] = {**p.get("auth_check", {}), "method": "anonymous_browser",
                                                "redirect": route_of(page.url) if moved else "", "login_shown": login_shown}
                         except Exception:
@@ -771,7 +793,7 @@ class Crawler:
         status = None
         await self._pace()
         try:
-            if urlparse(page.url).path == urlparse(url).path and page.url != "about:blank":
+            if urlparse(page.url).path == urlparse(url).path and page.url != "about:blank" and not self._keep_page_memory:
                 await page.goto("about:blank")  # another #/route of the same single-page app: load it fresh
             resp = await page.goto(url, wait_until="domcontentloaded", timeout=self.cfg.page_timeout_ms * self._timeout_scale)
             status = resp.status if resp else None

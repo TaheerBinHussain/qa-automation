@@ -194,6 +194,8 @@ class PlaywrightAdapter(ExecutionAdapter):
         async with self._session_lock:
             if ctx.session_lost or not ctx.auth or not ctx.auth.recorded:
                 return False
+            if (ctx.auth_storage_state or {}).get("_memory_only"):
+                return False  # every signed-in test signs in in its own page; there is no shared session to keep
             now = time.monotonic()
             if not ended_on_login and now - self._session_checked < 120:
                 return False
@@ -370,6 +372,22 @@ class PlaywrightAdapter(ExecutionAdapter):
         context.set_default_navigation_timeout(s.navigation_timeout_ms)
         page = await context.new_page()
         writes_blocked: list[str] = []
+        if uses_session and ctx.auth.auth_type == "recorded" and (ctx.auth_storage_state or {}).get("_memory_only"):
+            # The site keeps the sign-in only in the open page (proof run 4): this test signs in in its own page first,
+            # by the recorded steps; its in-page addresses then keep it.
+            from app.services.login_recording import sign_in_on_page
+
+            try:
+                signed, why = await sign_in_on_page(page, ctx.auth.recorded)
+            except Exception as exc:
+                signed, why = False, str(exc).splitlines()[0][:120]
+            if not signed:
+                await _safe(context.close())
+                raw.update(status=ResultStatus.BLOCKED.value, failure_kind="auth",
+                           error_message=f"Authentication precondition failed (signing in in the test's page): {why}",
+                           evidence_unavailable_reason="Test not started because signing in failed",
+                           duration_ms=int((time.monotonic() - t0) * 1000), finished_at=_now())
+                return raw
         if test.block_writes:
             async def _no_writes(route, request) -> None:
                 if request.method in ("GET", "HEAD", "OPTIONS"):

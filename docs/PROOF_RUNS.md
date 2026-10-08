@@ -12,6 +12,7 @@ call), rule-based functional checks and the safety changes.
 | 1 | saucedemo `problem_user` | RUN-2026-000052 | 9 / **2** | 3 of 6 (1 partly) | 0 | nothing (no server) | yes (renewed once by replay) | $0.004 |
 | 2 | Toolshop (with-bugs) | RUN-2026-000053 | 20 / 0 | 3 of 5 | 0 | contact messages and cart items (allowed on this test site) | **no**: the recorded account no longer existed; run "not valid", not scored (correct) | $0.013 |
 | 3 | rahulshettyacademy.com (loginpagePractise) | RUN-2026-000054 | 28 / **2** | — (unseen) | **1** | nothing | n/a: signing in creates no session (the shop is public); the recorded login replays fine | $0.008 |
+| 4 | qa-practice.razvanvancea.ro | RUN-2026-000055 | see notes / **2** | — (unseen) | **28** | nothing | **not proven**: the site keeps the sign-in only in the open page; the shop behind it was not reached | $0.007 |
 
 ## 1. saucedemo `problem_user` (RUN-2026-000052)
 - **Login:** recorded once. It held for the whole run. The site ends sessions after 10 minutes; the platform noticed
@@ -117,3 +118,25 @@ call), rule-based functional checks and the safety changes.
     areas.
 - **Skipped by safe mode, as designed:** login attempts, and contact forms that would send a message.
 - **Created on the site:** nothing. Invalid-email and empty-form checks were stopped by the browser's own validation.
+
+## 4. qa-practice.razvanvancea.ro (RUN-2026-000055, unseen, production safe mode)
+- **Login:** recorded once (type, type, Submit). It replays fine, but this site keeps the sign-in only in the open page:
+  it is gone whenever a page is opened directly, so no saved session can carry it. Discovery therefore never reached
+  the shop behind the login, and **signed-in testing on this site is not proven**. Fixed afterwards, generally:
+  - such sites are recognised;
+  - discovery signs in inside its own page and moves between in-page addresses without reloading;
+  - each signed-in test signs in inside its own page;
+  - a page that shows other headings when signed out counts as needing the login (test_record_login).
+- **False (platform bugs, fixed generally):**
+  - "Add to cart … did nothing" on the login page. The "button" was the menu link "Ecommerce - Login, Add to Cart,
+    Submit order";
+  - "The cart … does not add up" on the product list. The list was read as a cart.
+  - Fixed: only a button with a short label is an add-to-cart control, and cart lines are read only inside an area
+    marked as the cart (test_functional_rules).
+- **28 passes that didn't check their title:** the same menu link gave every page an "Add to cart … visibly adds
+  the item" check that passed because the click navigated. Same cause, same fix.
+- **Guided exploration:** 10 goals, 54 AI decisions (20 refused), 10 tests kept after two replays.
+- **Skipped by safe mode, as designed:** login attempts, the password-recovery form, and a form that would create data.
+- **Created on the site:** nothing.
+- **Hand-check:** the site started refusing connections from this machine after the run (throttling). The
+  accessibility, header and link findings are checked by hand later, below.

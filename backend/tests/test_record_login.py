@@ -369,3 +369,104 @@ def test_a_session_kept_in_session_storage_is_saved_and_restored():
 
     with serve(app) as base:
         asyncio.run(main(base))
+
+
+def test_a_sign_in_kept_only_in_the_open_page_is_recognised():
+    """Proof run 4 (QA Practice): the shop keeps the sign-in only in the open page; a saved session cannot carry it, so
+    the signed-in area cannot be visited page by page. It is detected and reported, not silently tested signed out."""
+    from app.services.login_recording import Recording, ensure_session
+    from app.services.scope import Scope
+
+    app = FastAPI(docs_url=None, redoc_url=None)
+
+    @app.get("/shop", response_class=HTMLResponse)
+    def shop():
+        return """<html><body style="margin:0"><div id="v"></div><script>
+          let signedIn = false;  // in the page only: no cookie, no storage
+          const draw = () => { if (signedIn && location.hash === '#/shop') { v.innerHTML = '<h1>Shop</h1><a href="#/out">Log out</a>'; return; }
+            v.innerHTML = '<input id="e" style="position:absolute;left:10px;top:10px;width:200px;height:30px">'
+              + '<input id="p" type="password" style="position:absolute;left:10px;top:60px;width:200px;height:30px">'
+              + '<button id="go" style="position:absolute;left:10px;top:110px;width:100px;height:30px">Login</button>';
+            go.onclick = () => { if (p.value === 'admin123') { signedIn = true; location.hash = '#/shop'; } }; };
+          window.onhashchange = draw; draw();</script></body></html>"""
+
+    async def main(base):
+        scope = Scope(["127.0.0.1"], allow_private=True)
+        rec = Recording(id="r4", org_id="o", project_id="p", environment_id="e", user_id="u", start_url=base + "/shop",
+                        scope=scope)
+        await rec.start()
+        try:
+            for x, y, text in ((50, 25, "admin@admin.com"), (50, 75, "admin123")):
+                await rec.act({"type": "click", "x": x, "y": y})
+                await rec.act({"type": "type", "text": text})
+            await rec.act({"type": "click", "x": 40, "y": 125})
+            await rec.page.wait_for_function("location.hash === '#/shop'")
+            recorded = await rec.finish()
+        finally:
+            await rec.close()
+        state, how, problem = await ensure_session(recorded, recorded["storage_state"], scope)
+        assert how == "renewed" and not problem and state.get("_memory_only") is True
+
+    with serve(app) as base:
+        asyncio.run(main(base))
+
+
+def test_a_site_that_keeps_the_sign_in_in_the_page_is_explored_and_tested_signed_in():
+    """Proof runs 4-5 (QA Practice, XYZ Bank): the sign-in lives only in the open page. Discovery signs in inside its
+    page and moves between the in-page addresses without reloading; each signed-in test signs in in its own page."""
+    from app.services.discovery.crawler import Crawler, DiscoveryConfig
+    from app.services.execution.adapter import ExecutableTest, ExecutionContext, ExecutionSettings
+    from app.services.execution.browser import AuthConfig
+    from app.services.execution.playwright_adapter import PlaywrightAdapter
+    from app.services.scope import Scope
+
+    app = FastAPI(docs_url=None, redoc_url=None)
+
+    @app.get("/bank", response_class=HTMLResponse)
+    def bank():
+        return """<html><head><title>Bank</title></head><body><div id="v"></div><script>
+          let who = null;  // in the page only
+          const draw = () => { const h = location.hash;
+            if (who && h === '#/account') { v.innerHTML = '<h1>Welcome ' + who + '</h1><p>Balance: 100</p><a href="#/transactions">Transactions</a> <a href="#/login">Logout</a>'; return; }
+            if (who && h === '#/transactions') { v.innerHTML = '<h1>Transactions</h1><p>Deposit 100</p><a href="#/account">Back</a> <a href="#/login">Logout</a>'; return; }
+            v.innerHTML = '<h1>Login</h1><select id="who"><option value="">--</option><option value="h">Harry Potter</option></select><button id="go">Login</button>';
+            go.onclick = () => { if (who_.value) {} }; };
+          window.onhashchange = draw; draw();
+          document.addEventListener('click', (e) => { if (e.target.id === 'go') { const s = document.getElementById('who');
+            if (s.value) { who = s.options[s.selectedIndex].text; location.hash = '#/account'; } } });</script></body></html>"""
+
+    with serve(app) as base:
+        recorded = {"start_url": base + "/bank#/login",
+                    "steps": [{"action": "select", "selectors": ["#who"], "value": "h", "name": "who"},
+                              {"action": "click", "selectors": ["#go"], "name": "Login"}],
+                    "check": {"url": base + "/bank#/account", "login_url": base + "/bank#/login", "logout_seen": True},
+                    "memory_only": True}
+        state = {"cookies": [], "origins": [], "_memory_only": True}
+        auth = AuthConfig(auth_type="recorded", storage_state=state, recorded=recorded)
+        cfg = DiscoveryConfig(start_url=base + "/bank#/login", allowed_domains=["127.0.0.1"], max_pages=10,
+                              capture_screenshots=False, explore_interactions=False, use_sitemap=False,
+                              respect_robots=False, auth=auth)
+        m = asyncio.run(Crawler(cfg).run())
+        signed = {p["route"]: p.get("requires_auth") for p in m["pages"] if p.get("discovered_in") == "authenticated"}
+        assert m["authentication"]["status"] == "authenticated", m["authentication"]
+        assert signed.get("/bank#/transactions") is True, signed
+
+        steps = [{"action": "goto", "value": "/bank#/transactions"}, {"action": "assert_text", "value": "Deposit 100"}]
+        test = ExecutableTest("T", "T", "T", 1, "Transactions list a deposit", "functional", "P2", steps, {}, "x",
+                              "/bank#/transactions", True, False)
+        results = []
+
+        async def ev(*a):
+            return {"artifact_id": "x", "kind": a[2]}
+
+        async def sink(t, raw):
+            results.append(raw)
+
+        ctx = ExecutionContext("r", "RUN-T", base, Scope(["127.0.0.1"], allow_private=True),
+                               ExecutionSettings(retries=0, workers=1, session_spacing_ms=0, trace_on_failure=False,
+                                                 confirm_failures=False),
+                               ev, sink, lambda: False, auth=AuthConfig(auth_type="recorded", recorded=recorded),
+                               auth_storage_state=state)
+        asyncio.run(PlaywrightAdapter().execute([test], ctx))
+    final = next(r for r in results if r["is_final"])
+    assert final["status"] == "PASSED" and not (final.get("environment") or {}).get("verification"), final.get("error_message")

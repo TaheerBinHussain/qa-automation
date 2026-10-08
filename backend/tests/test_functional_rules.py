@@ -56,6 +56,10 @@ def test_rule_checks_pass_on_a_clean_shop_and_catch_each_defect_of_a_buggy_one()
         assert any(t.startswith(kind) for t in titles), (kind, titles)
     wrong = {t: (r["status"], r.get("error_message", "")[:160]) for t, r in clean.items() if r["status"] != "PASSED"}
     assert not wrong, wrong  # no false defect on the clean shop
+    cart = next(r for t, r in clean.items() if t.startswith("The cart at /cart adds up"))
+    assert "verification" not in (cart.get("environment") or {}), cart.get("environment")  # judged, not skipped
+    # a menu link that merely mentions "Add to Cart" is not an add-to-cart button (proof run 4)
+    assert not any("item 5 of" in t or "of 5)" in t for t in titles), titles
 
     buggy = _run_rule_tests(True)
     failed = {t: r.get("error_message", "") for t, r in buggy.items() if r["status"] == "FAILED"}
@@ -66,7 +70,8 @@ def test_rule_checks_pass_on_a_clean_shop_and_catch_each_defect_of_a_buggy_one()
               "Each field of the": "wrong place",
               "Searching for": "found nothing",
               "Items on / show their own": "same picture",
-              "'Home' links on": "does not lead to the start page"}
+              "'Home' links on": "does not lead to the start page",
+              "The cart at /cart adds up": "do not add up"}
     for start, words in expect.items():
         hit = [m for t, m in failed.items() if t.startswith(start)]
         assert hit and words in hit[0], (start, hit, list(failed))

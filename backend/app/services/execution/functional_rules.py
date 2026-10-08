@@ -21,16 +21,17 @@ Result = tuple[bool, str, dict[str, Any]]
 # Product cards: the largest element around each price that contains no other price; its name is its first heading,
 # name-like element or link. In page order. Works for grids, lists and cart rows.
 ITEMS_JS = r"""
-() => {
+(rootSel) => {
+  const root = (rootSel && document.querySelector(rootSel)) || document.body;
   const money = /(?:[$€£¥₹]|Rs\.?\s?|USD\s?|EUR\s?|GBP\s?)\d[\d.,\s]*\d|\d[\d.,\s]*\d\s?(?:[$€£¥₹]|USD|EUR|GBP|zł|kr|Kč)|(?:[$€£¥₹])\d/;
   const shown = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 && getComputedStyle(e).visibility !== 'hidden'; };
-  const leaves = Array.from(document.querySelectorAll('body *')).filter((e) => shown(e) && money.test(e.textContent || '')
+  const leaves = Array.from(root.querySelectorAll('*')).filter((e) => shown(e) && money.test(e.textContent || '')
     && (e.textContent || '').trim().length <= 40 && !Array.from(e.children).some((c) => money.test(c.textContent || '')));
   const priceIn = (c) => leaves.filter((l) => c.contains(l)).length;
   const cards = [];
   for (const leaf of leaves) {
     let card = null, c = leaf.parentElement;
-    while (c && c !== document.body && priceIn(c) === 1) { card = c; c = c.parentElement; }
+    while (c && c !== root.parentElement && c !== document.body && priceIn(c) === 1) { card = c; c = c.parentElement; }
     if (!card || cards.some((x) => x.el === card)) continue;
     // A heading or a name-like element before a plain link (an image link has no text: proof, saucedemo).
     let name = '';
@@ -140,9 +141,9 @@ def _watch_writes(page) -> tuple[list[str], list[tuple[str, int]], Any]:
     return blocked, answered, stop
 
 
-async def _items(page) -> list[dict]:
+async def _items(page, root: str = "") -> list[dict]:
     try:
-        return await page.evaluate(ITEMS_JS)
+        return await page.evaluate(ITEMS_JS, root)
     except Exception:
         return []
 
@@ -278,8 +279,24 @@ async def check_add_to_cart(page, el) -> Result:
     return True, f"'{label}' worked: {what}", _details([{"name": name, "status": "passed", "detail": what}])
 
 
+CART_AREA_JS = r"""
+() => { const re = /cart|basket|bag|trolley|warenkorb|panier|carrito|carrello|winkelwagen|koszyk/i;
+  const shown = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+  // The smallest such area: it is marked so the cart's lines are read from it alone.
+  const hits = Array.from(document.querySelectorAll('section, div, aside, table, form, main, ul')).filter((e) => shown(e) &&
+    re.test([e.id, e.className && String(e.className), e.getAttribute('aria-label'), e.getAttribute('data-test'),
+             (e.querySelector('h1,h2,h3,h4') || {}).innerText].join(' ')));
+  const area = hits.find((e) => !hits.some((o) => o !== e && e.contains(o)));
+  if (area) area.setAttribute('data-qa-cart', '1');
+  return !!area; }
+"""
+
+
 async def check_cart_totals(page) -> Result:
-    items = await _items(page)
+    # Only a page with an area that is the cart: a product list with prices is not a cart (proof run 4).
+    if not await page.evaluate(CART_AREA_JS):
+        return _not_judged("no area of the page is marked as the cart", kind="rule_flow")
+    items = await _items(page, "[data-qa-cart]")
     if not items:
         return _not_judged("the cart lists no items with prices", kind="rule_flow")
     text = await page.locator("body").inner_text(timeout=3000)

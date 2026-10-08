@@ -135,7 +135,8 @@ def handle_discovery(db: Session, job: Job) -> dict:
         # Record login: a session that passes its health check (or a replay of the recorded steps), never a guess.
         state, msg = get_session_state(db, cred, auth, scope_for(target, env, project.settings), env.id)
         auth.storage_state = state
-        auth.recorded = {**(auth.recorded or {}), "problem": "" if state else msg}
+        auth.recorded = {**(auth.recorded or {}), "problem": "" if state else msg,
+                         "memory_only": bool(state and state.get("_memory_only"))}
     dr.status, dr.started_at, dr.job_id = "running", _now(), job.id
     db.commit()
     storage = get_storage()

@@ -12,6 +12,7 @@ def make(buggy: bool) -> FastAPI:
     app = FastAPI(docs_url=None, redoc_url=None)
     b = "true" if buggy else "false"
     nav = f"""<nav><a href="{'/contact' if buggy else '/'}">Home</a> <a href="/contact">Contact</a>
+      <a href="/checkout">Shop demo - Login, Add to Cart, Submit order</a>
       <a href="/cart" class="cart-link">Cart <span class="cart-badge" id="badge"></span></a></nav>
       <form action="/search" method="get" role="search"><input name="q" placeholder="Search"><button>Search</button></form>"""
     common = f"""<script>const BUGGY = {b};
@@ -67,8 +68,8 @@ def make(buggy: bool) -> FastAPI:
 
     @app.get("/cart", response_class=HTMLResponse)
     def cart():
-        return f"""<html><head><title>Cart</title>{common}</head><body>{nav}<h1>Your cart</h1><div id="rows"></div>
-          <p>Subtotal: <span id="sub"></span></p><script>
+        return f"""<html><head><title>Cart</title>{common}</head><body>{nav}<section id="cart"><h1>Your cart</h1><div id="rows"></div>
+          <p>Subtotal: <span id="sub"></span></p></section><script>
             const ITEMS = {[[n, p] for n, p, _ in ITEMS]};
             const c = cart(); let sum = 0;
             document.getElementById('rows').innerHTML = c.map((i) => {{ sum += ITEMS[i][1];

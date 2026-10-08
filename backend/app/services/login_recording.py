@@ -226,48 +226,55 @@ async def _locate(page, selectors: list[str], timeout_ms: int):
         await page.wait_for_timeout(250)
 
 
+async def sign_in_on_page(page, recorded: dict) -> tuple[bool, str]:
+    """Repeat the recorded steps in this page and wait for the signed-in page. (signed in, reason if not).
+    Used on its own for sites that keep the sign-in only in the open page: each test signs in in its own page."""
+    check = recorded.get("check") or {}
+    await page.goto(recorded["start_url"], wait_until="domcontentloaded", timeout=30000)
+    await wait_for_stable(page, 400, 5000)
+    for i, st in enumerate(recorded.get("steps", []), start=1):
+        el = await _locate(page, st.get("selectors") or [], 10000)
+        if el is None:
+            return False, f"step {i} ({st['action']} '{st.get('name') or 'element'}') could not be found on the page"
+        try:
+            if st["action"] == "fill":
+                await el.fill(st.get("value", ""))
+            elif st["action"] == "select":
+                await el.select_option(value=st.get("value", ""))
+            elif st["action"] in ("check", "uncheck"):
+                await (el.check() if st["action"] == "check" else el.uncheck())
+            elif st["action"] == "press":
+                await el.press(st.get("value") or "Enter")
+            else:
+                await el.click()
+        except Exception as exc:
+            return False, f"step {i} ({st['action']} '{st.get('name') or 'element'}') failed: {str(exc).splitlines()[0][:100]}"
+        try:
+            await page.wait_for_load_state("domcontentloaded", timeout=15000)
+        except Exception:
+            pass
+        await wait_for_stable(page, 300, 4000)
+    deadline = time.monotonic() + 15
+    reason = "the signed-in page did not appear"
+    while time.monotonic() < deadline:
+        if _location(page.url) == _location(check.get("url", "")):
+            ok, reason = await _signed_in(page, check)
+            if ok:
+                return True, ""
+        await page.wait_for_timeout(500)
+    # Some sites land elsewhere after signing in: open the signed-in page in this same page.
+    await page.goto(check["url"], wait_until="domcontentloaded", timeout=30000)
+    ok, reason = await _signed_in(page, check)
+    return ok, "" if ok else f"after replaying the recorded login, {reason}"
+
+
 async def replay_login(browser, recorded: dict, scope: Scope) -> tuple[dict | None, str]:
     """Sign in again by repeating the recorded steps exactly. (storage state, '') or (None, reason)."""
-    check = recorded.get("check") or {}
     ctx = await new_isolated_context(browser, scope, viewport=VIEWPORT)
     try:
         page = await ctx.new_page()
-        await page.goto(recorded["start_url"], wait_until="domcontentloaded", timeout=30000)
-        await wait_for_stable(page, 400, 5000)
-        for i, st in enumerate(recorded.get("steps", []), start=1):
-            el = await _locate(page, st.get("selectors") or [], 10000)
-            if el is None:
-                return None, f"step {i} ({st['action']} '{st.get('name') or 'element'}') could not be found on the page"
-            try:
-                if st["action"] == "fill":
-                    await el.fill(st.get("value", ""))
-                elif st["action"] == "select":
-                    await el.select_option(value=st.get("value", ""))
-                elif st["action"] in ("check", "uncheck"):
-                    await (el.check() if st["action"] == "check" else el.uncheck())
-                elif st["action"] == "press":
-                    await el.press(st.get("value") or "Enter")
-                else:
-                    await el.click()
-            except Exception as exc:
-                return None, f"step {i} ({st['action']} '{st.get('name') or 'element'}') failed: {str(exc).splitlines()[0][:100]}"
-            try:
-                await page.wait_for_load_state("domcontentloaded", timeout=15000)
-            except Exception:
-                pass
-            await wait_for_stable(page, 300, 4000)
-        deadline = time.monotonic() + 15
-        reason = ""
-        while time.monotonic() < deadline:
-            if _location(page.url) == _location(check.get("url", "")):
-                ok, reason = await _signed_in(page, check)
-                if ok:
-                    return await full_storage_state(ctx), ""
-            await page.wait_for_timeout(500)
-        # Some sites land elsewhere after signing in: open the signed-in page with the new session.
-        await page.goto(check["url"], wait_until="domcontentloaded", timeout=30000)
-        ok, reason = await _signed_in(page, check)
-        return (await full_storage_state(ctx), "") if ok else (None, f"after replaying the recorded login, {reason}")
+        ok, reason = await sign_in_on_page(page, recorded)
+        return (await full_storage_state(ctx), "") if ok else (None, reason)
     except Exception as exc:
         return None, f"replaying the recorded login failed: {str(exc).splitlines()[0][:120]}"
     finally:
@@ -287,6 +294,10 @@ async def ensure_session(recorded: dict, state: dict | None, scope: Scope) -> tu
                 return state, "saved", ""
             new, problem = await replay_login(browser, recorded, scope)
             if new:
+                # Does the new session work in another browser? Some sites keep the sign-in only in the open page
+                # (lost when a page is opened directly): it cannot be carried to the pages under test (proof run 4).
+                if not (await session_ok(browser, new, recorded.get("check") or {}, scope))[0]:
+                    new = {**new, "_memory_only": True}
                 return new, "renewed", ""
             return None, "", (f"The recorded login no longer works ({why}; {problem}). Record the login again in Setup "
                               "→ Credentials.")

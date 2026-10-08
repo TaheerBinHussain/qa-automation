@@ -919,7 +919,11 @@ class _Builder:
                      cond="Verify catalogue filtering", risk="The price filter shows items the visitor ruled out.",
                      expected="After lowering the highest price, no listed item costs more.")
             # Add to cart: each distinct button (up to 6), so items that cannot be added are found.
-            buys = [e for e in els if _BUY.search(e.get("text") or e.get("label") or "")]
+            # A control that adds to the cart: a button with a short label, not a link whose name happens to contain
+            # "add to cart" (proof run 4: the menu link "Ecommerce - Login, Add to Cart, Submit order").
+            buys = [e for e in els if _BUY.search(e.get("text") or e.get("label") or "")
+                    and (e.get("role") == "button" or e.get("tag") in ("button", "input"))
+                    and len((e.get("text") or e.get("label") or "").strip()) <= 30]
             if buys:
                 buy_pages.append((p, buys))
             for n, e in enumerate(buys[:6], start=1):
