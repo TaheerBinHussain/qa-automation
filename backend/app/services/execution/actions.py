@@ -222,6 +222,12 @@ def _match_text(expected: str, actual: str) -> bool:
     return normalize_text(expected) in normalize_text(actual)
 
 
+def same_document(here: str, there: str) -> bool:
+    """Two addresses of the same loaded document (they differ at most after the #)."""
+    a, b = urlparse(here), urlparse(there)
+    return bool(a.netloc) and (a.scheme, a.netloc, a.path or "/", a.query) == (b.scheme, b.netloc, b.path or "/", b.query)
+
+
 @dataclass
 class StepContext:
     page: Page
@@ -236,6 +242,9 @@ class StepContext:
     # Page-load and regression tests report "answers HTTP 404 although the app shows the page"; other tests (layout,
     # navigation) go on to check what they are for.
     reports_hosting_status: bool = True
+    # The sign-in lives only in the open page (lost on any reload): opening the address the page is already at keeps
+    # the page as it is, and another #/route of the same document is reached without loading it again.
+    keep_page_memory: bool = False
 
 
 async def execute_step(ctx: StepContext, step: TestStep) -> dict:
@@ -255,6 +264,12 @@ async def execute_step(ctx: StepContext, step: TestStep) -> dict:
             ctx.scope.check_navigation(url)
         except ScopeViolation as exc:
             raise StepFailure(str(exc), kind="scope") from exc
+        if ctx.keep_page_memory and same_document(page.url, url):
+            if urlparse(page.url).fragment != urlparse(url).fragment:
+                await page.evaluate("(h) => { location.hash = h; }", urlparse(url).fragment)
+            await ctx.telemetry.wait_for_quiet(page, timeout_ms=5000)
+            meta["kept_page"] = True
+            return meta
         try:
             resp = await page.goto(url, wait_until="domcontentloaded", timeout=ctx.nav_timeout_ms)
         except Exception as exc:

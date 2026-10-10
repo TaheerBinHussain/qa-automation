@@ -32,6 +32,7 @@ from app.services.execution.verification import (AGREED, DISAGREED, NOT_POSSIBLE
                                                  check_resources, describe, failure_kind, observe_step, pass_evidence,
                                                  unchecked_pass_reason)
 from app.services.execution.actions import (INTERACTIONS, DataContext, StepContext, StepFailure, execute_step,
+                                           same_document,
                                             resolve_locator)
 from app.services.execution.adapter import ExecutableTest, ExecutionAdapter, ExecutionContext
 from app.services.execution.baseline import Baseline
@@ -53,6 +54,21 @@ logger = logging.getLogger(__name__)
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _at_recorded_login(here: str, ctx: ExecutionContext, test: ExecutableTest) -> bool:
+    """A test for a signed-in page that ended at the recorded login's own address (also a login with no password
+    field, such as choosing a name), when that address is not the page it was written for."""
+    rec = (ctx.auth.recorded or {}) if ctx.auth else {}
+    spots = {_spot(u) for u in ((rec.get("check") or {}).get("login_url"), rec.get("start_url")) if u}
+    spots.discard(_spot((rec.get("check") or {}).get("url") or ""))  # the shop appears at the login's own address
+    target = _spot(urljoin(ctx.base_url + "/", test.target_url or ""))
+    return _spot(here) in spots and _spot(here) != target
+
+
+def _spot(url: str) -> str:
+    u = urlparse(url or "")
+    return f"{u.netloc}{u.path.rstrip('/')}#{u.fragment}" if u.fragment.startswith("/") else f"{u.netloc}{u.path.rstrip('/')}"
 
 
 class PlaywrightAdapter(ExecutionAdapter):
@@ -293,6 +309,7 @@ class PlaywrightAdapter(ExecutionAdapter):
                 signed, why = await sign_in_on_page(page, ctx.auth.recorded)
                 if not signed:
                     return vf.overall([vf.finding("*", vf.NOT_POSSIBLE, f"the re-check could not sign in ({why})")])
+                sctx.keep_page_memory = True
 
             if kind == "functional":
                 # The steps before the failing check are repeated; the check itself is then read a different way.
@@ -323,9 +340,16 @@ class PlaywrightAdapter(ExecutionAdapter):
                         return vf.overall([vf.finding("*", vf.NOT_POSSIBLE, "the element could not be found again")])
                 return vf.overall([await vf.verify_assertion(page, step, el, ctx.base_url)])
 
-            await page.goto(url, wait_until="domcontentloaded")
+            if uses_memory_signin and same_document(page.url, url):
+                # Signed in inside this page: a load would sign it out and the re-check would look at the login page.
+                if urlparse(page.url).fragment != urlparse(url).fragment:
+                    await page.evaluate("(h) => { location.hash = h; }", urlparse(url).fragment)
+            else:
+                await page.goto(url, wait_until="domcontentloaded")
             await wait_for_stable(page)
             await telemetry.wait_for_quiet(page)
+            if uses_memory_signin and (kind == "script" or details.get("type") == "performance"):
+                return vf.overall([vf.finding("*", vf.NOT_POSSIBLE, "this needs a fresh page load, which signs this site out")])
             if kind == "script":
                 seen = [e.get("text", "") for e in telemetry.console_errors()]
                 hit = any(data["text"][:40] in t for t in seen)
@@ -461,10 +485,14 @@ class PlaywrightAdapter(ExecutionAdapter):
             # by the recorded steps; its in-page addresses then keep it.
             from app.services.login_recording import sign_in_on_page
 
-            try:
-                signed, why = await sign_in_on_page(page, ctx.auth.recorded)
-            except Exception as exc:
-                signed, why = False, str(exc).splitlines()[0][:120]
+            signed, why = False, ""
+            for _ in range(2):  # a network blip while signing in is not a failed login: once more
+                try:
+                    signed, why = await sign_in_on_page(page, ctx.auth.recorded)
+                except Exception as exc:
+                    signed, why = False, str(exc).splitlines()[0][:120]
+                if signed or "net::" not in why:
+                    break
             if not signed:
                 await _safe(context.close())
                 raw.update(status=ResultStatus.BLOCKED.value, failure_kind="auth",
@@ -508,7 +536,9 @@ class PlaywrightAdapter(ExecutionAdapter):
         sctx = StepContext(page=page, scope=scope, telemetry=telemetry, data=data,
                            step_timeout_ms=s.step_timeout_ms, nav_timeout_ms=s.navigation_timeout_ms,
                            overlays=OverlayPolicy.from_settings(s.overlays),
-                           reports_hosting_status="smoke" in (test.tags or []) or test.category == "regression")
+                           reports_hosting_status="smoke" in (test.tags or []) or test.category == "regression",
+                           keep_page_memory=bool(uses_session and ctx.auth.auth_type == "recorded"
+                                                 and (ctx.auth_storage_state or {}).get("_memory_only")))
         failure: StepFailure | None = None
         failed_index: int | None = None
         step_results: list[dict] = []
@@ -649,6 +679,8 @@ class PlaywrightAdapter(ExecutionAdapter):
                 target_path = urlparse(urljoin(ctx.base_url + "/", test.target_url or "")).path.rstrip("/")
                 if test.requires_auth and login_path and urlparse(page.url).path.rstrip("/") == login_path != target_path:
                     on_login = True  # sent to a signed-in page, ended at the login address
+                if test.requires_auth and _at_recorded_login(page.url, ctx, test):
+                    on_login = True
             except Exception:
                 on_login = False
             step_dumps = [st.model_dump() if hasattr(st, "model_dump") else st for st in steps]
@@ -667,7 +699,8 @@ class PlaywrightAdapter(ExecutionAdapter):
             if test.requires_auth:
                 try:
                     await wait_for_stable(page, 300, 3000)
-                    raw["ended_on_login"] = bool(await page.locator("input[type=password]").locator("visible=true").count())
+                    raw["ended_on_login"] = bool(await page.locator("input[type=password]").locator("visible=true").count()) \
+                        or _at_recorded_login(page.url, ctx, test)
                 except Exception:
                     pass
             challenge = await detect_challenge(page) if failure.kind not in ("scope", "environment") else ""

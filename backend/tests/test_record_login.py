@@ -449,7 +449,8 @@ def test_a_site_that_keeps_the_sign_in_in_the_page_is_explored_and_tested_signed
         m = asyncio.run(Crawler(cfg).run())
         signed = {p["route"]: p.get("requires_auth") for p in m["pages"] if p.get("discovered_in") == "authenticated"}
         assert m["authentication"]["status"] == "authenticated", m["authentication"]
-        assert signed.get("/bank#/transactions") is True, signed
+        assert signed.get("/bank#/transactions") is True, [(p["route"], p.get("auth_check"), p.get("headings"), p.get("visible_text"))
+                                                             for p in m["pages"]]
 
         steps = [{"action": "goto", "value": "/bank#/transactions"}, {"action": "assert_text", "value": "Deposit 100"}]
         test = ExecutableTest("T", "T", "T", 1, "Transactions list a deposit", "functional", "P2", steps, {}, "x",
@@ -470,3 +471,102 @@ def test_a_site_that_keeps_the_sign_in_in_the_page_is_explored_and_tested_signed
         asyncio.run(PlaywrightAdapter().execute([test], ctx))
     final = next(r for r in results if r["is_final"])
     assert final["status"] == "PASSED" and not (final.get("environment") or {}).get("verification"), final.get("error_message")
+
+
+def test_a_shop_that_appears_at_the_login_address_is_explored_and_tested_signed_in():
+    """Final goal, part C (QA Practice): after signing in, the shop is drawn at the login's own address and the sign-in
+    lives only in the open page. Opening that address again must not load it again (that would sign out): discovery
+    maps the shop, marks it as needing the login, leaves public pages public, and a test and its independent re-check
+    both run signed in."""
+    from app.services.discovery.crawler import Crawler, DiscoveryConfig
+    from app.services.execution.adapter import ExecutableTest, ExecutionContext, ExecutionSettings
+    from app.services.execution.browser import AuthConfig
+    from app.services.execution.playwright_adapter import PlaywrightAdapter
+    from app.services.scope import Scope
+
+    app = FastAPI(docs_url=None, redoc_url=None)
+
+    @app.get("/auth", response_class=HTMLResponse)
+    def auth_page():
+        return """<html lang="en"><head><title>Practice</title></head><body><a href="/about">About</a><div id="v"></div><script>
+          const v = document.getElementById('v');
+          v.innerHTML = '<h2>Login</h2><input id="e" aria-label="Email"><input id="p" type="password" aria-label="Password"><button id="go">Submit</button>';
+          document.getElementById('go').onclick = () => { if (document.getElementById('p').value === 'admin123') {
+            v.innerHTML = '<h2>Shopping cart</h2><p>Phone 100</p><p>Total: 100</p><button id="buy">Checkout</button> <a href="#" id="out">Log out</a>'; } };
+          </script></body></html>"""
+
+    @app.get("/about", response_class=HTMLResponse)
+    def about():
+        return "<html lang='en'><head><title>About</title></head><body><h1>About us</h1><a href='/auth'>Shop</a></body></html>"
+
+    with serve(app) as base:
+        recorded = {"start_url": base + "/auth",
+                    "steps": [{"action": "fill", "selectors": ["#e"], "value": "admin@admin.com", "name": "Email"},
+                              {"action": "fill", "selectors": ["#p"], "value": "admin123", "name": "Password", "secret": True},
+                              {"action": "click", "selectors": ["#go"], "name": "Submit"}],
+                    "check": {"url": base + "/auth", "login_url": base + "/auth", "logout_seen": True}, "memory_only": True}
+        state = {"cookies": [], "origins": [], "_memory_only": True}
+        auth = AuthConfig(auth_type="recorded", storage_state=state, recorded=recorded)
+        cfg = DiscoveryConfig(start_url=base + "/auth", allowed_domains=["127.0.0.1"], max_pages=10, capture_screenshots=False,
+                              use_sitemap=False, respect_robots=False, auth=auth)
+        m = asyncio.run(Crawler(cfg).run())
+        by = {p["route"]: p for p in m["pages"]}
+        assert m["authentication"]["status"] == "authenticated", m["authentication"]
+        shop = by["/auth"]
+        assert shop["requires_auth"] is True and "shopping cart" in (shop.get("visible_text") or "").lower(), \
+            (shop.get("auth_check"), shop.get("visible_text"))
+        assert by["/about"]["requires_auth"] is False, by["/about"].get("auth_check")
+
+        ok = ExecutableTest("T1", "T1", "T1", 1, "The cart shows its total", "functional", "P2",
+                            [{"action": "goto", "value": "/auth"}, {"action": "assert_text", "value": "Total: 100"}], {}, "x",
+                            "/auth", True, False)
+        bad = ExecutableTest("T2", "T2", "T2", 1, "The cart shows a discount", "functional", "P2",
+                             [{"action": "goto", "value": "/auth"}, {"action": "assert_text", "value": "Discount: 10"}], {}, "x",
+                             "/auth", True, False)
+        results = []
+
+        async def ev(*a):
+            return {"artifact_id": "x", "kind": a[2]}
+
+        async def sink(t, raw):
+            results.append({**raw, "test_key": t.test_key})
+
+        ctx = ExecutionContext("r", "RUN-T", base, Scope(["127.0.0.1"], allow_private=True),
+                               ExecutionSettings(retries=0, workers=1, session_spacing_ms=0, trace_on_failure=False),
+                               ev, sink, lambda: False, auth=AuthConfig(auth_type="recorded", recorded=recorded),
+                               auth_storage_state=state)
+        asyncio.run(PlaywrightAdapter().execute([ok, bad], ctx))
+    final = {r["test_key"]: r for r in results if r["is_final"]}
+    assert final["T1"]["status"] == "PASSED" and not final["T1"].get("ended_on_login"), final["T1"].get("error_message")
+    assert "Total: 100" in str(final["T1"]["environment"]["evidence"])
+    # The failure is re-checked signed in too: the text really is missing from the shop (not from a login page).
+    v = (final["T2"].get("environment") or {}).get("verification") or {}
+    assert v, {k: final["T2"].get(k) for k in ("status", "error_type", "error_message", "failure_kind", "url", "ended_on_login")}
+    assert final["T2"]["status"] == "FAILED" and v["independent"] == "agreed", v
+
+
+def test_report_says_plainly_when_signed_in_areas_were_not_tested():
+    """Final goal, item 6."""
+    from app.services.reports.builder import signed_in_summary
+
+    page = {"route": "/account", "requires_auth": True}
+    amap = {"authentication": {"status": "authenticated"}, "pages": [page, {"route": "/"}]}
+    row = {"requires_auth": True, "bucket": "passed"}
+    assert signed_in_summary({"pages": [{"route": "/"}]}, [], None) == {"status": "none", "text": ""}
+    good = signed_in_summary(amap, [row, {"requires_auth": False, "bucket": "passed"}], {"status": "ok"})
+    assert good["status"] == "tested" and good["text"].startswith("Signed-in areas tested: 1 test(s)")
+    cases = [
+        (amap, [row], {"status": "failed", "reason": "the recorded login no longer works"}, "not valid before the run"),
+        (amap, [row], {"status": "lost", "reason": "it ended"}, "lost during the run"),
+        ({"authentication": {"status": "failed", "reason": "wrong password"}, "pages": []}, [], None, "wrong password"),
+        ({"authentication": {"status": "authenticated"}, "pages": [{"route": "/"}]}, [], {"status": "ok"}, "no page that needs the login"),
+        (amap, [], {"status": "ok"}, "no test for them was run"),
+        (amap, [{"requires_auth": True, "bucket": "not_checked",
+                 "verification": {"reason": "the test was meant for a signed-in page but ended on a login page"}}],
+         {"status": "ok"}, "could sign in"),
+        (amap, [{"requires_auth": True, "bucket": "blocked", "error_message": "Authentication precondition failed"}],
+         {"status": "ok"}, "could sign in"),
+    ]
+    for m, rows, session, why in cases:
+        out = signed_in_summary(m, rows, session)
+        assert out["status"] == "not_tested" and out["text"].startswith("Signed-in areas not tested: ") and why in out["text"], out

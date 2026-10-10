@@ -42,8 +42,11 @@ _ORDER = [Severity.LOW, Severity.MEDIUM, Severity.HIGH, Severity.CRITICAL]
 
 
 def classify_error(kind: str, message: str, *, network_failures: list[dict], console_errors: list[dict],
-                   final_url: str, requires_auth: bool, step_action: str) -> tuple[str, float]:
-    """Return (error_type, confidence in the label)."""
+                   final_url: str, requires_auth: bool, step_action: str,
+                   ended_on_login: bool | None = None) -> tuple[str, float]:
+    """Return (error_type, confidence in the label). `ended_on_login`: what the browser saw at the end of a signed-in
+    test (a login form, or the recorded login's own address); when known it replaces the guess from the address, which
+    is wrong for a signed-in page whose own address looks like a login (/auth_ecommerce.html)."""
     if _ENV_PATTERNS.search(message or ""):
         return ErrorType.ENVIRONMENT.value, 0.9
     base = _KIND_TO_ERROR.get(kind, ErrorType.UNKNOWN)
@@ -60,7 +63,8 @@ def classify_error(kind: str, message: str, *, network_failures: list[dict], con
     if base == ErrorType.AUTHENTICATION:
         return base.value, 0.85
     # Redirected to a login page while an authenticated test was running -> auth problem.
-    if requires_auth and _LOGIN_URL.search(final_url or "") and step_action != "goto":
+    looks_signed_out = bool(_LOGIN_URL.search(final_url or "")) if ended_on_login is None else ended_on_login
+    if requires_auth and looks_signed_out and step_action != "goto":
         return ErrorType.AUTHENTICATION.value, 0.7
     if auth_errors and base in (ErrorType.ASSERTION, ErrorType.LOCATOR):
         return ErrorType.AUTHENTICATION.value, 0.6
@@ -124,6 +128,7 @@ def normalize(raw: dict[str, Any], *, priority: str, category: str, requires_aut
             raw.get("failure_kind", ""), raw.get("error_message", ""),
             network_failures=raw.get("network_failures", []), console_errors=raw.get("console_errors", []),
             final_url=raw.get("url", ""), requires_auth=requires_auth, step_action=raw.get("failed_action", ""),
+            ended_on_login=raw.get("ended_on_login"),
         )
         raw["error_type"] = raw.get("error_type") or et
         raw["confidence"] = conf

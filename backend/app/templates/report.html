@@ -93,6 +93,7 @@
       <div class="small muted" style="margin-top:4px">Quality score 0–100{% if qs.grade_capped %} ({{ qs.grade_capped }}){% endif %} · {{ qs.basis }}</div>
     </div>
   </div>
+  {% if ov.signed_in and ov.signed_in.text %}<p style="margin:8px 0;padding:8px 10px;border-left:4px solid {{ '#2e7d32' if ov.signed_in.status == 'tested' else '#c62828' }};background:#f6f6f6"><b>{{ ov.signed_in.text }}</b></p>{% endif %}
   {% set hc = r.headline %}{% set hb = hc.by_bucket %}
   <div class="tiles" style="grid-template-columns: repeat(7, 1fr)">
     <div class="tile"><div class="v">{{ hc.total }}</div><div class="l">Test cases run</div></div>

@@ -228,7 +228,25 @@ async def _locate(page, selectors: list[str], timeout_ms: int):
 
 async def sign_in_on_page(page, recorded: dict) -> tuple[bool, str]:
     """Repeat the recorded steps in this page and wait for the signed-in page. (signed in, reason if not).
-    Used on its own for sites that keep the sign-in only in the open page: each test signs in in its own page."""
+    Used on its own for sites that keep the sign-in only in the open page: each test signs in in its own page.
+    A page that did not load fully the first time (a control of the login is missing) is tried once more."""
+    ok, reason = False, ""
+    for _ in range(2):
+        try:
+            ok, reason = await _sign_in_once(page, recorded)
+        except Exception as exc:
+            ok, reason = False, f"replaying the recorded login failed: {str(exc).splitlines()[0][:120]}"
+        if ok or not ("could not be found" in reason or "net::" in reason or "Timeout" in reason):
+            break
+        try:
+            await page.wait_for_timeout(1000)
+            await page.goto("about:blank")
+        except Exception:
+            pass
+    return ok, reason
+
+
+async def _sign_in_once(page, recorded: dict) -> tuple[bool, str]:
     check = recorded.get("check") or {}
     await page.goto(recorded["start_url"], wait_until="domcontentloaded", timeout=30000)
     await wait_for_stable(page, 400, 5000)

@@ -351,6 +351,7 @@ class Crawler:
         self._timeout_scale = 1
         self.deadline = 0.0
         self._phase_share = False
+        self._signin_url, self._signin_recorded = "", {}
         self._keep_page_memory = False  # a sign-in kept only in the open page: never reload between in-page routes
         self.time_budget_reached = False  # linked non-HTML resources (feeds, PDFs, JSON)
         self.element_counter = 0
@@ -542,6 +543,8 @@ class Crawler:
                                     self.errors.append({"stage": "authentication", "error": why})
                                     break
                                 self._keep_page_memory = True
+                                self._signin_url, self._signin_recorded = page.url, phase_auth.recorded
+                                await page.evaluate("() => { window.__qaSignedInHere = true; }")
                                 seeds.insert(0, (normalize_url(page.url), 0, None))
                             auth_status = "authenticated"  # health-checked just before discovery started
                             check = ((phase_auth.recorded or {}).get("check") or {}).get("url")
@@ -668,7 +671,8 @@ class Crawler:
                             had_login = bool((p.get("signals") or {}).get("password_fields"))
                             # None of the headings it has signed in are there signed out: a visitor sees something
                             # else (a login without a password field, such as choosing a name; proof run 5).
-                            heads = {h.strip().lower() for h in (p.get("headings") or [])[:6] if h and h.strip()}
+                            heads = {t.strip().lower() for t in ((h.get("text") if isinstance(h, dict) else h) or ""
+                                                                 for h in (p.get("headings") or [])[:6]) if t.strip()}
                             shown = {h.strip().lower() for h in await page.evaluate(
                                 "() => Array.from(document.querySelectorAll('h1,h2,h3')).filter(e => e.offsetParent)"
                                 ".map(e => e.innerText)")}
@@ -685,7 +689,8 @@ class Crawler:
                                                       or other_page or logout_gone or mostly_missing)
                             p["auth_check"] = {**p.get("auth_check", {}), "method": "anonymous_browser",
                                                "redirect": route_of(page.url) if moved else "", "login_shown": login_shown}
-                        except Exception:
+                        except Exception as exc:  # stays "needs login" (the safe default); the reason is kept
+                            p["auth_check"] = {**p.get("auth_check", {}), "error": str(exc).splitlines()[0][:160]}
                             continue
                 finally:
                     await page.close()
@@ -759,9 +764,10 @@ class Crawler:
                 continue
             visited.add(final)
             old = next((pp for pp in pages if pp["page_key"] == recorded.get(final)), None) if final in recorded else None
+            asked = lambda pg: bool((pg.get("signals") or {}).get("password_fields"))  # noqa: E731
             if old is not None and phase == "authenticated" and (is_error_page(old) or (
-                    "login" in (old.get("page_kinds") or []) and "login" not in (info.get("page_kinds") or []))) \
-                    and not is_error_page(info):
+                    "login" in (old.get("page_kinds") or []) and "login" not in (info.get("page_kinds") or []))
+                    or (asked(old) and not asked(info))) and not is_error_page(info):
                 # Seen signed out as an error or a login screen, it is a real page once signed in (release bar: ParaBank's
                 # account pages answered 500 signed out and were never mapped). Keep its key, take the signed-in page.
                 info.update(page_key=old["page_key"], discovered_in=phase, requires_auth=True)
@@ -798,6 +804,34 @@ class Crawler:
         if self.cfg.page_delay_ms > 0:
             await asyncio.sleep(self.cfg.page_delay_ms / 1000 * random.uniform(0.8, 1.2))
 
+    async def _memory_goto(self, page: Page, url: str) -> bool:
+        """For a site that keeps the sign-in only in the open page: reach `url` without loading its document again,
+        signing in again by the recorded steps when the page has been loaded since (every load signs it out).
+        True when the page is now at `url`, signed in; False when this does not apply (the caller loads the page)."""
+        from app.services.execution.actions import same_document
+
+        if not (self._keep_page_memory and same_document(self._signin_url, url)):
+            return False
+        try:
+            alive = same_document(page.url, url) and await page.evaluate("() => window.__qaSignedInHere === true")
+            if not alive:
+                from app.services.discovery.crawler_signin import sign_in_here
+
+                ok, _ = await sign_in_here(page, self._signin_recorded, self._mutation_guard)
+                if not ok:
+                    return False
+                await page.evaluate("() => { window.__qaSignedInHere = true; }")
+            if urlparse(page.url).fragment != urlparse(url).fragment:
+                await page.evaluate("(h) => { location.hash = h; }", urlparse(url).fragment)
+                await page.wait_for_timeout(300)
+            check = (self._signin_recorded or {}).get("check") or {}
+            if normalize_url(url) in {normalize_url(u) for u in (check.get("login_url"), (self._signin_recorded or {}).get("start_url")) if u}:
+                # Opening the login screen may end the sign-in inside the app: sign in again before the next page.
+                await page.evaluate("() => { window.__qaSignedInHere = false; }")
+            return True
+        except Exception:
+            return False
+
     async def _visit(self, page: Page, url: str, depth: int, index: int) -> dict | None:
         telemetry = PageTelemetry(secrets=self.secrets, classifier=self.origins)
         telemetry.attach(page)
@@ -806,7 +840,9 @@ class Crawler:
         try:
             if urlparse(page.url).path == urlparse(url).path and page.url != "about:blank" and not self._keep_page_memory:
                 await page.goto("about:blank")  # another #/route of the same single-page app: load it fresh
-            resp = await page.goto(url, wait_until="domcontentloaded", timeout=self.cfg.page_timeout_ms * self._timeout_scale)
+            kept = await self._memory_goto(page, url)
+            resp = None if kept else await page.goto(url, wait_until="domcontentloaded",
+                                                     timeout=self.cfg.page_timeout_ms * self._timeout_scale)
             status = resp.status if resp else None
             headers = {k.lower(): v for k, v in ((resp.headers if resp else {}) or {}).items()}
             if not self.scope.is_url_allowed(page.url):
@@ -1026,7 +1062,8 @@ class Crawler:
             if not f.get("empty_submit"):
                 await self._pace()
                 await page.goto("about:blank")
-                await page.goto(url, wait_until="domcontentloaded", timeout=self.cfg.page_timeout_ms)
+                if not await self._memory_goto(page, url):
+                    await page.goto(url, wait_until="domcontentloaded", timeout=self.cfg.page_timeout_ms)
                 await wait_for_stable(page)
                 await handle_overlays(page, self.overlay_policy)
                 self._guard_on, self._guard_trigger = True, (f.get("submit_name") or "form")[:80]
@@ -1043,7 +1080,8 @@ class Crawler:
                     self._guard_on = False
             await self._pace()
             await page.goto("about:blank")
-            await page.goto(url, wait_until="domcontentloaded", timeout=self.cfg.page_timeout_ms)
+            if not await self._memory_goto(page, url):
+                await page.goto(url, wait_until="domcontentloaded", timeout=self.cfg.page_timeout_ms)
             await wait_for_stable(page)
             await handle_overlays(page, self.overlay_policy)
             self._guard_on, self._guard_trigger = True, (f.get("submit_name") or "form")[:80]
@@ -1088,7 +1126,8 @@ class Crawler:
             # Via a blank page: going to the same URL (or another #/route of a single-page app) would not reload it.
             await page.goto("about:blank")
             telemetry.attach(page)
-            await page.goto(url, wait_until="domcontentloaded", timeout=self.cfg.page_timeout_ms)
+            if not await self._memory_goto(page, url):
+                await page.goto(url, wait_until="domcontentloaded", timeout=self.cfg.page_timeout_ms)
             try:
                 await page.wait_for_load_state("networkidle", timeout=3000)
             except Exception:
@@ -1167,7 +1206,8 @@ class Crawler:
         async def fresh() -> None:
             await self._pace()
             await page.goto("about:blank")  # a real reload, also for single-page-app routes
-            await page.goto(url, wait_until="domcontentloaded", timeout=self.cfg.page_timeout_ms)
+            if not await self._memory_goto(page, url):
+                await page.goto(url, wait_until="domcontentloaded", timeout=self.cfg.page_timeout_ms)
             try:
                 await page.wait_for_load_state("networkidle", timeout=3000)
             except Exception:

@@ -377,6 +377,7 @@ def build_report_data(db: Session, run: TestRun) -> dict:
                      "not_checked": insights.get("not_checked", []),
                      "possible_issues": insights.get("possible_issues", []),
                      "session": session_summary((run.config or {}).get("session")),
+                     "signed_in": signed_in_summary(app_map, human_rows, (run.config or {}).get("session")),
                      "test_maintenance": insights["test_maintenance"], "needs_review": insights["needs_review"],
                      "not_evaluated": insights["not_evaluated"],
                      "assessment": insights["assessment"],
@@ -570,6 +571,43 @@ def session_summary(session: dict | None) -> str:
     n = session.get("renewals") or 0
     return (f"Signed-in session ({kind}): checked before the run and held for the whole run"
             + (f"; it ended {n} time(s) and was renewed by replaying the recorded login" if n else "") + ".")
+
+
+def signed_in_summary(app_map: dict | None, rows: list[dict], session: dict | None) -> dict:
+    """Whether the signed-in part of the site was tested in this run, in one plain statement (final goal, item 6).
+    {"status": "tested" | "not_tested" | "none", "text"}. "none": no login was configured for the run. It is "tested"
+    only when sign-in was proven: a valid session, pages that need the login, and tests that ran on them signed in."""
+    app_map = app_map or {}
+    auth = app_map.get("authentication") or {}
+    configured = bool(session) or auth.get("status") in ("authenticated", "failed", "configured")
+    if not configured:
+        return {"status": "none", "text": ""}
+
+    def no(why: str) -> dict:
+        return {"status": "not_tested", "text": f"Signed-in areas not tested: {why}. No result in this report is for a "
+                                                "signed-in page, and none is scored as one."}
+
+    if session and session.get("status") == "failed":
+        return no(f"the sign-in was not valid before the run ({session.get('reason') or 'no session'})")
+    if auth.get("status") == "failed":
+        return no(f"signing in failed during discovery ({(auth.get('reason') or 'no reason recorded').splitlines()[0][:160]})")
+    pages = [p for p in app_map.get("pages", []) if p.get("requires_auth")]
+    if not pages:
+        return no("signing in worked, but no page that needs the login was found")
+    signed = [r for r in rows if r.get("requires_auth") and r.get("bucket") != "skipped"]
+    ended_out = [r for r in signed if "ended on a login page" in str((r.get("verification") or {}).get("reason", ""))
+                 or (r.get("bucket") == "blocked" and "Authentication precondition" in str(r.get("error_message", "")))]
+    ran = [r for r in signed if r not in ended_out and r.get("bucket") not in ("blocked", "environment")]
+    if session and session.get("status") == "lost":
+        return no(f"the sign-in was lost during the run and could not be renewed ({session.get('reason') or 'it ended'})")
+    if not signed:
+        return no(f"{len(pages)} page(s) that need the login were found, but no test for them was run")
+    if not ran:
+        return no(f"none of the {len(signed)} test(s) for signed-in pages could sign in")
+    text = f"Signed-in areas tested: {len(ran)} test(s) ran signed in, on {len(pages)} page(s) that need the login."
+    if ended_out:
+        text += f" {len(ended_out)} more could not sign in or ended signed out; they are not scored."
+    return {"status": "tested", "text": text}
 
 
 def discovery_notes(app_map: dict) -> list[str]:
