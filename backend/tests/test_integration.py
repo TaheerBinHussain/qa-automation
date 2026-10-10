@@ -1144,3 +1144,34 @@ def test_a_new_exploration_retires_explored_tests_it_did_not_produce_again(clien
     assert state["old"][0] is False and "outdated" in state["old"][1] and len(out["retired_outdated"]) == 1
     assert state["kept"][0] is True and state["mine"][0] is True  # produced again; edited by a person
     assert "Explored: the home page shows the new banner" in titles
+
+
+def test_a_retired_explored_test_is_replaced_by_the_new_one_for_the_same_scenario(client, app_map):
+    """Found when regenerating Toolshop: the new explored tests were dropped as duplicates of the tests being retired."""
+    from app.db.session import SessionLocal
+    from app.models import TestCase
+    from app.models.enums import JobType
+    from app.services import jobs
+    from app.services.generation.validator import validate_test
+    from app.services.scope import Scope
+    from app.services.storage import get_storage
+    from app.services.test_cases import create_test_case
+    from app.workers.handlers import handle_validation
+
+    h, pid, target, env, dr_id, org_id = _seed_project_with_map(client, app_map)
+    spec = lambda text: {"title": "Explored: what the home page shows", "category": "functional", "expected_result": text,  # noqa: E731
+                         "steps": [{"action": "goto", "value": "/"}, {"action": "assert_text", "value": text}]}
+    with SessionLocal() as db:
+        s0, rep = validate_test(spec("Old text"), app_map, Scope(["localhost"], allow_private=True), "http://localhost:8088")
+        old_id = create_test_case(db, pid, s0, origin="ai_explored", report=rep).id
+        db.commit()
+        payload = {"discovery_run_id": dr_id, "candidates": [{"spec": spec("New text"), "origin": "ai_explored", "generation_id": None}]}
+        obj = get_storage().put(f"projects/{pid}/generation/test2/candidates.json", json.dumps(payload).encode(), "application/json")
+        job = jobs.create_job(db, JobType.TEST_VALIDATION, org_id=org_id, project_id=pid, input={"candidates_key": obj.key})
+        db.commit()
+        out = handle_validation(db, job)
+        db.commit()
+        live = [(t.expected_result, t.status) for t in db.scalars(select(TestCase).where(
+            TestCase.project_id == pid, TestCase.origin == "ai_explored", TestCase.is_enabled.is_(True)))]
+        assert db.get(TestCase, old_id).is_enabled is False
+    assert len(out["created"]) == 1 and live == [("New text", "approved")], (out["duplicates"], live)

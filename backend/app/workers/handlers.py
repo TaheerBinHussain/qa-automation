@@ -494,6 +494,9 @@ def handle_validation(db: Session, job: Job) -> dict:
     ex_hash, ex_titles = existing_hashes(db, project.id)
     existing = list(db.scalars(select(TestCase).where(TestCase.project_id == project.id, TestCase.deleted_at.is_(None))))
     ex_scenarios = {scenario_key({"category": t.category}, t.steps or [], indexes): t.test_key for t in existing}
+    # A retired test is replaced by what this generation produced, not counted as "already there".
+    gone = set(retired)
+    ex_hash, ex_titles, ex_scenarios = ({k: v for k, v in d.items() if v not in gone} for d in (ex_hash, ex_titles, ex_scenarios))
     dups = dedupe([(v[0], v[2]) for v in validated], ex_hash, ex_titles, ex_scenarios)
     # Keep the suite proportionate: at most N test cases per test condition (existing ones included).
     limit = int(project.settings.get("max_tests_per_condition", 8))
