@@ -19,7 +19,8 @@ export default function Discovery() {
       <Card title="Application discovery" actions={can("editor") && (
         <div className="flex items-center gap-3">
           <Check label="Generate tests when done" checked={autoGen} onChange={setAutoGen} />
-          <Button variant="primary" busy={busy === "start"} onClick={() => run("start", async () => { await api(`/projects/${project.id}/discovery`, { body: { auto_generate: autoGen } }); setSel(null); list.reload(); }, "Discovery started")} hint="Open the site in an isolated browser, map pages, elements and forms, and safely click buttons to learn its behaviour">Start discovery</Button>
+          <Button variant="primary" busy={busy === "all"} onClick={() => run("all", async () => { await api(`/projects/${project.id}/discovery`, { body: { auto_generate: true, auto_run: true } }); setSel(null); list.reload(); }, "Started: discovery, then tests, then a run and its report")} hint="No manual step: map the site, generate and auto-approve the tests, run them and produce the report (unless this project holds tests for review)">Run everything</Button>
+          <Button busy={busy === "start"} onClick={() => run("start", async () => { await api(`/projects/${project.id}/discovery`, { body: { auto_generate: autoGen } }); setSel(null); list.reload(); }, "Discovery started")} hint="Open the site in an isolated browser, map pages, elements and forms, and safely click buttons to learn its behaviour">Start discovery</Button>
         </div>
       )}>
         <p className="text-sm text-ink-muted">An isolated browser crawls the target within the configured scope, maps pages, interactive elements, forms, observable validation, navigation, network/API calls and console errors, and produces the normalized Application Map. Destructive controls and logout links are never followed; out-of-scope requests are blocked.</p>

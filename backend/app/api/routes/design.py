@@ -48,7 +48,7 @@ from app.services.inputs.openapi import extract_endpoints, load_spec
 from app.services.inputs.requirements import extract_text, parse_requirements, parse_structured
 from app.services.scope import Scope
 from app.services.storage import get_storage
-from app.services.test_cases import create_test_case, existing_hashes, update_test_case
+from app.services.test_cases import approve, create_test_case, existing_hashes, update_test_case
 from app.services.usage import enforce_limit
 
 router = APIRouter(tags=["test design"])
@@ -258,7 +258,8 @@ def start_discovery(project_id: str, body: DiscoveryIn, p: Principal = Depends(g
     db.add(dr)
     db.flush()
     job = jobsvc.create_job(db, JobType.DISCOVERY, org_id=project.org_id, project_id=project.id, discovery_run_id=dr.id,
-                            input={"auto_generate": body.auto_generate, "max_tests": body.max_tests}, created_by=p.user_id)
+                            input={"auto_generate": body.auto_generate or body.auto_run, "auto_run": body.auto_run,
+                                   "max_tests": body.max_tests}, created_by=p.user_id)
     dr.job_id = job.id
     audit(db, action="discovery.started", actor=p.actor(), org_id=p.org_id, project_id=project.id,
           entity_type="discovery_run", entity_id=dr.id, details={"target": target.url})
@@ -484,40 +485,7 @@ def edit_test(test_id: str, body: TestCaseUpdate, p: Principal = Depends(get_pri
 
 
 def _approve(db: Session, tc: TestCase, p: Principal, mode: str = "individual") -> tuple[bool, str]:
-    if tc.deleted_at:
-        return False, "deleted"
-    if mode == "bulk" and "needs-review" in (tc.tags or []):
-        # A hypothesis or a test that cannot act as written must be looked at on its own, never waved through.
-        reasons = [i.removeprefix("Needs review: ") for i in tc.validation_issues if i.startswith("Needs review: ")]
-        return False, "needs individual review: " + ("; ".join(reasons) or "flagged during validation")
-    if tc.validated_at is None:
-        return False, "not validated"
-    blocking = [i for i in tc.validation_issues if "no assertion" in i or "excluded path" in i or "does not start" in i]
-    # Scope is checked again now, not taken from validation time: a DNS failure then must not block the test forever,
-    # and a URL outside the allowlist must block it whatever the stored wording.
-    target = db.scalars(select(Target).where(Target.project_id == tc.project_id).order_by(Target.created_at)).first()
-    if target is not None:
-        sc = Scope(allowed_domains=target.allowed_domains, excluded_paths=target.excluded_paths)
-        env = db.get(Environment, target.environment_id) if target.environment_id else None
-        base = (env.base_url if env else "") or target.url
-        for st in tc.steps or []:
-            v = str(st.get("value") or "")
-            if st.get("action") in ("goto", "api_request") and v and "{{" not in v:
-                url = urljoin(base, v)
-                if not sc.is_url_allowed(url):
-                    blocking.append(f"{v}: {sc.explain(url) or 'outside the allowed scope'}")
-                    break
-    if blocking:
-        return False, "; ".join(blocking)
-    if any("[NOT CONVERTED]" in (s.get("description") or "") for s in tc.steps):
-        return False, "contains unconverted imported steps; edit them first"
-    tc.status = "approved"
-    tc.approved_by = p.user_id
-    tc.approved_at = datetime.now(timezone.utc)
-    tc.approval_mode = mode
-    if not tc.is_destructive:
-        tc.is_enabled = True
-    return True, ""
+    return approve(db, tc, mode=mode, user_id=p.user_id)
 
 
 @router.post("/tests/{test_id}/approve", response_model=TestCaseOut)

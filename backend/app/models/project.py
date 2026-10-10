@@ -21,6 +21,9 @@ DEFAULT_PROJECT_SETTINGS: dict = {
     "test_timeout_ms": 120000,
     "navigation_timeout_ms": 45000,
     "allow_destructive": False,
+    # Generated tests are approved by the platform ("auto-approved") so a run needs no manual step. True: hold them for
+    # a person's approval instead.
+    "review_before_run": False,
     "browsers": ["chromium"],
     "viewports": [{"name": "desktop", "width": 1366, "height": 768}],
     "max_tests_per_generation": 40,

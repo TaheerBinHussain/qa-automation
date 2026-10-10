@@ -98,7 +98,7 @@ export default function Tests() {
                 <td className="px-2 py-1.5 tabular-nums" title="Number of checks (verifications) this test case performs">{nChecks(t)}</td>
                 <td className="px-2 py-1.5">{t.category}</td>
                 <td className="px-2 py-1.5">{t.priority}</td>
-                <td className="px-2 py-1.5"><StatusBadge status={t.status} /></td>
+                <td className="px-2 py-1.5"><StatusBadge status={t.status} />{(t as any).approval_mode === "auto" && <div className="text-[10px] text-ink-muted">auto-approved</div>}</td>
                 <td className="px-2 py-1.5"><Badge tone={t.origin === "ai_generated" ? "ai" : "neutral"}>{t.origin.replace("_", " ")}</Badge></td>
                 <td className="px-2 py-1.5 tabular-nums">{Math.round(t.confidence * 100)}%</td>
                 <td className="space-x-1 px-2 py-1.5">

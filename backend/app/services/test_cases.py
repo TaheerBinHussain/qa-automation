@@ -113,3 +113,56 @@ def existing_hashes(db: Session, project_id: str) -> tuple[dict[str, str], dict[
                       .where(TestCase.project_id == project_id, TestCase.deleted_at.is_(None))).all()
     return ({r.dedupe_hash: r.test_key for r in rows if r.dedupe_hash},
             {title_key(r.title): r.test_key for r in rows})
+
+
+def approve(db: Session, tc: TestCase, *, mode: str = "individual", user_id: str | None = None) -> tuple[bool, str]:
+    """Approve a test so it can run. (approved, reason if not). `mode`: "individual" (a person approved this test),
+    "bulk" (a person approved several in one action) or "auto" (approved by the platform after validation, with no
+    person involved; shown as "auto-approved" wherever the approval is shown). A test flagged for review is never
+    approved in bulk or automatically."""
+    from urllib.parse import urljoin
+
+    from app.models import Environment, Target
+    from app.services.scope import Scope
+
+    if tc.deleted_at:
+        return False, "deleted"
+    if mode in ("bulk", "auto") and "needs-review" in (tc.tags or []):
+        # A hypothesis or a test that cannot act as written must be looked at on its own, never waved through.
+        reasons = [i.removeprefix("Needs review: ") for i in tc.validation_issues if i.startswith("Needs review: ")]
+        return False, "needs individual review: " + ("; ".join(reasons) or "flagged during validation")
+    if tc.validated_at is None:
+        return False, "not validated"
+    blocking = [i for i in tc.validation_issues if "no assertion" in i or "excluded path" in i or "does not start" in i]
+    # Scope is checked again now, not taken from validation time: a DNS failure then must not block the test forever,
+    # and a URL outside the allowlist must block it whatever the stored wording.
+    target = db.scalars(select(Target).where(Target.project_id == tc.project_id).order_by(Target.created_at)).first()
+    if target is not None:
+        sc = Scope(allowed_domains=target.allowed_domains, excluded_paths=target.excluded_paths)
+        env = db.get(Environment, target.environment_id) if target.environment_id else None
+        base = (env.base_url if env else "") or target.url
+        for st in tc.steps or []:
+            v = str(st.get("value") or "")
+            if st.get("action") in ("goto", "api_request") and v and "{{" not in v:
+                url = urljoin(base, v)
+                if not sc.is_url_allowed(url):
+                    blocking.append(f"{v}: {sc.explain(url) or 'outside the allowed scope'}")
+                    break
+    if blocking:
+        return False, "; ".join(blocking)
+    if any("[NOT CONVERTED]" in (s.get("description") or "") for s in tc.steps):
+        return False, "contains unconverted imported steps; edit them first"
+    if mode == "auto" and (tc.is_destructive or not tc.is_enabled):
+        return False, "destructive or disabled tests are never approved automatically"
+    tc.status = "approved"
+    tc.approved_by = user_id
+    tc.approved_at = datetime.now(timezone.utc)
+    tc.approval_mode = mode
+    if not tc.is_destructive:
+        tc.is_enabled = True
+    return True, ""
+
+
+def review_before_run(project_settings: dict | None) -> bool:
+    """The optional per-project review switch (off by default): generated tests then wait for a person's approval."""
+    return bool((project_settings or {}).get("review_before_run", False))

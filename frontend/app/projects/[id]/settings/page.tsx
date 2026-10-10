@@ -41,7 +41,7 @@ export default function ProjectSettings() {
     <div className="space-y-4">
       <Card title="General & execution settings" actions={editable && <Button variant="primary" busy={busy === "s"} onClick={() => run("s", async () => {
         const settings: any = {};
-        for (const k of ["screenshot_every_step", "trace_on_failure", "video_enabled", "retries", "workers", "step_timeout_ms", "test_timeout_ms", "navigation_timeout_ms", "max_tests_per_generation", "ai_enabled", "ai_budget_usd_per_run", "max_ai_tests_per_run", "report_title", "auto_analyze", "auto_report", "allow_destructive", "retry_on"]) settings[k] = (f as any)[k] === "" ? null : (f as any)[k];
+        for (const k of ["screenshot_every_step", "trace_on_failure", "video_enabled", "retries", "workers", "step_timeout_ms", "test_timeout_ms", "navigation_timeout_ms", "max_tests_per_generation", "ai_enabled", "ai_budget_usd_per_run", "max_ai_tests_per_run", "report_title", "auto_analyze", "auto_report", "review_before_run", "allow_destructive", "retry_on"]) settings[k] = (f as any)[k] === "" ? null : (f as any)[k];
         if (!can("admin")) delete settings.allow_destructive;
         await api(`/projects/${project.id}`, { method: "PATCH", body: { name: f.name, description: f.description, retention_days: f.retention_days === "" ? null : f.retention_days, settings } });
         reload();
@@ -74,6 +74,7 @@ export default function ProjectSettings() {
             <Check label="Use AI (test ideas and failure explanations)" hint="Off: only rule-based tests and analysis; the report says AI was turned off. A $0 spend limit also turns AI off." checked={f.ai_enabled !== false} onChange={(v) => setF({ ...f, ai_enabled: v })} />
             <Check label="Analyze failures automatically" checked={f.auto_analyze} onChange={(v) => setF({ ...f, auto_analyze: v })} />
             <Check label="Generate report automatically" checked={f.auto_report} onChange={(v) => setF({ ...f, auto_report: v })} />
+            <Check label="Review generated tests before they run" hint="Off (default): generated tests are approved by the platform and shown as auto-approved, so a run needs no manual step. On: they wait as drafts for a person's approval." checked={!!f.review_before_run} onChange={(v) => setF({ ...f, review_before_run: v })} />
             {can("admin") && <Check label="Allow destructive tests in runs" hint="Admins only. Destructive tests remain disabled individually until enabled." checked={f.allow_destructive} onChange={(v) => setF({ ...f, allow_destructive: v })} />}
           </div>
         </div>

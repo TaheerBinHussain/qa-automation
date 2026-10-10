@@ -60,7 +60,7 @@ from app.services.llm.client import cap
 from app.services.reports.builder import build_report_data, render_pdf
 from app.services.scope import Scope
 from app.services.storage import get_storage
-from app.services.test_cases import condition_for, create_test_case, existing_hashes
+from app.services.test_cases import approve, condition_for, create_test_case, existing_hashes, review_before_run
 from app.services.usage import record_usage
 from app.services.webhooks import emit
 
@@ -236,7 +236,8 @@ def handle_discovery(db: Session, job: Job) -> dict:
             select(TestCase).where(TestCase.project_id == project.id, TestCase.deleted_at.is_(None)))):
         _chain(db, job, JobType.REQUIREMENT_PROCESSING, {"reason": "convert imported manual tests"})
     if job.input.get("auto_generate") and dr.status in ("completed", "partial"):
-        _chain(db, job, JobType.TEST_GENERATION, {"discovery_run_id": dr.id, "max_tests": job.input.get("max_tests")})
+        _chain(db, job, JobType.TEST_GENERATION, {"discovery_run_id": dr.id, "max_tests": job.input.get("max_tests"),
+                                                  "auto_run": bool(job.input.get("auto_run"))})
     if dr.status == "failed":
         # The job must not say "succeeded" when nothing was mapped: the dashboard shows this reason.
         raise NonRetryableError(no_pages_reason(app_map))
@@ -389,7 +390,8 @@ def handle_generation(db: Session, job: Job) -> dict:
           entity_id=job.id, details={"candidates": len(candidates), "rejected": len(outcome.rejected),
                                      "llm_used": outcome.llm_used, "conflicts": len(outcome.conflicts)})
     db.commit()
-    _chain(db, job, JobType.TEST_VALIDATION, {"candidates_key": obj.key, "discovery_run_id": payload["discovery_run_id"]})
+    _chain(db, job, JobType.TEST_VALIDATION, {"candidates_key": obj.key, "discovery_run_id": payload["discovery_run_id"],
+                                              "auto_run": bool(job.input.get("auto_run"))})
     return {"candidates": len(candidates), "rejected": len(outcome.rejected), "llm_used": outcome.llm_used,
             "llm_error": outcome.llm_error, "conflicts": outcome.conflicts[:50], "coverage_notes": outcome.coverage_notes[:20],
             "assumptions": outcome.assumptions[:20], "generation_ids": outcome.generation_ids, "candidates_key": obj.key,
@@ -455,6 +457,9 @@ def handle_validation(db: Session, job: Job) -> dict:
 
     indexes = build_index(app_map)
     has_creds = bool(env and env.credential_id)
+    held_for_review = review_before_run(project.settings)
+    auto_approved: list[str] = []
+    not_approved: list[dict] = []
     validated = []
     for i, c in enumerate(payload["candidates"]):
         spec, rep = validate_test(dict(c["spec"]), app_map, scope, base_url, indexes=indexes, has_credentials=has_creds)
@@ -509,10 +514,18 @@ def handle_validation(db: Session, job: Job) -> dict:
         tmp_to_key[tid] = tc.test_key
         created.append(tc.test_key)
         blocked += int(rep.blocking)
+        if not held_for_review:
+            # Final goal, part D: no manual step in a normal run. Approved by the platform, and labelled so.
+            ok, why = approve(db, tc, mode="auto")
+            (auto_approved if ok else not_approved).append(tc.test_key if ok else {"test_id": tc.test_key, "reason": why})
     audit(db, action="tests.validated", org_id=project.org_id, project_id=project.id, entity_type="job", entity_id=job.id,
           details={"created": len(created), "duplicates": len(duplicates), "over_condition_cap": len(over_cap),
                    "blocking_issues": blocked})
-    out = {"created": created, "retired_outdated": retired, "duplicates": duplicates, "over_condition_cap": over_cap[:100], "blocking_issues": blocked,
+    if auto_approved or not_approved:
+        audit(db, action="tests.auto_approved", org_id=project.org_id, project_id=project.id, entity_type="job",
+              entity_id=job.id, details={"approved": len(auto_approved), "left_for_review": len(not_approved)})
+    out = {"auto_approved": len(auto_approved), "left_for_review": not_approved[:100], "held_for_review": held_for_review,
+           "created": created, "retired_outdated": retired, "duplicates": duplicates, "over_condition_cap": over_cap[:100], "blocking_issues": blocked,
            "over_ai_test_cap": over_ai_cap[:100], "ai_budget": payload.get("ai_budget"),
            "conflicts": payload.get("conflicts", [])[:50], "rejected": payload.get("rejected", [])[:50],
            "coverage_notes": payload.get("coverage_notes", [])[:20], "assumptions": payload.get("assumptions", [])[:20]}
@@ -520,7 +533,41 @@ def handle_validation(db: Session, job: Job) -> dict:
     db.commit()
     emit(db, project.org_id, project.id, WebhookEvent.GENERATION_COMPLETED.value,
          {"created": len(created), "duplicates": len(duplicates)})
+    if job.input.get("auto_run"):
+        out["auto_run"] = start_automatic_run(db, project, job, held_for_review)
+        job.output = out
+        db.commit()
     return out
+
+
+def start_automatic_run(db: Session, project: Project, job: Job, held_for_review: bool) -> dict:
+    """The run that follows discovery and generation with no manual step: every approved, enabled test of the project.
+    Not started when the project holds tests for review, or when a rule of a normal run refuses it (the reason is kept)."""
+    from types import SimpleNamespace
+
+    from fastapi import HTTPException
+
+    from app.api.routes.runs import _create_run
+    from app.services.audit import Actor
+    from app.services.test_cases import RUNNABLE_STATUSES
+
+    if held_for_review:
+        return {"started": False, "reason": "the project holds generated tests for a person's approval"}
+    target = db.scalars(select(Target).where(Target.project_id == project.id).order_by(Target.created_at)).first()
+    env = db.get(Environment, target.environment_id) if target and target.environment_id else None
+    if not target or not env:
+        return {"started": False, "reason": "the project has no target and environment"}
+    tests = list(db.scalars(select(TestCase).where(TestCase.project_id == project.id, TestCase.deleted_at.is_(None),
+                                                   TestCase.status.in_(RUNNABLE_STATUSES), TestCase.is_enabled.is_(True))
+                            .order_by(TestCase.test_key)))
+    who = SimpleNamespace(user_id=job.created_by, actor=lambda: Actor(user_id=job.created_by, label="automatic run"))
+    try:
+        run = _create_run(db, project, who, tests, env=env, target=target, trigger="automatic")
+        db.commit()
+    except HTTPException as exc:
+        db.rollback()
+        return {"started": False, "reason": str(exc.detail)}
+    return {"started": True, "run_id": run.id, "run_key": run.run_key, "tests": len(tests)}
 
 
 # ---------------------------------------------------------------------------------------------------------------------

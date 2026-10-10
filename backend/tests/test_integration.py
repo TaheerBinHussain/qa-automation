@@ -977,3 +977,55 @@ def test_rule_based_tests_a_new_discovery_no_longer_produces_are_retired(client,
         db.commit()
         t = db.get(TestCase, made["No broken links: Home"])
         assert t.steps == new_steps and t.current_version == 2 and "refreshed" in t.tags
+
+
+def test_generated_tests_are_auto_approved_and_a_run_can_follow_without_a_manual_step(client, app_map, monkeypatch):
+    """Final goal, part D: generated tests are approved by the platform and labelled "auto" (shown as auto-approved);
+    flagged tests are never waved through; a project can hold tests for review instead (off by default)."""
+    from app.db.session import SessionLocal
+    from app.models import Job, Project, TestCase, TestRun
+    from app.models.enums import JobType
+    from app.services import jobs
+    from app.workers.handlers import handle_generation, handle_validation
+
+    fake = FakeLLM({"test_cases": [], "coverage_notes": [], "requirement_conflicts": []})
+    monkeypatch.setattr("app.services.generation.generator.get_llm", lambda: fake)
+    monkeypatch.setattr("app.services.llm.records.get_llm", lambda: fake)
+
+    def generate(pid, org_id, auto_run):
+        with SessionLocal() as db:
+            job = jobs.create_job(db, JobType.TEST_GENERATION, org_id=org_id, project_id=pid,
+                                  input={"max_tests": 12, "auto_run": auto_run})
+            db.commit()
+            handle_generation(db, job)
+            db.commit()
+            vjob = db.scalars(select(Job).where(Job.parent_job_id == job.id)).one()
+            assert vjob.input.get("auto_run") is auto_run
+            out = handle_validation(db, vjob)
+            db.commit()
+            tcs = [(t.test_key, t.status, t.approval_mode, t.approved_by, list(t.tags or []), t.is_destructive, t.is_enabled)
+                   for t in db.scalars(select(TestCase).where(TestCase.project_id == pid))]
+            runs = [(r.trigger, r.total) for r in db.scalars(select(TestRun).where(TestRun.project_id == pid))]
+        return out, tcs, runs
+
+    h, pid, target, env, dr_id, org_id = _seed_project_with_map(client, app_map)
+    assert client.get(f"/api/v1/projects/{pid}", headers=h).json()["settings"].get("review_before_run") is False
+    out, tcs, runs = generate(pid, org_id, auto_run=True)
+    approved = [t for t in tcs if t[1] == "approved"]
+    assert approved and out["auto_approved"] == len(approved) and out["held_for_review"] is False
+    assert all(mode == "auto" and by is None for _, _, mode, by, _, _, _ in approved)  # no person is named as approver
+    assert not any("needs-review" in tags or destructive or not enabled for _, _, _, _, tags, destructive, enabled in approved)
+    left = [t for t in tcs if t[1] != "approved"]
+    assert all(t[1] == "draft" and t[2] == "" for t in left) and len(out["left_for_review"]) == len(left)
+    assert out["auto_run"]["started"] is True and runs == [("automatic", len(approved))], (out["auto_run"], runs)
+    listed = client.get(f"/api/v1/projects/{pid}/tests", headers=h).json()
+    listed = listed["items"] if isinstance(listed, dict) else listed
+    assert {t["approval_mode"] for t in listed if t["status"] == "approved"} == {"auto"}
+
+    # The optional review switch: tests wait as drafts for a person, and no run starts by itself.
+    h2, pid2, _, _, _, org2 = _seed_project_with_map(client, app_map)
+    r = client.patch(f"/api/v1/projects/{pid2}", headers=h2, json={"settings": {"review_before_run": True}})
+    assert r.status_code == 200, r.text
+    out2, tcs2, runs2 = generate(pid2, org2, auto_run=True)
+    assert tcs2 and all(t[1] == "draft" for t in tcs2) and out2["auto_approved"] == 0 and out2["held_for_review"] is True
+    assert out2["auto_run"]["started"] is False and "approval" in out2["auto_run"]["reason"] and runs2 == []

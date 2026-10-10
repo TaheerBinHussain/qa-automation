@@ -456,6 +456,7 @@ def build_report_data(db: Session, run: TestRun) -> dict:
             "rule_generated_test_count": sum(1 for t in ai_audit_tests if t["origin"] == "heuristic"),
             "approved_individually": sum(1 for t in ai_audit_tests if t["approval_mode"] == "individual"),
             "approved_in_bulk": sum(1 for t in ai_audit_tests if t["approval_mode"] == "bulk"),
+            "auto_approved": sum(1 for t in ai_audit_tests if t["approval_mode"] == "auto"),
             "human_or_imported_test_count": sum(1 for t in ai_audit_tests if t["origin"] in ("manual", "imported", "api_spec")),
             "ai_inferred_conclusions": [{"test_id": rc["test_id"], "classification": rc["classification"],
                                          "provider": rc["source"]["provider"], "model": rc["source"]["model"]}
@@ -793,10 +794,12 @@ def methodology(run, rows: list[dict], executed_tests, all_attempts, per_failure
                    "after passing two replays)")
     if origins.get("manual") or origins.get("imported"):
         design += f", {origins.get('manual', 0) + origins.get('imported', 0)} by people"
+    how = [f"{approvals['auto']} were auto-approved (approved by the platform after validation; no person reviewed them)"
+           if approvals.get("auto") else "",
+           f"{approvals['bulk']} were approved by a person in one bulk action" if approvals.get("bulk") else "",
+           f"{approvals['individual']} were approved by a person individually" if approvals.get("individual") else ""]
     design += (". Every test was checked against what discovery observed and de-duplicated before it ran; "
-               + (f"{approvals['bulk']} were approved in one bulk action" if approvals.get("bulk") else "")
-               + (" and " if approvals.get("bulk") and approvals.get("individual") else "")
-               + (f"{approvals['individual']} individually" if approvals.get("individual") else "") + ".")
+               + "; ".join(h for h in how if h) + ".")
     execution = ("Execution: every test ran in a fresh, isolated browser session. Failures captured screenshots, page "
                  "snapshots, console and network logs. ")
     execution += (f"{retried} failed attempt(s) were retried; every attempt is kept." if retried else

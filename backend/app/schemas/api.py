@@ -175,6 +175,8 @@ class ProjectSettings(BaseModel):
     test_timeout_ms: int | None = Field(default=None, ge=5000, le=1800000)
     navigation_timeout_ms: int | None = Field(default=None, ge=1000, le=120000)
     allow_destructive: bool | None = None
+    # Generated tests are approved automatically ("auto-approved"). Turn this on to hold them for a person's approval.
+    review_before_run: bool | None = None
     max_tests_per_generation: int | None = Field(default=None, ge=1, le=300)
     max_tests_per_condition: int | None = Field(default=None, ge=1, le=100)
     ai_enabled: bool | None = None  # False = AI turned off on purpose (rule-based tests and analysis only)
@@ -381,6 +383,8 @@ class RequirementTextIn(BaseModel):
 class DiscoveryIn(BaseModel):
     target_id: str | None = None
     auto_generate: bool = False
+    # With auto_generate: start a run of the approved tests as soon as they are ready (no manual step in between).
+    auto_run: bool = False
     max_tests: int | None = Field(default=None, ge=1, le=300)
 
 
