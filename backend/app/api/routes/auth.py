@@ -15,7 +15,7 @@ from app.core.security import create_access_token, hash_password, new_opaque_tok
 from app.db.session import get_db
 from app.models import Membership, Organization, RefreshToken, User
 from app.models.enums import Role
-from app.schemas.api import LoginIn, MeOut, RefreshIn, SignupIn, TokenOut, UserOut
+from app.schemas.api import LoginIn, MeOut, PasswordChangeIn, RefreshIn, SignupIn, TokenOut, UserOut
 from app.services.audit import Actor, audit
 
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -56,9 +56,23 @@ def _limit(request: Request, bucket: str) -> None:
         raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "Too many attempts, try again in a minute")
 
 
+def signup_open(db: Session) -> bool:
+    """Sign-up is by invitation: open only for the very first account of an installation (its owner), or when the
+    installation is configured for public sign-up."""
+    return settings.open_signup or db.scalars(select(User.id).limit(1)).first() is None
+
+
+@router.get("/signup-status")
+def signup_status(db: Session = Depends(get_db)):
+    return {"open": signup_open(db)}
+
+
 @router.post("/signup", response_model=TokenOut, status_code=201)
 def signup(body: SignupIn, request: Request, response: Response, db: Session = Depends(get_db)):
     _limit(request, "signup")
+    if not signup_open(db):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Sign-up is by invitation only: ask an administrator of your "
+                                                       "organization to add you as a member")
     email = body.email.lower()
     if db.scalars(select(User).where(User.email == email)).first():
         raise HTTPException(status.HTTP_409_CONFLICT, "An account with this email already exists")
@@ -147,6 +161,33 @@ def logout(request: Request, response: Response, body: RefreshIn | None = None, 
         audit(db, action="auth.logout", org_id=row.org_id, actor=Actor(user_id=row.user_id, ip=client_ip(request)),
               entity_type="user", entity_id=row.user_id)
         db.commit()
+
+
+@router.post("/password", status_code=204)
+def change_password(body: PasswordChangeIn, request: Request, p: Principal = Depends(get_principal),
+                    db: Session = Depends(get_db)):
+    """Change the signed-in person's own password. The current password is required; every other session of the
+    account is signed out (their refresh tokens are revoked). Not available to API keys."""
+    _limit(request, "password")
+    user = db.get(User, p.user_id) if p.user_id and not p.api_key_id else None
+    if user is None:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Only a signed-in person can change a password (not an API key)")
+    actor = Actor(user_id=user.id, label=user.email, ip=client_ip(request))
+    if not verify_password(body.current_password, user.password_hash):
+        audit(db, action="auth.password_change_failed", org_id=p.org_id, actor=actor, entity_type="user", entity_id=user.id)
+        db.commit()
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "The current password is not correct")
+    if verify_password(body.new_password, user.password_hash):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "The new password must be different from the current one")
+    user.password_hash = hash_password(body.new_password)
+    user.failed_login_attempts, user.locked_until = 0, None
+    now = datetime.now(timezone.utc)
+    keep = sha256_hex(body.refresh_token or request.cookies.get(REFRESH_COOKIE) or "")
+    for t in db.scalars(select(RefreshToken).where(RefreshToken.user_id == user.id, RefreshToken.revoked_at.is_(None))):
+        if t.token_hash != keep:
+            t.revoked_at = now
+    audit(db, action="auth.password_changed", org_id=p.org_id, actor=actor, entity_type="user", entity_id=user.id)
+    db.commit()
 
 
 @router.get("/me", response_model=MeOut)

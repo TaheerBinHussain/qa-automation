@@ -5,6 +5,13 @@ menu (**Overview**, **Setup & scope**, **Requirements**, **Discovery**, **Test c
 **Settings**); button labels are written in **bold** exactly as they appear.
 
 Before you start: run `docker-compose up -d` in the project folder so the platform is running, then sign in.
+Accounts are created by an administrator (**Organization** → **Members & roles** → **Add member**); change the
+one-time password you were given under **Organization** → **My password**.
+
+**The short way.** Once the project exists, authorisation is confirmed (step 3) and, for a site with a login, the login
+is recorded (step 4), open **Discovery** and click **Run everything**. The platform maps the site, generates the
+tests, approves them itself ("auto-approved"), runs them and produces the report and the client PDF. Steps 5 to 8
+below are the same work done one step at a time.
 
 ---
 
@@ -104,7 +111,8 @@ Logins that need a one-time code, a CAPTCHA or an emailed link are never worked 
 
 ## 5. Run discovery
 
-1. Open **Discovery** and click **Start discovery**.
+1. Open **Discovery** and click **Start discovery** (or **Run everything** to continue through tests, run and report
+   without further clicks).
 2. When it finishes, the **Application Map — pages** card lists every page found; **Inspect** shows a page's elements.
    The map also records the kind of site, overlays it handled, controls that would change data (never clicked), and how
    many pages each template has.
@@ -114,7 +122,12 @@ Logins that need a one-time code, a CAPTCHA or an emailed link are never worked 
 1. Open **Test cases** and click **Generate test plan**.
 2. Leave **Include rule-based baseline coverage** ticked. **Target number of AI tests** and **Focus (optional)** guide the
    AI part. Click **Generate**.
-3. New tests appear as drafts. Tests the platform could not ground in what discovery saw are flagged for review.
+3. New tests are approved by the platform and shown as **auto-approved**: no person has reviewed them, and reports
+   say so. Tests the platform could not ground in what discovery saw are flagged for review and stay drafts; so do
+   destructive tests. To have every generated test wait for a person instead, tick **Review generated tests before
+   they run** in the project's **Settings** (off by default).
+4. Explored tests record what the site did when it was explored. When you generate again, explored tests the new
+   exploration does not produce again are retired (disabled, tagged "outdated"), unless a person edited them.
 
 What generation makes:
 - **Rule-based tests** (no AI): page checks and audits, plus functional checks that hold on any site. Each of these
@@ -139,7 +152,9 @@ What generation makes:
 - The older mode, where the AI writes whole tests in one go, can be chosen through the API (project setting
   `functional_tests: "ai_written"`; the default is `"explore"`). It has no dashboard control.
 
-## 7. Review and approve tests
+## 7. Review and approve tests (optional)
+
+Needed only for the tests left as drafts, or when **Review generated tests before they run** is on.
 
 - Click a test to open it: **Definition** shows the steps, **Validation issues** and **Inferred (not observed)** say what
   is uncertain. Click **Approve** (or **Reject**), or edit the steps and **Save new version**.
@@ -154,6 +169,16 @@ What generation makes:
 3. The run page shows progress. On a production site, safe mode skips logins, security probes and data-creating
    tests (unless allowed) and says why for each.
 
+What the run page and report separate:
+- **Confirmed defects:** a failure that the platform checked again by a different method in a fresh browser session,
+  and saw again. Only these count in the score and the verdict.
+- **Possible issues, not verified:** a check reported something, but the second check did not see it, could not be
+  made, or does not exist for that kind of check. Listed separately; never counted.
+- **Passed:** the test recorded evidence that it observed what its title says. A pass without that evidence is
+  **Not checked**, with the reason.
+- **Signed-in areas:** the report states "Signed-in areas tested: …" or "Signed-in areas not tested: …" with the
+  reason. Tests for signed-in pages that ended signed out are not scored.
+
 ## 9. Decide "needs review" results
 
 When the run finishes, the run page shows **Needs review — your decision** if the platform could not tell whether the
@@ -165,6 +190,7 @@ site or the test is wrong.
 
 ## 10. Download the reports
 
+- Both PDFs are produced automatically at the end of every run.
 - On the run page: **Client PDF** (for your client: no internal settings, AI cost or internal runs) and **Full PDF**
   (for your team, with the AI audit trail). **Export JSON** gives the machine-readable report.
 - Every report of the project is also on **Reports**, with **Client PDF**, **Full PDF** and **JSON** for each version.

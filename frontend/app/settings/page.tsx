@@ -13,11 +13,30 @@ export default function OrgSettings() {
       <h1 className="text-xl font-semibold">{me.org.name}</h1>
       <Usage />
       <OrgGeneral onSaved={reloadMe} />
+      <MyPassword />
       <Members />
       {can("admin") && <ApiKeys />}
       {can("admin") && <Webhooks />}
       {can("admin") && <Audit />}
     </div>
+  );
+}
+
+function MyPassword() {
+  const empty = { current_password: "", new_password: "", again: "" };
+  const [f, setF] = useState(empty);
+  const { busy, run } = useAction();
+  const mismatch = f.again !== "" && f.again !== f.new_password;
+  return (
+    <Card title="My password">
+      <p className="mb-3 text-sm text-ink-muted">Changes the password of your own account. Your other signed-in sessions are signed out. If an administrator gave you a one-time password, replace it here.</p>
+      <form className="grid gap-3 sm:grid-cols-3" onSubmit={(e) => { e.preventDefault(); run("pw", async () => { await api("/auth/password", { body: { current_password: f.current_password, new_password: f.new_password } }); setF(empty); }, "Password changed"); }}>
+        <Field label="Current password"><Input type="password" autoComplete="current-password" required value={f.current_password} onChange={(e) => setF({ ...f, current_password: e.target.value })} /></Field>
+        <Field label="New password" hint="At least 10 characters, mixing 3 of: lowercase, uppercase, digits, symbols."><Input type="password" autoComplete="new-password" required minLength={10} value={f.new_password} onChange={(e) => setF({ ...f, new_password: e.target.value })} /></Field>
+        <Field label="New password again" hint={mismatch ? "The two new passwords are not the same." : undefined}><Input type="password" autoComplete="new-password" required minLength={10} value={f.again} onChange={(e) => setF({ ...f, again: e.target.value })} /></Field>
+        <div><Button variant="primary" type="submit" busy={busy === "pw"} disabled={mismatch || !f.current_password || f.new_password.length < 10 || f.again !== f.new_password}>Change password</Button></div>
+      </form>
+    </Card>
   );
 }
 

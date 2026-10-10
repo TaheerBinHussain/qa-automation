@@ -31,6 +31,10 @@ class Settings(BaseSettings):
     # Auth session storage-state lifetime (short-lived credentials).
     auth_session_ttl_minutes: int = 30
 
+    # Sign-up is by invitation: the first account creates the installation, after that only an admin adds members
+    # (Organization -> Members). True reopens public sign-up (each sign-up creates its own organization).
+    open_signup: bool = False
+
     # --- Rate limiting ---
     rate_limit_auth_per_minute: int = 20
     rate_limit_api_per_minute: int = 600

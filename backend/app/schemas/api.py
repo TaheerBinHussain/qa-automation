@@ -37,6 +37,17 @@ class LoginIn(BaseModel):
     org_id: str | None = None
 
 
+class PasswordChangeIn(BaseModel):
+    current_password: str = Field(min_length=1, max_length=200)
+    new_password: str = Field(min_length=10, max_length=200)
+    refresh_token: str | None = None  # API clients: the session to keep; every other session is signed out
+
+    @field_validator("new_password")
+    @classmethod
+    def _strength(cls, v: str) -> str:
+        return SignupIn._strength(v)
+
+
 class RefreshIn(BaseModel):
     refresh_token: str
 

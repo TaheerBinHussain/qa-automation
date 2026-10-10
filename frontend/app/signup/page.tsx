@@ -1,8 +1,8 @@
 "use client";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useState } from "react";
-import { signup } from "@/lib/api";
+import { useEffect, useState } from "react";
+import { api, signup } from "@/lib/api";
 import { useMe } from "@/components/AuthProvider";
 import { Button, ErrorBox, Field, Input } from "@/components/ui";
 import { AuthCard } from "@/components/AuthCard";
@@ -14,6 +14,15 @@ export default function SignupPage() {
   const router = useRouter();
   const { reload } = useMe();
   const set = (k: keyof typeof f) => (e: React.ChangeEvent<HTMLInputElement>) => setF({ ...f, [k]: e.target.value });
+  // Sign-up is by invitation: open only until the first account of this installation exists.
+  const [open, setOpen] = useState<boolean | null>(null);
+  useEffect(() => { api<{ open: boolean }>("/auth/signup-status").then((r) => setOpen(r.open)).catch(() => setOpen(true)); }, []);
+  if (open === false) return (
+    <AuthCard title="Sign-up is by invitation">
+      <p className="text-sm text-ink-muted">New accounts are created by an administrator of your organization (Organization → Members → Add member). They give you a one-time password; sign in with it and change it under Organization → My password.</p>
+      <p className="mt-4 text-center text-sm"><Link className="text-brand" href="/login">Back to sign in</Link></p>
+    </AuthCard>
+  );
   return (
     <AuthCard title="Create your organization">
       <form className="space-y-4" onSubmit={async (e) => {

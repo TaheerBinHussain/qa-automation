@@ -441,6 +441,29 @@ def retire_outdated_rule_tests(db: Session, project_id: str, rule_candidates: li
     return out
 
 
+def retire_outdated_explored_tests(db: Session, project_id: str, explored_candidates: list) -> list[str]:
+    """An explored test records what the site did when it was explored. When a new exploration has produced tests, the
+    explored tests of earlier explorations that it did not produce again are retired (disabled, with the reason), so an
+    expectation recorded before the site or the platform changed is not checked for ever (proof run 2: TC-0103).
+    Tests a person edited are never touched. Returns the retired keys."""
+    if not explored_candidates:
+        return []
+    hashes = {v[2].dedupe_hash for v in explored_candidates} - {""}
+    edited = set(db.scalars(select(TestCaseVersion.test_case_id).where(TestCaseVersion.created_by.is_not(None))))
+    out = []
+    for t in db.scalars(select(TestCase).where(TestCase.project_id == project_id, TestCase.deleted_at.is_(None),
+                                               TestCase.origin == "ai_explored", TestCase.is_enabled.is_(True))):
+        if t.id in edited or t.dedupe_hash in hashes:
+            continue
+        t.is_enabled = False
+        t.tags = list(dict.fromkeys(list(t.tags or []) + ["outdated"]))
+        t.validation_issues = list(t.validation_issues or []) + [
+            f"Retired: the exploration of {_now():%Y-%m-%d %H:%M} did not produce this test again (it recorded what the "
+            "site did at an earlier time). Enable it again to keep running it."]
+        out.append(t.test_key)
+    return out
+
+
 def handle_validation(db: Session, job: Job) -> dict:
     if job.output.get("created"):
         return job.output  # idempotent re-delivery
@@ -467,6 +490,7 @@ def handle_validation(db: Session, job: Job) -> dict:
     # Preference for dedup: higher confidence first, then priority.
     validated.sort(key=lambda v: (-v[2].confidence, PRIORITY_ORDER.get(v[2].priority, 2)))
     retired = retire_outdated_rule_tests(db, project.id, [v for v in validated if v[3] == "heuristic"], dr)
+    retired += retire_outdated_explored_tests(db, project.id, [v for v in validated if v[3] == "ai_explored"])
     ex_hash, ex_titles = existing_hashes(db, project.id)
     existing = list(db.scalars(select(TestCase).where(TestCase.project_id == project.id, TestCase.deleted_at.is_(None))))
     ex_scenarios = {scenario_key({"category": t.category}, t.steps or [], indexes): t.test_key for t in existing}

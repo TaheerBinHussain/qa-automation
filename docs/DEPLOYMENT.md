@@ -79,17 +79,21 @@ qa.example.com {
 The containers' ports should not be reachable from outside except through the proxy (firewall them, or bind them to
 127.0.0.1 in `docker-compose.yml`).
 
-**Sign-up is open.** Anyone who can reach the dashboard can create an account and an organisation. Until sign-up can
-be switched off, keep the dashboard on a private network or VPN, or require authentication at the proxy (for example
-the proxy's basic auth or your single sign-on in front of it).
+**Sign-up is by invitation.** Only the very first account of an installation can sign up (it becomes the owner).
+After that the sign-up page says "Sign-up is by invitation" and the API answers 403; new people are added by an admin
+(section 5). To allow public sign-up again (each sign-up creates its own organisation), set `OPEN_SIGNUP=true` in
+`.env` and restart the `api` container. Create the first account straight after installing, before the address is
+shared.
 
 ## 5. User accounts
 
 1. The first person opens the dashboard and **signs up**. That creates the organisation and makes them its **owner**.
 2. To add colleagues, open **Organization** → **Members & roles**, enter the e-mail address and name, pick a role and
-   click **Add member**. A temporary password is shown once: pass it on safely. **There is no way yet for users to
-   change their password** (not in the dashboard, not in the API). Treat the temporary password as the account's
-   password, and remove and re-add the member to issue a new one.
+   click **Add member** (admins and owners only). A one-time password is shown once: pass it on safely. The new
+   member signs in with it and replaces it under **Organization** → **My password** (current password, new password
+   twice). Changing a password signs out that account's other sessions. Through the API:
+   `POST /api/v1/auth/password` with `current_password` and `new_password` (not available to API keys).
+   There is no "forgot password" e-mail: if a password is lost, an admin removes the member and adds them again.
    - **viewer:** sees projects and reports;
    - **editor:** sets up projects, records logins, runs tests;
    - **admin:** also loosens live-site safety settings, manages API keys and webhooks;

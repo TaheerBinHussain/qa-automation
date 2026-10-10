@@ -1029,3 +1029,118 @@ def test_generated_tests_are_auto_approved_and_a_run_can_follow_without_a_manual
     out2, tcs2, runs2 = generate(pid2, org2, auto_run=True)
     assert tcs2 and all(t[1] == "draft" for t in tcs2) and out2["auto_approved"] == 0 and out2["held_for_review"] is True
     assert out2["auto_run"]["started"] is False and "approval" in out2["auto_run"]["reason"] and runs2 == []
+
+
+def test_password_change(client):
+    """Final goal, part E: a signed-in person changes their own password; other sessions are signed out."""
+    h, tok = signup(client)
+    email = client.get("/api/v1/auth/me", headers=h).json()["user"]["email"]
+    old, new = "Str0ng-Passw0rd!", "An0ther-Str0ng-One!"
+    other = client.post("/api/v1/auth/login", json={"email": email, "password": old}).json()  # a second session
+
+    def change(body, headers=h):
+        return client.post("/api/v1/auth/password", headers=headers, json=body)
+
+    assert change({"current_password": old, "new_password": new}, headers={}).status_code == 401
+    assert change({"current_password": "wrong-password", "new_password": new}).status_code == 400
+    assert change({"current_password": old, "new_password": "short"}).status_code == 422
+    assert change({"current_password": old, "new_password": "alllowercaseletters"}).status_code == 422  # too weak
+    assert change({"current_password": old, "new_password": old}).status_code == 400  # must differ
+    assert client.post("/api/v1/auth/login", json={"email": email, "password": old}).status_code == 200  # nothing changed yet
+    r = change({"current_password": old, "new_password": new, "refresh_token": tok["refresh_token"]})
+    assert r.status_code == 204, r.text
+    assert client.post("/api/v1/auth/login", json={"email": email, "password": old}).status_code == 401
+    assert client.post("/api/v1/auth/login", json={"email": email, "password": new}).status_code == 200
+    # The session that changed it keeps working; the other one can no longer be renewed.
+    client.cookies.clear()
+    assert client.post("/api/v1/auth/refresh", json={"refresh_token": tok["refresh_token"]}).status_code == 200
+    assert client.post("/api/v1/auth/refresh", json={"refresh_token": other["refresh_token"]}).status_code == 401
+    # An API key is not a person: it cannot change anyone's password.
+    key = client.post("/api/v1/api-keys", headers=h, json={"name": "k", "role": "admin"})
+    assert key.status_code == 201, key.text
+    secret = key.json()["key"]
+    assert change({"current_password": new, "new_password": old}, headers={"X-API-Key": secret}).status_code == 403
+    from app.db.session import SessionLocal
+    from app.models import AuditLog
+
+    with SessionLocal() as db:
+        acts = set(db.scalars(select(AuditLog.action).where(AuditLog.entity_id == tok.get("user_id", ""))).all()) or \
+            set(db.scalars(select(AuditLog.action).where(AuditLog.action.like("auth.password%"))).all())
+    assert {"auth.password_changed", "auth.password_change_failed"} <= acts
+
+
+def test_sign_up_is_by_invitation_only(client, monkeypatch):
+    """Final goal, part E: after the first account, nobody can sign up; an admin adds members, who then sign in with
+    the one-time password and change it."""
+    from app.core.config import settings
+
+    h, _ = signup(client)  # an installation with at least one account
+    monkeypatch.setattr(settings, "open_signup", False)
+    assert client.get("/api/v1/auth/signup-status").json() == {"open": False}
+    r = client.post("/api/v1/auth/signup", json={"email": f"x{uuid.uuid4().hex[:8]}@example.com", "password": "Str0ng-Passw0rd!",
+                                                 "full_name": "X", "organization_name": "Other"})
+    assert r.status_code == 403 and "invitation" in r.json()["detail"], r.text
+    # Only an admin can invite.
+    email = f"m{uuid.uuid4().hex[:8]}@example.com"
+    invited = client.post("/api/v1/org/members", headers=h, json={"email": email, "role": "viewer", "full_name": "M"})
+    assert invited.status_code == 201 and invited.json()["temporary_password"], invited.text
+    temp = invited.json()["temporary_password"]
+    member = client.post("/api/v1/auth/login", json={"email": email, "password": temp})
+    assert member.status_code == 200
+    mh = {"Authorization": f"Bearer {member.json()['access_token']}"}
+    client.cookies.clear()
+    r = client.post("/api/v1/org/members", headers=mh, json={"email": f"n{uuid.uuid4().hex[:8]}@example.com", "role": "viewer"})
+    assert r.status_code == 403  # a viewer cannot invite
+    # The invited member replaces the one-time password.
+    assert client.post("/api/v1/auth/password", headers=mh, json={"current_password": temp,
+                                                                 "new_password": "My-0wn-Passw0rd!"}).status_code == 204
+    assert client.post("/api/v1/auth/login", json={"email": email, "password": temp}).status_code == 401
+
+
+def test_a_new_exploration_retires_explored_tests_it_did_not_produce_again(client, app_map):
+    """Final goal, item 11 (Toolshop TC-0103): an explored test recorded before a fix kept its old expectation for ever."""
+    from app.db.session import SessionLocal
+    from app.models import Job, TestCase
+    from app.models.enums import JobType
+    from app.services import jobs
+    from app.services.storage import get_storage
+    from app.services.test_cases import create_test_case
+    from app.workers.handlers import handle_validation
+
+    h, pid, target, env, dr_id, org_id = _seed_project_with_map(client, app_map)
+    step = lambda text: [{"action": "goto", "value": "/"}, {"action": "assert_text", "value": text}]  # noqa: E731
+    old = {"title": "Explored: the home page shows the old banner", "category": "functional", "steps": step("Old banner"),
+           "expected_result": "The old banner is shown"}
+    kept = {"title": "Explored: the home page shows the welcome text", "category": "functional", "steps": step("Welcome"),
+            "expected_result": "The welcome text is shown"}
+    mine = {"title": "Explored, then edited by a person", "category": "functional", "steps": step("Mine"),
+            "expected_result": "Mine is shown"}
+    with SessionLocal() as db:
+        from app.services.generation.validator import validate_test
+        from app.services.scope import Scope
+
+        keys = {}
+        for name, spec in (("old", old), ("kept", kept), ("mine", mine)):
+            spec, rep = validate_test(dict(spec), app_map, Scope(["localhost"], allow_private=True), "http://localhost:8088")
+            tc = create_test_case(db, pid, spec, origin="ai_explored", report=rep)
+            tc.status = "approved"
+            keys[name] = tc.id
+        db.commit()
+    r = client.patch(f"/api/v1/tests/{keys['mine']}", headers=h, json={"title": "Explored, then edited by a person (v2)",
+                                                                      "change_reason": "reviewed"})
+    assert r.status_code == 200, r.text
+    with SessionLocal() as db:
+        fresh = {"title": "Explored: the home page shows the new banner", "category": "functional", "steps": step("New banner"),
+                 "expected_result": "The new banner is shown"}
+        payload = {"discovery_run_id": dr_id, "candidates": [{"spec": kept, "origin": "ai_explored", "generation_id": None},
+                                                             {"spec": fresh, "origin": "ai_explored", "generation_id": None}]}
+        obj = get_storage().put(f"projects/{pid}/generation/test/candidates.json", json.dumps(payload).encode(), "application/json")
+        job = jobs.create_job(db, JobType.TEST_VALIDATION, org_id=org_id, project_id=pid, input={"candidates_key": obj.key})
+        db.commit()
+        out = handle_validation(db, job)
+        db.commit()
+        state = {name: (db.get(TestCase, i).is_enabled, list(db.get(TestCase, i).tags or [])) for name, i in keys.items()}
+        titles = {t.title for t in db.scalars(select(TestCase).where(TestCase.project_id == pid, TestCase.is_enabled.is_(True)))}
+    assert state["old"][0] is False and "outdated" in state["old"][1] and len(out["retired_outdated"]) == 1
+    assert state["kept"][0] is True and state["mine"][0] is True  # produced again; edited by a person
+    assert "Explored: the home page shows the new banner" in titles

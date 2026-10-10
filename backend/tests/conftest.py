@@ -20,6 +20,8 @@ os.environ.setdefault("LLM_PROVIDER", "heuristic")
 os.environ.setdefault("SECRET_KEY", "test-secret-key-please-change-0123456789")
 os.environ.setdefault("CELERY_ALWAYS_EAGER", "false")
 os.environ.setdefault("RATE_LIMIT_AUTH_PER_MINUTE", "1000")
+# Tests create an organization per test by signing up; invite-only sign-up has its own test.
+os.environ.setdefault("OPEN_SIGNUP", "true")
 # Tests never wait on the LLM rate limiter (it has its own tests with a fake clock).
 os.environ.setdefault("LLM_REQUESTS_PER_MINUTE", "0")
 os.environ.setdefault("LLM_TOKENS_PER_MINUTE", "0")

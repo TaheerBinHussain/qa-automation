@@ -34,7 +34,7 @@ function LoginForm() {
       <Field label="Email"><Input type="email" autoComplete="username" required value={email} onChange={(e) => setEmail(e.target.value)} /></Field>
       <Field label="Password"><Input type="password" autoComplete="current-password" required value={password} onChange={(e) => setPassword(e.target.value)} /></Field>
       <Button variant="primary" busy={busy} className="w-full justify-center" type="submit">Sign in</Button>
-      <p className="text-center text-sm text-ink-muted">No account? <Link className="text-brand" href="/signup">Create one</Link></p>
+      <p className="text-center text-sm text-ink-muted">No account? Ask an administrator of your organization to add you. <Link className="text-brand" href="/signup">First-time setup</Link></p>
     </form>
   );
 }
