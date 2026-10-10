@@ -267,7 +267,31 @@ def check(run: SiteRun, expect: Expect) -> list[str]:
             problems.append(f"false failure: {f['key']} ({f['headline']}) on {f['pages']}")
     if run.verdict not in expect.verdicts:
         problems.append(f"verdict {run.verdict} not in {expect.verdicts}: {run.insights['verdict']['reason']}")
+    problems += empty_passes(run)
+    problems += unverified_defects(run)
     return problems
+
+
+def empty_passes(run: SiteRun) -> list[str]:
+    """Final goal, part B: a result counted as a pass must carry recorded evidence of what it observed. This fails the
+    build for every fixture site if a pass without evidence is ever counted."""
+    out = []
+    for r in run.rows:
+        if r["bucket"] != "passed":
+            continue
+        ev = ((run.results.get(r["test_id"]) or {}).get("environment") or {}).get("evidence") or []
+        if not ev or not all(e.get("observed") for e in ev):
+            out.append(f"pass without evidence: {r['test_id']} {r['title'][:80]}")
+    return out
+
+
+def unverified_defects(run: SiteRun) -> list[str]:
+    """Final goal, part A: a confirmed defect must have been reproduced by its independent verifier."""
+    out = []
+    for r in run.rows:
+        if r["bucket"] == "application_defect" and (r.get("verification") or {}).get("independent") != "agreed":
+            out.append(f"confirmed without verification: {r['test_id']} {r['title'][:80]}")
+    return out
 
 
 def load_site(name: str):

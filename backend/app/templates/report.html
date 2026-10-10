@@ -94,11 +94,12 @@
     </div>
   </div>
   {% set hc = r.headline %}{% set hb = hc.by_bucket %}
-  <div class="tiles" style="grid-template-columns: repeat(6, 1fr)">
+  <div class="tiles" style="grid-template-columns: repeat(7, 1fr)">
     <div class="tile"><div class="v">{{ hc.total }}</div><div class="l">Test cases run</div></div>
     <div class="tile"><div class="v b-passed">✓ {{ hb.passed }}</div><div class="l">Passed{% if hc.smoke_only_passes %} ({{ hc.smoke_only_passes }} load-only){% endif %}</div></div>
     <div class="tile"><div class="v b-application_defect">✕ {{ hb.application_defect }}</div><div class="l">Confirmed defects</div></div>
     <div class="tile"><div class="v b-needs_review">? {{ hb.needs_review }}</div><div class="l">Need review</div></div>
+    <div class="tile"><div class="v b-needs_review">? {{ ov.possible_issues | length }}</div><div class="l">Possible issues (not verified)</div></div>
     <div class="tile"><div class="v b-needs_review">– {{ hb.not_checked }}</div><div class="l">Not checked</div></div>
     <div class="tile"><div class="v b-test_issue">⚙ {{ hb.test_issue }}</div><div class="l">Test issues</div></div>
     <div class="tile"><div class="v b-environment">≈ {{ hb.blocked + hb.environment + hb.skipped }}</div><div class="l">Could not run / noise</div></div>
@@ -213,6 +214,18 @@
   {% else %}<p class="ok">✓ No application defects were confirmed in the tested scope.</p>{% endfor %}
 </div>
 
+<!-- ================================================================ POSSIBLE ISSUES, NOT VERIFIED -->
+{% if ov.possible_issues %}
+<div style="margin-top:22px">
+  <h2>Possible issues, not verified ({{ ov.possible_issues | length }}) <span class="band fact">Observed</span></h2>
+  <p class="muted">A check reported each of these, but a second check by a different method, in a fresh browser session,
+    did not confirm it (or no second method exists). They are <b>not confirmed defects</b>: they do not count in the
+    score, the verdict or the defect totals. They are listed so that nothing the checks saw is hidden.</p>
+  <table><tr><th style="width:34%">What was reported</th><th style="width:22%">Test case</th><th>Why it is not confirmed</th></tr>
+  {% for m in ov.possible_issues[:60] %}<tr><td>{{ m.what }}</td><td class="small"><span class="mono">{{ m.test_id }}</span> {{ m.title }}</td><td class="small">{{ m.reason }}</td></tr>{% endfor %}</table>
+  {% if ov.possible_issues | length > 60 %}<p class="small muted">{{ ov.possible_issues | length - 60 }} more are in the data export.</p>{% endif %}
+</div>
+{% endif %}
 <!-- ================================================================ REVIEW / TEST ISSUES / NOT RUN -->
 <div style="margin-top:22px">
   <h2>{{ r.sec.review }} <span class="band fact">Observed</span></h2>

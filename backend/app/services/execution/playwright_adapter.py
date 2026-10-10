@@ -28,9 +28,11 @@ from pydantic import ValidationError
 from app.core.redaction import redact_text
 from app.models.enums import ErrorType, ResultStatus, StepStatus
 from app.schemas.domain import TestStep
-from app.services.execution.verification import (AGREED, DISAGREED, NOT_POSSIBLE, check_document, check_resource,
-                                                 check_resources, describe, failure_kind, unchecked_pass_reason)
-from app.services.execution.actions import INTERACTIONS, DataContext, StepContext, StepFailure, execute_step
+from app.services.execution.verification import (AGREED, DISAGREED, NOT_POSSIBLE, check_document, check_resource, check_status,
+                                                 check_resources, describe, failure_kind, observe_step, pass_evidence,
+                                                 unchecked_pass_reason)
+from app.services.execution.actions import (INTERACTIONS, DataContext, StepContext, StepFailure, execute_step,
+                                            resolve_locator)
 from app.services.execution.adapter import ExecutableTest, ExecutionAdapter, ExecutionContext
 from app.services.execution.baseline import Baseline
 from app.services.execution.overlays import OverlayPolicy
@@ -228,20 +230,19 @@ class PlaywrightAdapter(ExecutionAdapter):
         raw.setdefault("environment", {})["verification"] = verdict
 
     async def _independent_check(self, test: ExecutableTest, ctx: ExecutionContext, raw: dict) -> dict:
+        """Every finding of this failure, checked again by a different method in a fresh browser session
+        (execution/verifiers.py). Returns the verification record: only findings a verifier reproduced are confirmed."""
+        from app.services.execution import verifiers as vf
+
         kind, data = failure_kind(raw)
-        if kind == "functional":
-            if raw.get("confirmed_by_rerun"):
-                return describe(AGREED, "the whole test was repeated in a fresh browser session and failed the same way")
-            if test.no_retry and ctx.settings.environment_type == "production":
-                return describe(NOT_POSSIBLE, "the test sends data, so it was not repeated on the live site; a person "
-                                              "should check it")
-            again = await self._run_attempt(test, ctx, (raw.get("attempt") or 1) + 1)
-            normalize(again, priority=test.priority, category=test.category, requires_auth=test.requires_auth)
-            if again.get("status") == ResultStatus.FAILED.value and again.get("failed_step_index") == raw.get("failed_step_index"):
-                return describe(AGREED, "the whole test was repeated in a fresh browser session and failed at the same step")
-            return describe(DISAGREED, f"repeated in a fresh browser session: {str(again.get('status', '')).lower()}"
-                                       + (f" at step {again.get('failed_step_index')}" if again.get("failed_step_index") else ""))
+        idx = (raw.get("failed_step_index") or 1) - 1
+        step_dicts = [st if isinstance(st, dict) else st.model_dump() for st in test.steps]
+        step = step_dicts[idx] if 0 <= idx < len(step_dicts) else {}
+        details = ((raw.get("steps") or [{}] * (idx + 1))[idx].get("details") or {}) if 0 <= idx < len(raw.get("steps") or []) else {}
+        message = raw.get("error_message") or ""
         s = ctx.settings
+        if kind == "functional" and test.no_retry and s.environment_type == "production":
+            return vf.overall([vf.finding("*", vf.NOT_POSSIBLE, "the test sends data, so it was not repeated on the live site")])
         scope = Scope(allowed_domains=ctx.scope.allowed_domains, excluded_paths=ctx.scope.excluded_paths,
                       allow_private=ctx.scope.allow_private, allow_static_assets=ctx.scope.allow_static_assets,
                       allow_site_family=ctx.scope.allow_site_family)
@@ -260,42 +261,125 @@ class PlaywrightAdapter(ExecutionAdapter):
         context.set_default_timeout(s.step_timeout_ms)
         context.set_default_navigation_timeout(s.navigation_timeout_ms)
         try:
-            if kind in ("links", "images"):
-                return describe(*await check_resources(context, kind, data, url, scope))
+            if kind == "images":
+                return vf.overall([vf.finding("*", *await check_resources(context, kind, data, url, scope))])
             if kind == "document":
-                return describe(*await check_document(context, data, url, scope))
+                return vf.overall([vf.finding("*", *await check_document(context, data, url, scope))])
             if kind == "resource":
-                return describe(*await check_resource(context, data, scope))
+                return vf.overall([vf.finding("*", *await check_resource(context, data, scope))])
+            if kind == "status":
+                return vf.overall([vf.finding("*", *await check_status(context, data, scope))])
             page = await context.new_page()
             secrets = ctx.auth.secret_values() if ctx.auth else []
             telemetry = PageTelemetry(secrets=secrets, classifier=self._origins, baseline=self._baseline, report_baseline=True)
             telemetry.attach(page)
+            sizes: list[tuple[str, int]] = []
+            page.on("response", lambda r: sizes.append((r.url, int((r.headers or {}).get("content-length") or 0))))
             steps = [TestStep.model_validate(st) for st in test.steps]
             for st in steps:  # the same screen size as the test
                 if st.action == "set_viewport" and st.value:
                     w, _, h = st.value.partition("x")
                     await page.set_viewport_size({"width": int(w), "height": int(h)})
                     break
-            await page.goto(url, wait_until="domcontentloaded")
-            await wait_for_stable(page)
-            await telemetry.wait_for_quiet(page)
-            if kind == "script":
-                seen = [e.get("text", "") for e in telemetry.console_errors()]
-                if any(data["text"][:40] in t for t in seen):
-                    return describe(AGREED, "a plain visit in a fresh session shows the same script error")
-                return describe(DISAGREED, "a plain visit in a fresh session showed no such script error")
             data_ctx = DataContext(run_key=ctx.run_key, test_key=test.test_key, attempt=0, base_url=ctx.base_url,
                                    auth=ctx.auth, test_data=test.test_data or {}, env_vars=ctx.env_vars,
                                    test_email=s.test_email)
             sctx = StepContext(page=page, scope=scope, telemetry=telemetry, data=data_ctx, step_timeout_ms=s.step_timeout_ms,
                                nav_timeout_ms=s.navigation_timeout_ms, overlays=OverlayPolicy.from_settings(s.overlays))
-            try:
-                await execute_step(sctx, steps[data["step_index"]])
-            except StepFailure as f:
-                if f.kind == "quality":
-                    return describe(AGREED, "measured again on a plain load in a fresh session: same result")
-                return describe(NOT_POSSIBLE, f"the measurement could not be repeated ({str(f)[:120]})")
-            return describe(DISAGREED, "measured again on a plain load in a fresh session and it passed")
+            if uses_memory_signin := bool(test.requires_auth and ctx.auth and ctx.auth.auth_type == "recorded"
+                                          and (ctx.auth_storage_state or {}).get("_memory_only")):
+                from app.services.login_recording import sign_in_on_page
+
+                signed, why = await sign_in_on_page(page, ctx.auth.recorded)
+                if not signed:
+                    return vf.overall([vf.finding("*", vf.NOT_POSSIBLE, f"the re-check could not sign in ({why})")])
+
+            if kind == "functional":
+                # The steps before the failing check are repeated; the check itself is then read a different way.
+                empty = vf.empty_inputs(step_dicts, [data_ctx.resolve(str(st.get("value") or "")) for st in step_dicts])
+                if empty:
+                    return vf.overall([vf.finding("*", vf.NOT_POSSIBLE, empty)])
+                try:
+                    for st in steps[:idx]:
+                        if not (uses_memory_signin and st.action == "goto" and page.url.split("#")[0] == urljoin(
+                                ctx.base_url + "/", str(st.value or "")).split("#")[0] and "#" not in str(st.value or "")):
+                            await execute_step(sctx, st)
+                except StepFailure as f:
+                    return vf.overall([vf.finding("*", vf.NOT_POSSIBLE, f"the steps before the check could not be repeated ({str(f)[:100]})")])
+                await wait_for_stable(page)
+                if steps[idx].action == "audit_cart_totals":  # a rule check that depends on the steps before it
+                    return vf.overall(await vf.verify_cart_totals(page))
+                if steps[idx].action.startswith("audit_"):
+                    return vf.overall([])
+                el = None
+                if steps[idx].locator is not None:
+                    try:
+                        el, _ = await resolve_locator(page, steps[idx], min(s.step_timeout_ms, 5000))
+                    except StepFailure:
+                        if steps[idx].action == "assert_visible":
+                            return vf.overall([vf.finding("*", vf.AGREED, "looked for the element directly: it is not in the page")])
+                        if steps[idx].action == "assert_hidden":
+                            return vf.overall([vf.finding("*", vf.DISAGREED, "looked for the element directly: it is not in the page")])
+                        return vf.overall([vf.finding("*", vf.NOT_POSSIBLE, "the element could not be found again")])
+                return vf.overall([await vf.verify_assertion(page, step, el, ctx.base_url)])
+
+            await page.goto(url, wait_until="domcontentloaded")
+            await wait_for_stable(page)
+            await telemetry.wait_for_quiet(page)
+            if kind == "script":
+                seen = [e.get("text", "") for e in telemetry.console_errors()]
+                hit = any(data["text"][:40] in t for t in seen)
+                return vf.overall([vf.finding("*", vf.AGREED if hit else vf.DISAGREED, "a plain visit in a fresh session "
+                                              + ("shows the same script error" if hit else "showed no such script error"))])
+            action, t = step.get("action", ""), details.get("type")
+            el = None
+            if steps[idx].locator is not None and action.startswith("audit_"):
+                try:
+                    el, _ = await resolve_locator(page, steps[idx], min(s.step_timeout_ms, 5000))
+                except StepFailure:
+                    el = None
+            if kind == "links":
+                return vf.overall(await vf.verify_links(page, context, details, url, scope))
+            if t == "accessibility":
+                return vf.overall(await vf.verify_accessibility(page, details))
+            if t == "seo":
+                return vf.overall(await vf.verify_seo(page, details))
+            if t == "security":
+                return vf.overall(await vf.verify_security(page, context, details, url))
+            if t == "layout":
+                return vf.overall(await vf.verify_layout(page))
+            if t == "keyboard":
+                return vf.overall(await vf.verify_keyboard(page, details))
+            if t == "performance":
+                host = urlparse(url).netloc
+                own_kb = sum(n for u, n in sizes if urlparse(u).netloc == host) / 1024
+                out = []
+                for o in details.get("over_budget") or []:
+                    if o.get("metric") == "weight_kb" and own_kb > 0:
+                        out.append(vf.finding(o["metric"], vf.AGREED if own_kb > o["budget"] else vf.DISAGREED,
+                                              f"added up the sizes of the site's own responses on a fresh load: {int(own_kb)} KB"))
+                    else:
+                        out.append(vf.finding(o.get("metric", "*"), vf.NO_VERIFIER, "no second method for this measurement"))
+                return vf.overall(out)
+            if action == "audit_sort":
+                return vf.overall(await vf.verify_sort(page, el, str(step.get("value") or "")))
+            if action == "audit_price_filter":
+                return vf.overall(await vf.verify_price_filter(page, el))
+            if action == "audit_add_to_cart":
+                return vf.overall(await vf.verify_add_to_cart(page, el, message))
+            if action == "audit_cart_totals":
+                return vf.overall(await vf.verify_cart_totals(page))
+            if action == "audit_field_integrity":
+                return vf.overall(await vf.verify_field_integrity(page, el))
+            if action == "audit_home_links":
+                return vf.overall(await vf.verify_home_links(page, ctx.base_url))
+            if action == "audit_listing_images":
+                return vf.overall(await vf.verify_listing_images(page, context))
+            if action == "audit_not_stuck":
+                return vf.overall(await vf.verify_not_stuck(page, message))
+            if action == "audit_search":
+                return vf.overall(await vf.verify_search(page, el, str(step.get("value") or "")))
+            return vf.overall([])  # no second method for this kind of finding: a possible issue, never confirmed
         finally:
             await _safe(context.close())
 
@@ -457,6 +541,9 @@ class PlaywrightAdapter(ExecutionAdapter):
                     entry["locator_used"] = meta.get("locator", {}) | ({"api": meta["api"]} if "api" in meta else {})
                     if meta.get("audit"):
                         entry["details"] = meta["audit"]
+                    # Evidence: what this step itself observed, read from the page right after it passed (part B).
+                    entry["observed"] = redact_text(await observe_step(page, step, meta, telemetry),
+                                                    extra_secrets=secrets)[:300]
                     if s.screenshot_every_step or meta.get("screenshot"):
                         entry["screenshot"] = await _capture(page, ctx, test, attempt, i + 1)
                 except StepFailure as f:
@@ -564,9 +651,13 @@ class PlaywrightAdapter(ExecutionAdapter):
                     on_login = True  # sent to a signed-in page, ended at the login address
             except Exception:
                 on_login = False
-            reason = unchecked_pass_reason([st.model_dump() if hasattr(st, "model_dump") else st for st in steps],
-                                           step_results, requires_auth=bool(test.requires_auth), on_login_page=on_login,
-                                           category=test.category)
+            step_dumps = [st.model_dump() if hasattr(st, "model_dump") else st for st in steps]
+            reason = unchecked_pass_reason(step_dumps, step_results, requires_auth=bool(test.requires_auth),
+                                           on_login_page=on_login, category=test.category)
+            # A pass needs recorded evidence that it observed what its title says (part B): no evidence, no pass.
+            evidence, gap = pass_evidence(test.title, step_dumps, step_results)
+            raw["environment"]["evidence"] = evidence[:25]
+            reason = reason or gap
             raw["ended_on_login"] = bool(test.requires_auth and on_login)
             if reason:  # a pass that proves nothing is "not checked", never a pass
                 raw["environment"]["verification"] = {"pass_checked": False, "reason": reason}

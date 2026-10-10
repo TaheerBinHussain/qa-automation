@@ -52,7 +52,7 @@ def test_noise_summary_groups_observations_by_origin_and_source():
 def _defect(test_id, priority, audit=None, cluster="c1"):
     return {"test_id": test_id, "status": "FAILED", "priority": priority, "error_type": "Quality" if audit else "Assertion",
             "check_failures": [], "audit": audit, "title": test_id, "category": "accessibility" if audit else "functional",
-            "ai": {"bucket": "application_defect", "cluster_key": cluster}}
+            "ai": {"bucket": "application_defect", "cluster_key": cluster}, "verification": {"independent": "agreed"}}
 
 
 def _pass(test_id, priority="P2"):

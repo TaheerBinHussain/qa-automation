@@ -375,6 +375,7 @@ def build_report_data(db: Session, run: TestRun) -> dict:
         "authorization": authorization_record(db, run),
         "overview": {"quality_score": insights["score"], "verdict": insights["verdict"], "areas": insights["areas"],
                      "not_checked": insights.get("not_checked", []),
+                     "possible_issues": insights.get("possible_issues", []),
                      "session": session_summary((run.config or {}).get("session")),
                      "test_maintenance": insights["test_maintenance"], "needs_review": insights["needs_review"],
                      "not_evaluated": insights["not_evaluated"],

@@ -21,8 +21,12 @@ SKIPPED = "skipped"
 # The platform could not prove the result either way: a pass that observed nothing, or a failure an independent
 # re-check did not reproduce (or could not repeat). Never counted as a pass or as a defect.
 NOT_CHECKED = "not_checked"
-BUCKETS = (PASSED, DEFECT, NEEDS_REVIEW, NOT_CHECKED, TEST_ISSUE, BLOCKED, ENVIRONMENT, SKIPPED)
-BUCKET_LABELS = {PASSED: "Passed", DEFECT: "Confirmed application defects", NEEDS_REVIEW: "Needs review",
+# A failure that the independent verifier (a different method, a fresh browser) did not reproduce, could not re-check, or
+# has no second method for. Listed separately; never in the score, the verdict or the defect counts.
+POSSIBLE = "possible_issue"
+BUCKETS = (PASSED, DEFECT, POSSIBLE, NEEDS_REVIEW, NOT_CHECKED, TEST_ISSUE, BLOCKED, ENVIRONMENT, SKIPPED)
+BUCKET_LABELS = {PASSED: "Passed", DEFECT: "Confirmed application defects", POSSIBLE: "Possible issues (not verified)",
+                 NEEDS_REVIEW: "Needs review",
                  NOT_CHECKED: "Not checked (could not be proven)", TEST_ISSUE: "Test issues (fix the test)",
                  BLOCKED: "Blocked (could not run)", ENVIRONMENT: "Environment / noise", SKIPPED: "Skipped"}
 
@@ -47,9 +51,11 @@ def outcome_bucket(row: dict) -> str:
     v = row.get("verification") or {}
     if bucket == PASSED and v.get("pass_checked") is False:
         return NOT_CHECKED
-    if bucket == DEFECT and v.get("independent") in ("disagreed", "not_possible") and \
+    if bucket == DEFECT and v.get("independent") != "agreed" and \
             (row.get("review") or {}).get("decision") != "defect":  # a person's decision stands
-        return NOT_CHECKED
+        # Confirmed only when a verifier reproduced it by a different method. Anything else (not reproduced, could not
+        # be re-checked, no second method, or never verified) is a possible issue.
+        return POSSIBLE
     return bucket
 
 
@@ -57,11 +63,52 @@ def not_checked_reason(row: dict) -> str:
     v = row.get("verification") or {}
     if v.get("pass_checked") is False:
         return f"Not checked: {v.get('reason')}."
-    if v.get("independent") == "disagreed":
-        return f"Not confirmed: an independent re-check did not reproduce it ({v.get('method')})."
-    if v.get("independent") == "not_possible":
-        return f"Not confirmed: {v.get('method')}."
     return ""
+
+
+_WHY = {"disagreed": "a second check by a different method did not reproduce it",
+        "not_possible": "it could not be checked a second way",
+        "no_verifier": "there is no second method for this kind of finding",
+        "": "it was not verified"}
+
+
+def unverified_reason(result: str, method: str = "") -> str:
+    return f"Not verified: {_WHY.get(result or '', _WHY[''])}" + (f" ({method})" if method else "") + "."
+
+
+def _finding_results(row: dict) -> tuple[dict[str, dict], dict | None]:
+    v = row.get("verification") or {}
+    by_id = {f.get("id", ""): f for f in v.get("findings") or []}
+    return by_id, by_id.get("*")
+
+
+def _finding_for(row: dict, key: str) -> dict | None:
+    """The verifier's result for one cause of this row (matched by the finding's own id, or the row-wide '*')."""
+    by_id, star = _finding_results(row)
+    kind, _, rest = key.partition("|")
+    ident = rest.split("|")[0] if kind == "a11y" else rest
+    return by_id.get(ident) or star
+
+
+def possible_issues(rows: list[dict]) -> list[dict]:
+    """Everything reported but not verified: whole results in the possible-issue bucket, and the unverified findings
+    of results that have at least one verified finding. Never part of the score or the verdict."""
+    out = []
+    for r in rows:
+        v = r.get("verification") or {}
+        if r.get("bucket") == POSSIBLE:
+            fs = v.get("findings") or [{}]
+            for key, label in _raw_causes({**r, "bucket": DEFECT}):
+                f = _finding_for(r, key) or (fs[0] if len(fs) == 1 else {"result": v.get("independent", ""), "method": v.get("method", "")})
+                out.append({"test_id": r["test_id"], "title": r.get("title", ""), "what": label, "url": r.get("url", ""),
+                            "reason": unverified_reason(f.get("result", ""), f.get("method", ""))})
+        elif r.get("bucket") == DEFECT and (r.get("review") or {}).get("decision") != "defect":
+            for key, label in _raw_causes(r):
+                f = _finding_for(r, key)
+                if f is not None and f.get("result") != "agreed":
+                    out.append({"test_id": r["test_id"], "title": r.get("title", ""), "what": label, "url": r.get("url", ""),
+                                "reason": unverified_reason(f.get("result", ""), f.get("method", ""))})
+    return out
 
 
 def _platform_bucket(row: dict) -> str:
@@ -124,7 +171,16 @@ _UNIT = {"ttfb_ms": " ms", "dcl_ms": " ms", "load_ms": " ms", "lcp_ms": " ms", "
 
 
 def defect_causes(row: dict) -> list[tuple[str, str]]:
-    """The distinct causes behind a confirmed defect, as (key, label). An audit finding splits into its individual
+    """The CONFIRMED causes behind a defect, as (key, label): of everything the failing check reported, only the
+    findings its verifier reproduced. The others are possible issues (see `possible_issues`)."""
+    causes = _raw_causes(row)
+    if (row.get("review") or {}).get("decision") == "defect" or not (row.get("verification") or {}).get("findings"):
+        return causes  # a person's decision, or a result verified as a whole
+    return [(k, lbl) for k, lbl in causes if (_finding_for(row, k) or {}).get("result") == "agreed"]
+
+
+def _raw_causes(row: dict) -> list[tuple[str, str]]:
+    """The distinct causes a failing check reported, as (key, label). An audit finding splits into its individual
     problems (one accessibility rule on one element, one exceeded budget metric, one missing tag); the same problem on
     eight pages is one cause. Other defects are one cause per analysis cluster."""
     if row.get("bucket") != DEFECT:

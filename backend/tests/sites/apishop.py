@@ -55,7 +55,7 @@ _PNG = bytes.fromhex("89504e470d0a1a0a0000000d4948445200000001000000010806000000
 
 @app.get("/guarded.png")
 def guarded(request: Request):
-    # Fails inside the page, loads when fetched directly: the two ways disagree, so it can only be "not checked".
+    # Fails inside the page, loads when fetched directly: the two ways disagree, so it can only be a "possible issue".
     if request.headers.get("referer"):
         return Response(status_code=404)
     return Response(_PNG, media_type="image/png")
@@ -109,9 +109,9 @@ def extra_checks(run) -> list[str]:
     # Independent confirmation: the image that fails only inside the page is never a confirmed defect.
     problems += [f"an unconfirmed failure became a defect: {f['key']}" for f in run.insights["key_findings"]
                  if "guarded.png" in f["key"]]
-    unconfirmed = [r for r in run.rows if r["bucket"] == "not_checked" and "/products" in (r.get("url") or "")]
+    unconfirmed = [r for r in run.rows if r["bucket"] == "possible_issue" and "/products" in (r.get("url") or "")]
     if not any("did not reproduce" in str((r.get("verification") or {})) or
                (r.get("verification") or {}).get("independent") == "disagreed" for r in unconfirmed):
-        problems.append(f"the image failing only inside the page should be 'not checked': "
+        problems.append(f"the image failing only inside the page should be a possible issue: "
                         f"{[(r['title'], r['bucket'], r.get('verification')) for r in run.rows if 'images' in r['title'].lower()]}")
     return problems

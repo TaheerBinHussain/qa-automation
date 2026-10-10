@@ -220,6 +220,11 @@ function InsightsPanel({ data }: { data: any }) {
           The platform could not prove these either way: a check that had nothing to observe, or a failure an independent re-check did not reproduce.
           <ul className="mt-1 text-xs">{data.not_checked.map((m: any) => <li key={m.test_id}><b>{m.test_id}</b> {m.title} — {m.reason}</li>)}</ul></Callout></div>
       )}
+      {data.possible_issues?.length > 0 && (
+        <div className="mt-4"><Callout tone="warn" title={`${data.possible_issues.length} possible issue(s), not verified (not counted in the score or verdict)`}>
+          A check reported these, but the platform&apos;s independent re-check did not confirm them, or has no second way to look. They are listed separately from confirmed defects.
+          <ul className="mt-1 text-xs">{data.possible_issues.map((m: any, i: number) => <li key={i}><b>{m.test_id}</b> {m.what} — {m.reason}</li>)}</ul></Callout></div>
+      )}
       {data.test_maintenance?.length > 0 && (
         <div className="mt-4"><Callout tone="warn" title={`${data.test_maintenance.length} test case(s) need maintenance (not counted against the product)`}>
           These failed because of the test itself (a changed label, a control that does not exist in that form), not an application defect.

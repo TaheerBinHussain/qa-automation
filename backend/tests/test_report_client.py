@@ -19,14 +19,14 @@ def a11y_row(test_id, page, priority, violations):
     return {"test_id": test_id, "title": f"Accessibility scan {page}", "category": "accessibility", "priority": priority,
             "status": "FAILED", "error_type": "Quality", "url": SITE + page, "target_url": page, "risk": "",
             "audit": {"type": "accessibility", "violations": violations}, "check_failures": [], "step_log": [],
-            "ai": {"bucket": "application_defect"}, "error_message": "violations"}
+            "ai": {"bucket": "application_defect"}, "error_message": "violations", "verification": {"independent": "agreed"}}
 
 
 def seo_row(test_id, page):
     return {"test_id": test_id, "title": f"SEO {page}", "category": "seo", "priority": "P3", "status": "FAILED",
             "error_type": "Quality", "url": SITE + page, "target_url": page, "risk": "",
             "audit": {"type": "seo", "required_issues": ["No <h1> heading"]}, "check_failures": [], "step_log": [],
-            "ai": {"bucket": "application_defect"}, "error_message": "No <h1> heading"}
+            "ai": {"bucket": "application_defect"}, "error_message": "No <h1> heading", "verification": {"independent": "agreed"}}
 
 
 def run27_rows():

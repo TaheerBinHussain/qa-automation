@@ -529,12 +529,12 @@ def build_insights(results: list[dict], *, counts: dict | None = None, pages_dis
                     "origin": r.get("origin", "")} for r in rows if r["bucket"] == TEST_ISSUE]
     not_evaluated = [{"test_id": r["test_id"], "title": r["title"], "bucket": r["bucket"], "reason": _why(r)}
                      for r in rows if r["bucket"] in (BLOCKED, ENVIRONMENT, SKIPPED)]
-    from app.services.reports.summary import NOT_CHECKED, not_checked_reason
+    from app.services.reports.summary import NOT_CHECKED, not_checked_reason, possible_issues
 
     not_checked = [{"test_id": r["test_id"], "title": r["title"], "reason": not_checked_reason(r)}
                    for r in rows if r["bucket"] == NOT_CHECKED]
     return {"score": score, "verdict": v, "areas": areas, "key_findings": findings, "needs_review": review,
-            "not_checked": not_checked,
+            "not_checked": not_checked, "possible_issues": possible_issues(rows),
             "test_maintenance": maintenance, "not_evaluated": not_evaluated, "plain_error_types": PLAIN_ERROR,
             "assessment": run_assessment(hc, findings, score)}
 
@@ -657,9 +657,11 @@ def run_assessment(hc: dict, findings: list[dict], score: dict) -> str:
     rest = []
     if b.get(NEEDS_REVIEW):
         rest.append(f"{b[NEEDS_REVIEW]} result(s) need a person to decide whether the site or the test is wrong")
+    if b.get("possible_issue"):
+        rest.append(f"{b['possible_issue']} reported a possible issue that a second, independent check did not confirm "
+                    "(listed separately, not counted)")
     if b.get("not_checked"):
-        rest.append(f"{b['not_checked']} could not be proven either way (an unconfirmed failure, or a check with "
-                    "nothing to observe)")
+        rest.append(f"{b['not_checked']} passed without evidence of what its title says (not counted as a pass)")
     if b.get(TEST_ISSUE):
         rest.append(f"{b[TEST_ISSUE]} failed because of the test itself")
     if b.get(SKIPPED):

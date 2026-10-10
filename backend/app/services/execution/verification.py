@@ -18,7 +18,8 @@ AGREED, DISAGREED, NOT_POSSIBLE = "agreed", "disagreed", "not_possible"
 
 _SCRIPT_ERR = re.compile(r"uncaught first-party script error\(s\): (.+)$", re.S)
 _DOC_ERR = re.compile(r"main document returned HTTP (\d{3})|answers HTTP (\d{3}) when opened directly")
-_REQ_ERR = re.compile(r"required (?:script|stylesheet) failed: GET (\S+) ->")
+_REQ_ERR = re.compile(r"(?:required (?:script|stylesheet) failed|HTTP error observed): GET (\S+) ->")
+_STATUS_ERR = re.compile(r"Expected HTTP (\d{3}) for (\S+), got (\d{3})")
 # "rule": a rule-based functional check that acts and judges on its own, repeated as is on a plain load. ("rule_flow"
 # depends on the steps before it and is confirmed by repeating the whole test.)
 _AUDIT_TYPES = {"accessibility", "seo", "security", "performance", "keyboard", "layout", "horizontal_scroll", "rule"}
@@ -74,6 +75,99 @@ def unchecked_pass_reason(steps: list[dict], step_results: list[dict], *, requir
     return ""
 
 
+# ---------------------------------------------------------------------------------------------------- pass evidence
+async def observe_step(page, step, meta: dict, telemetry=None) -> str:
+    """What a step that just passed observed, read from the page itself. Empty when nothing could be read."""
+    a = step.action
+    try:
+        if a in ("assert_url", "goto", "go_back", "go_forward", "wait_for_url"):
+            return page.url
+        if a == "assert_title":
+            return await page.title()
+        if a == "assert_http_ok":
+            status = getattr(telemetry, "last_document_status", None)
+            return f"HTTP {status}" if status else ""
+        if a == "assert_no_console_errors":
+            return "no script error reported by the browser"
+        if a.startswith("audit_") or a == "assert_no_horizontal_scroll":
+            d = meta.get("audit") or {}
+            c = d.get("checks") or {}
+            if d.get("not_judged"):
+                return ""
+            head = f"{c.get('passed', 0)} of {c.get('total', 0)} checks" if c.get("total") else ""
+            return "; ".join(x for x in (head, str(d.get("message") or "")) if x)
+        if a in ("assert_text", "assert_not_text") and step.locator is None:
+            if a == "assert_not_text":
+                return f"the page does not show '{step.value}'"
+            text = await page.inner_text("body", timeout=3000)
+            want = str(step.value or "").strip().lower()
+            line = next((ln.strip() for ln in text.splitlines() if want and want in ln.lower()), "")
+            return line[:200] or (str(step.value) if want and want in text.lower() else "")
+        if a == "assert_count":
+            return f"{step.value} matching element(s)"
+        used = (meta.get("locator") or {}).get("used") or ""
+        if used and (a.startswith("assert_") or a in ("click", "dblclick", "fill", "type", "select_option", "check",
+                                                        "uncheck", "press", "hover")):
+            return f"found {used}"
+    except Exception:
+        return ""
+    return ""
+
+
+# Quoted names, paired left to right ('/' to '/x/' via 'Y' is three names, not " to " and " via ").
+_QUOTED = re.compile(r"(?<![A-Za-z0-9])['\"‘“]([^'\"’”]+?)['\"’”](?![A-Za-z0-9])")
+_ROUTE = re.compile(r"(?<![\w'\"./:])(/[\w\-./#%~]+)")
+_SMOKE = {"assert_http_ok", "assert_no_console_errors"}
+
+
+def _norm(s: Any) -> str:
+    return re.sub(r"\s+", " ", str(s or "")).strip().lower().rstrip("….")
+
+
+def pass_evidence(title: str, steps: list[dict], step_results: list[dict]) -> tuple[list[dict], str]:
+    """(evidence, gap). Evidence: one entry per passed check with what it observed. Gap: why the evidence does not
+    cover what the title names ('' when it does): a name in quotes that no step observed, or a page the test never
+    reached. A pass with a gap is "not checked"."""
+    evidence, pool, urls = [], [], []
+    for st, entry in zip(steps, step_results):
+        if not entry or entry.get("status") != "passed":
+            continue
+        a = str(st.get("action") or "")
+        loc = st.get("locator") or {}
+        if entry.get("url"):
+            urls.append(str(entry["url"]).lower())
+        pool += [st.get("value"), loc.get("value"), (entry.get("locator_used") or {}).get("used"), entry.get("observed")]
+        pool += [fl.get("value") for fl in (st.get("fallback_locators") or [])[:3]]
+        d = entry.get("details") or {}
+        pool += [it.get("name") for it in ((d.get("checks") or {}).get("items") or [])[:40]] + [d.get("message")]
+        if not a.startswith(("assert_", "audit_")):
+            continue
+        observed = str(entry.get("observed") or "")
+        if a == "assert_url" and not observed.lower().startswith(("http://", "https://")):
+            continue  # a blank or internal page is not the site (proof run 3: "leads to blank")
+        if a.startswith("audit_") and (d.get("not_judged") or (d.get("checks") or {}).get("total") == 0):
+            continue
+        if not observed:
+            continue
+        evidence.append({"step": entry.get("step_index"), "check": a, "expected": str(st.get("value") or "")[:120],
+                         "target": str(loc.get("value") or "")[:120], "observed": observed[:200]})
+    if not evidence:
+        return [], "it recorded no evidence of what it checked"
+    text = " | ".join(_norm(p) for p in pool if p)
+    for term in _QUOTED.findall(title or ""):
+        m = re.match(r"^(.*?)\s*\((/[^)]*)\)$", term)  # 'Page title (/route)': the route is checked below
+        for part in (m.group(1) if m else term).split(" → "):
+            part = _norm(part)
+            if len(part) >= 2 and not part.startswith("/") and part not in text and part[:24] not in text:
+                return evidence, f"its title names '{part[:50]}', but no step observed it"
+    here = " ".join(urls)
+    for route in _ROUTE.findall(title or ""):
+        path = route.split("?")[0].rstrip(".,;:)").lower()
+        if len(path) > 1 and path not in here and path.rstrip("/") not in here:
+            return evidence, f"its title names the page {path}, but the test never reached it"
+    return evidence, ""
+
+
 # -------------------------------------------------------------------------------------------- independent confirmation
 def failure_kind(raw: dict) -> tuple[str, dict]:
     """What kind of failure this is, for choosing the second way to check it: (kind, data)."""
@@ -82,8 +176,8 @@ def failure_kind(raw: dict) -> tuple[str, dict]:
     idx = (raw.get("failed_step_index") or 1) - 1
     details = (steps[idx].get("details") or {}) if 0 <= idx < len(steps) else {}
     t = details.get("type")
-    if t == "links" and (details.get("broken") or []):
-        return "links", {"broken": details["broken"]}
+    if t == "links":  # broken, malformed or pointing at a missing section: each has its own second method
+        return "links", {"broken": details.get("broken") or []}
     if t == "images" and (details.get("broken") or []):
         return "images", {"broken": details["broken"]}
     if t in _AUDIT_TYPES:
@@ -97,6 +191,9 @@ def failure_kind(raw: dict) -> tuple[str, dict]:
     m = _DOC_ERR.search(msg)
     if m:
         return "document", {"status": int(m.group(1) or m.group(2))}
+    m = _STATUS_ERR.search(msg)
+    if m:
+        return "status", {"expected": int(m.group(1)), "url": m.group(2).rstrip(","), "got": int(m.group(3))}
     return "functional", {}
 
 
@@ -180,6 +277,14 @@ async def check_resource(context, data: dict, scope=None) -> tuple[str, str]:
         return AGREED, f"fetched {data['url']} directly: HTTP {status}"
     return (DISAGREED, f"fetched {data['url']} directly: HTTP {status}") if status else \
         (NOT_POSSIBLE, "the file could not be fetched again")
+
+
+async def check_status(context, data: dict, scope=None) -> tuple[str, str]:
+    """A page that answered with the wrong status in the browser, asked for again by a plain request."""
+    status, _, _, _ = await _fetch(context, data["url"], scope)
+    if status is None:
+        return NOT_POSSIBLE, "the address could not be fetched again"
+    return (DISAGREED if status == data["expected"] else AGREED), f"requested {data['url']} directly, without a browser page: HTTP {status}"
 
 
 def describe(result: str, method: str) -> dict[str, Any]:

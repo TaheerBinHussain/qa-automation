@@ -53,8 +53,10 @@ def test_a_pass_that_observed_nothing_is_not_checked():
 def test_a_defect_counts_only_when_an_independent_check_agrees():
     base = {"status": "FAILED", "ai": {"bucket": DEFECT}}
     assert outcome_bucket(base | {"verification": {"independent": "agreed"}}) == DEFECT
-    assert outcome_bucket(base | {"verification": {"independent": "disagreed"}}) == NOT_CHECKED
-    assert outcome_bucket(base | {"verification": {"independent": "not_possible"}}) == NOT_CHECKED
+    # Final goal, part A: anything its verifier did not reproduce is a possible issue, listed apart and never scored.
+    assert outcome_bucket(base | {"verification": {"independent": "disagreed"}}) == "possible_issue"
+    assert outcome_bucket(base | {"verification": {"independent": "not_possible"}}) == "possible_issue"
+    assert outcome_bucket(base) == "possible_issue"
     decided = base | {"verification": {"independent": "not_possible"}, "review": {"decision": "defect"}}
     assert outcome_bucket(decided) == DEFECT  # a person's decision stands
 

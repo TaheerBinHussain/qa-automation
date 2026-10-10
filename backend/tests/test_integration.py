@@ -514,7 +514,7 @@ def _mixed_run_report(client, app_map):
             p = planned[ids[i]]
             r = TestResult(run_id=run.id, test_case_id=ids[i], test_case_version_id=p["version_id"], test_key=p["test_key"],
                            test_version=1, status=status, expected="works", started_at=now, finished_at=now, finalized=True,
-                           environment={"platform": "shopify"}, **kw)
+                           environment={"platform": "shopify", "verification": {"independent": "agreed"}}, **kw)
             db.add(r)
             db.flush()
             for n, (action, st, err, details) in enumerate(steps, start=1):
@@ -554,7 +554,7 @@ def test_report_numbers_come_from_one_source(client, app_map):
     hc = data["headline"]
     assert data["consistency_errors"] == []
     assert hc["total"] == 7 and hc["by_bucket"] == {"passed": 2, "application_defect": 1, "needs_review": 1, "test_issue": 1,
-                                                     "not_checked": 0, "blocked": 1, "environment": 1, "skipped": 0}
+                                                     "not_checked": 0, "possible_issue": 0, "blocked": 1, "environment": 1, "skipped": 0}
     assert hc["smoke_only_passes"] == 1 and hc["critical_defects"] == 1 and hc["p0_defects"] == 1
     inv = {t["test_id"]: t for t in data["test_inventory"]}
     # Severity is derived: only the confirmed defect has one (the P0 locator failure stored 'High' and now has none).

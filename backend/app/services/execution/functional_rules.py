@@ -273,9 +273,21 @@ async def check_add_to_cart(page, el) -> Result:
         msg = (f"'{label}' did nothing: the cart count{f' ({count_before})' if count_before is not None else ''}, the "
                "button and the page stayed the same")
         return False, msg, _details([{"name": name, "status": "failed", "detail": msg}])
-    what = (f"cart count {count_before}→{count_after}" if count_after != count_before else
-            f"button now '{label_after}'" if label_after != label else
-            f"moved to {page.url.split('/', 3)[-1][:60]}" if page.url != url_before else "the page changed")
+    # A pass needs evidence that an item was added, not just that something happened (proof run 4: 28 "passes" were
+    # a menu link that opened another page). The cart count rose, the button became its opposite, the site accepted
+    # the request, or the page says so; otherwise the check does not judge.
+    said = next((ln for ln in new_lines if re.search(r"cart|basket|bag|added|warenkorb|panier|carrito", ln, re.I)), "")
+    if (count_after or 0) > (count_before or 0):
+        what = f"cart count {count_before or 0}→{count_after}"
+    elif label_after != label and label_after:
+        what = f"button now '{label_after}'"
+    elif any(200 <= st < 300 for _, st in answered):
+        what = f"the site accepted {answered[0][0]}"
+    elif said:
+        what = f"the page now says '{said[:60]}'"
+    else:
+        return _not_judged("the click changed the page, but nothing shows that an item was added (no cart count, button "
+                           "change, accepted request or cart message)")
     return True, f"'{label}' worked: {what}", _details([{"name": name, "status": "passed", "detail": what}])
 
 
