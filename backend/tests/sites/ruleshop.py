@@ -6,6 +6,9 @@ from fastapi.responses import HTMLResponse
 
 ITEMS = [("Claw Hammer", 12.50, "hammer.png"), ("Adjustable Wrench", 8.25, "wrench.png"),
          ("Garden Saw", 21.00, "saw.png"), ("Wood Chisel", 5.75, "chisel.png")]
+# Every item is "on sale": the crossed-out regular price is higher than the price range's top and in a different order
+# than the prices people pay (Zahrun, a Shopify shop: a list sorted by sale price was reported as unsorted).
+WAS = [45.00, 30.00, 25.50, 60.00]
 
 
 def make(buggy: bool) -> FastAPI:
@@ -24,7 +27,8 @@ def make(buggy: bool) -> FastAPI:
     def shop():
         cards = "".join(
             f"""<div class="card" data-price="{p}"><a href="/product/{i}"><img src="/img/{'dog.png' if buggy else img}" alt="{n}"></a>
-            <h3><a href="/product/{i}">{n}</a></h3><span class="price">${p:.2f}</span>
+            <h3><a href="/product/{i}">{n}</a></h3><span class="price"><span class="was" style="text-decoration:line-through">Regular price ${WAS[i]:.2f}</span>
+              <span class="now">Sale price ${p:.2f}</span> <span class="save">Save ${WAS[i] - p:.2f}</span></span>
             <button class="add" data-i="{i}">Add to cart</button></div>""" for i, (n, p, img) in enumerate(ITEMS))
         return f"""<html><head><title>Tool shop</title>{common}</head><body>{nav}<h1>Tools</h1>
           <label>Sort <select id="sort"><option value="">Featured</option><option value="az">Name (A to Z)</option>
@@ -88,7 +92,14 @@ def make(buggy: bool) -> FastAPI:
 
     @app.get("/contact", response_class=HTMLResponse)
     def contact():
-        return f"<html><head><title>Contact</title>{common}</head><body>{nav}<h1>Contact us</h1></body></html>"
+        # "Forgot password?" opens its form in place: the address stays, and no element is called "recover" (Zahrun).
+        return f"""<html><head><title>Contact</title>{common}</head><body>{nav}<h1>Contact us</h1>
+          <a href="#recover" id="RecoverPassword">Forgot password?</a>
+          <div id="RecoverPasswordForm" style="display:none"><h2>Reset your password</h2>
+            <form action="/contact" method="get"><input name="email" placeholder="Email"><button>Submit</button></form></div>
+          {'<a href="#nowhere">Opening hours</a>' if buggy else ''}
+          <script>document.getElementById('RecoverPassword').onclick = (e) => {{ e.preventDefault();
+            document.getElementById('RecoverPasswordForm').style.display = 'block'; }};</script></body></html>"""
 
     @app.get("/img/{name}")
     def img(name: str):

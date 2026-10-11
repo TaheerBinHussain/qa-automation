@@ -128,3 +128,49 @@ def test_rule_checks_and_goals_on_saucedemo_shaped_pages():
                          {"action": "audit_add_to_cart", "locator": {"strategy": "css", "value": css}}]
     idx = build_index({"pages": []})
     assert scenario_key({}, steps("#add-backpack"), idx) != scenario_key({}, steps("#add-onesie"), idx)
+
+
+def test_prices_people_pay_are_what_sorting_is_judged_by_and_a_link_that_opens_a_form_in_place_works():
+    """RUN-2026-000068 (Zahrun): two false confirmed defects. A list sorted by sale price was "not in order" because
+    the crossed-out regular prices were read; "Forgot password?" (#recover) was a "link to a missing section" although
+    it opens the reset form in place. Both were also "confirmed" by verifiers that made the same mistake."""
+    from playwright.async_api import async_playwright
+
+    from app.services.execution import functional_rules as fr
+    from app.services.execution.audits import audit_links
+    from app.services.execution.verifiers import _price_tokens, verify_links, verify_price_filter, verify_sort
+    from app.services.scope import Scope
+
+    async def main(base, buggy):
+        scope = Scope(["127.0.0.1"], allow_private=True)
+        async with async_playwright() as pw:
+            b = await pw.chromium.launch()
+            page = await b.new_page()
+            await page.goto(base + "/")
+            cards = await page.evaluate(fr.ITEMS_JS, None)
+            prices = [fr.parse_price(c["price"]) for c in cards]
+            tokens = await _price_tokens(page)
+            sort = await verify_sort(page, page.locator("#sort"), "Price (low to high)")
+            await page.goto(base + "/")
+            price_filter = await verify_price_filter(page, page.locator("#maxprice"))
+            await page.goto(base + "/contact")
+            ok, _, found = await audit_links(page, scope, None)
+            form_still_closed = not await page.locator("#RecoverPasswordForm").is_visible()
+            details = found | {"missing_anchors": [{"href": "#recover"}, {"href": "#nowhere"}]}
+            links = {f["id"]: f["result"] for f in await verify_links(page, page.context, details, base + "/contact", scope)}
+            await b.close()
+        return prices, tokens, sort[0]["result"], price_filter[0]["result"], (ok, found), form_still_closed, links
+
+    with serve(ruleshop.make(False)) as base:
+        prices, tokens, sort, price_filter, audit, closed, links = asyncio.run(main(base, False))
+    assert prices == [12.50, 8.25, 21.00, 5.75] and tokens == prices, (prices, tokens)  # never 45, 30, 25.50, 60
+    assert sort == "disagreed" and price_filter == "disagreed"  # the verifiers read sale prices too: nothing to confirm
+    assert audit[0] and not audit[1]["missing_anchors"], audit[1]["missing_anchors"]
+    assert closed  # the audit leaves the page as it found it
+    assert links == {"#recover": "disagreed", "#nowhere": "agreed"}, links
+
+    with serve(ruleshop.make(True)) as base:  # a link that really leads nowhere is still found, and still confirmed
+        _, _, sort, price_filter, audit, _, links = asyncio.run(main(base, True))
+    assert [m["href"] for m in audit[1]["missing_anchors"]] == ["#nowhere"] and not audit[0]
+    assert links["#nowhere"] == "agreed" and links["#recover"] == "disagreed"
+    assert sort == "agreed" and price_filter == "agreed"  # the buggy shop ignores both: real defects stay confirmed

@@ -25,8 +25,15 @@ ITEMS_JS = r"""
   const root = (rootSel && document.querySelector(rootSel)) || document.body;
   const money = /(?:[$€£¥₹]|Rs\.?\s?|USD\s?|EUR\s?|GBP\s?)\d[\d.,\s]*\d|\d[\d.,\s]*\d\s?(?:[$€£¥₹]|USD|EUR|GBP|zł|kr|Kč)|(?:[$€£¥₹])\d/;
   const shown = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 && getComputedStyle(e).visibility !== 'hidden'; };
+  // The price the customer pays: a crossed-out "regular"/compare-at price and a "Save $5" amount are not it (Zahrun,
+  // a Shopify shop: sorted by sale price, every card also shows a higher crossed-out price).
+  const struck = (e) => { for (let n = e; n && n !== root.parentElement; n = n.parentElement) {
+      if (/^(S|DEL|STRIKE)$/.test(n.tagName) || /line-through/.test(getComputedStyle(n).textDecorationLine || '')) return true; }
+    return false; };
+  const saving = (e) => /^\s*(you\s+)?sav(e|ed|ing|ings)\b|\boff\s*$/i.test((e.textContent || '').trim());
   const leaves = Array.from(root.querySelectorAll('*')).filter((e) => shown(e) && money.test(e.textContent || '')
-    && (e.textContent || '').trim().length <= 40 && !Array.from(e.children).some((c) => money.test(c.textContent || '')));
+    && (e.textContent || '').trim().length <= 40 && !Array.from(e.children).some((c) => money.test(c.textContent || ''))
+    && !struck(e) && !saving(e));
   const priceIn = (c) => leaves.filter((l) => c.contains(l)).length;
   const cards = [];
   for (const leaf of leaves) {

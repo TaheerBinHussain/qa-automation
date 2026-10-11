@@ -298,11 +298,23 @@ async def verify_links(page, context, details: dict, page_url: str, scope) -> li
             await wait_for_stable(page, 300, 3000)
             found = await page.evaluate("""(f) => !!(document.querySelector(':target') || document.getElementById(f) ||
                 document.getElementById(decodeURIComponent(f)) || document.getElementsByName(f).length)""", frag)
+            opened = False
+            if not found:
+                from app.services.execution.audits import link_opens_in_place
+
+                await page.goto(page_url.split("#")[0], wait_until="domcontentloaded", timeout=20000)
+                await wait_for_stable(page, 300, 3000)
+                link = page.locator(f'a[href="{raw}"], a[href$="#{frag}"]').locator("visible=true").first
+                opened = bool(await link.count()) and await link_opens_in_place(page, link)
         except Exception:
             out.append(finding(raw, NOT_POSSIBLE, "the page could not be opened with the fragment"))
             continue
+        if opened:
+            out.append(finding(raw, DISAGREED, "clicked the link on a fresh page: it opens content in place"))
+            continue
         out.append(finding(raw, DISAGREED if found else AGREED, "opened the page with the fragment: "
-                           + ("an element becomes its target" if found else "nothing on the page is its target")))
+                           + ("an element becomes its target" if found else
+                              "nothing on the page is its target, and clicking the link shows nothing new")))
     return out
 
 
@@ -367,15 +379,30 @@ async def _alt_names(page) -> list[str]:
 
 
 async def _price_tokens(page) -> list[float]:
-    """Every price in the page's main text, in reading order (header, footer and forms left out)."""
-    text = await page.evaluate("""() => { const skip = new Set(); document.querySelectorAll('header, nav, footer, aside, [role=navigation], [role=banner]')
-        .forEach((e) => (e.innerText || '').split('\\n').forEach((l) => skip.add(l.trim())));
-        return (document.body.innerText || '').split('\\n').map((l) => l.trim()).filter((l) => l && !skip.has(l)).join('\\n'); }""")
+    """Every price the customer pays in the page's main text, in reading order: header, footer and forms are left out,
+    and so are crossed-out (compare-at) prices and "Save $5" amounts, read from the text nodes themselves."""
+    lines = await page.evaluate("""() => {
+        const skip = (e) => !!e.closest('header, nav, footer, aside, [role=navigation], [role=banner], s, del, strike');
+        const out = []; const w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+        for (let n = w.nextNode(); n; n = w.nextNode()) {
+          const t = (n.textContent || '').trim(); const e = n.parentElement;
+          if (!t || !e || skip(e)) continue;
+          const r = e.getBoundingClientRect(); const cs = getComputedStyle(e);
+          if (!(r.width > 0 && r.height > 0) || cs.visibility === 'hidden') continue;
+          let struck = false;
+          for (let x = e; x && x !== document.body; x = x.parentElement)
+            if (/line-through/.test(getComputedStyle(x).textDecorationLine || '')) { struck = true; break; }
+          if (!struck) out.push(t);
+        }
+        return out; }""")
     out = []
-    for m in _MONEY.finditer(text):
-        p = _price(m.group(1) or m.group(2))
-        if p is not None:
-            out.append(p)
+    for line in lines:
+        if re.match(r"\s*(you\s+)?sav(e|ed|ing|ings)\b", line, re.I) or re.search(r"\boff\s*$", line, re.I):
+            continue
+        for m in _MONEY.finditer(line):
+            p = _price(m.group(1) or m.group(2))
+            if p is not None:
+                out.append(p)
     return out
 
 

@@ -352,6 +352,57 @@ def _section_fragment(frag: str) -> bool:
     return not re.search(r"[?=&/]", frag)
 
 
+_VISIBLE_JS = """() => { window.__qaShown = new Set(Array.from(document.querySelectorAll('body *')).filter((e) => {
+    const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 && getComputedStyle(e).visibility !== 'hidden'; })); }"""
+_NEWLY_VISIBLE_JS = """() => { const was = window.__qaShown || new Set();
+    return Array.from(document.querySelectorAll('body *')).filter((e) => { if (was.has(e)) return false;
+      const r = e.getBoundingClientRect(); if (!(r.width > 0 && r.height > 0) || getComputedStyle(e).visibility === 'hidden') return false;
+      return /^(INPUT|SELECT|TEXTAREA|BUTTON|FORM|DIALOG)$/.test(e.tagName) || (e.innerText || '').trim().length > 0; }).length; }"""
+
+
+async def link_opens_in_place(page: Page, link) -> bool:
+    """Whether clicking this "#name" link shows something that was hidden (a form or panel that opens in place, at the
+    same address): such a link works although no element has that id (Zahrun: "Forgot password?" → #recover)."""
+    try:
+        before = page.url.split("#")[0]
+        await page.evaluate(_VISIBLE_JS)
+        await link.click(timeout=3000)
+        await page.wait_for_timeout(700)
+        if page.url.split("#")[0] != before:
+            return True  # it leads to another page: not a dead in-page link
+        return (await page.evaluate(_NEWLY_VISIBLE_JS)) > 0
+    except Exception:
+        return False
+
+
+async def _drop_links_that_open_in_place(page: Page, missing: list[dict]) -> list[dict]:
+    """Of the "#name" links without a target, keep those that really do nothing. Each is clicked on the page itself
+    (an in-page link sends nothing); the page is opened again afterwards so later checks see it as it was."""
+    if not missing:
+        return missing
+    url, kept, tried = page.url, [], 0
+    for m in missing:
+        if m.get("idx") is None or tried >= 12:
+            kept.append(m)
+            continue
+        link = page.locator("a[href]").nth(m["idx"])
+        try:
+            if not await link.is_visible():
+                continue  # a link nobody can see or click is not a dead end for a visitor
+        except Exception:
+            kept.append(m)
+            continue
+        tried += 1
+        if not await link_opens_in_place(page, link):
+            kept.append(m)
+        try:  # the page as it was, for the next link and for the checks that follow
+            await page.goto(url, wait_until="domcontentloaded", timeout=20000)
+            await page.wait_for_timeout(300)
+        except Exception:
+            pass
+    return [{k: v for k, v in m.items() if k != "idx"} for m in kept]
+
+
 async def audit_links(page: Page, scope: Scope, limit: str | None) -> AuditResult:
     """Checks every link: in-scope URLs must respond < 400; tel:/mailto: must be well-formed; #anchors must exist.
 
@@ -361,7 +412,7 @@ async def audit_links(page: Page, scope: Scope, limit: str | None) -> AuditResul
     if (limit or "").startswith("soft404:"):
         soft404, limit = limit[len("soft404:"):].strip(), ""
     max_checks = int(limit) if (limit or "").isdigit() else 60
-    links = await page.evaluate("""() => Array.from(document.querySelectorAll('a[href]')).map(a => ({
+    links = await page.evaluate("""() => Array.from(document.querySelectorAll('a[href]')).map((a, idx) => ({idx,
         href: a.href, raw: a.getAttribute('href'), text: (a.innerText || a.getAttribute('aria-label') || '').trim().slice(0, 60)}))""")
     anchors = set(await page.evaluate("() => Array.from(document.querySelectorAll('[id],[name]')).map(e => e.id || e.getAttribute('name'))"))
     checked: dict[str, int | str] = {}
@@ -373,8 +424,8 @@ async def audit_links(page: Page, scope: Scope, limit: str | None) -> AuditResul
             frag = raw[1:]
             if frag.startswith(("/", "!/")):
                 continue  # a single-page app's client-side route, not an in-page anchor
-            if frag and frag not in anchors and _section_fragment(frag):
-                missing_anchor.append({"href": raw, "text": l["text"]})
+            if frag and frag.lower() != "top" and frag not in anchors and _section_fragment(frag):
+                missing_anchor.append({"href": raw, "text": l["text"], "idx": l["idx"]})  # "#top" always works
             continue
         if href.startswith("tel:"):
             if not _TEL.match(href.replace("%20", " ")):
@@ -391,8 +442,8 @@ async def audit_links(page: Page, scope: Scope, limit: str | None) -> AuditResul
         target = href.split("#")[0]
         if target == base:
             frag = urlparse(href).fragment
-            if frag and frag not in anchors and _section_fragment(frag):
-                missing_anchor.append({"href": href, "text": l["text"]})
+            if frag and frag.lower() != "top" and frag not in anchors and _section_fragment(frag):
+                missing_anchor.append({"href": href, "text": l["text"], "idx": l["idx"]})
             continue
         if not scope.is_url_allowed(target):
             external.append({"href": href[:200], "text": l["text"]})
@@ -417,6 +468,7 @@ async def audit_links(page: Page, scope: Scope, limit: str | None) -> AuditResul
         except Exception as exc:
             checked[target] = "error"
             broken.append({"href": target, "text": l["text"], "status": str(exc)[:80]})
+    missing_anchor = await _drop_links_that_open_in_place(page, missing_anchor)
     bad_hrefs = {b["href"] for b in broken} | {m["href"] for m in malformed} | {m["href"] for m in missing_anchor}
     items = [{"name": f"{(l['text'] or l['raw'] or '')[:50]} → {l['href'][:120]}",
               "detail": "outside scope, not fetched" if any(e["href"] == l["href"][:200] for e in external) else "ok",
