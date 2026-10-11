@@ -219,3 +219,109 @@ call), rule-based functional checks and the safety changes.
 
 Every false cause and unchecked pass came from a platform bug that was then fixed generally, with a fixture check,
 before the next run.
+
+
+---
+
+# Final proof (11 October 2026): two rounds, ten new sites
+
+**What changed before this proof:** a failure is "confirmed" only when a second, different check in a fresh browser
+reproduces it; anything else is a "possible issue, not verified" and stays out of the score and verdict. A pass needs
+recorded evidence of what its title says. Generated tests are approved by the platform ("auto-approved") and one
+click goes from discovery to the client PDF.
+
+**Rules of the proof:** ten public practice sites the platform had never seen, one run each, no reruns, no fixes
+between the runs of a round, live-site safe mode on every site (no purchases, no data creation, no login-form
+attempts). Logins were recorded with public demo accounts through the recording feature. Every confirmed cause and
+every pass was then checked by hand: causes in a separate browser or with plain requests, passes by re-observing
+what the title says (pages, links, layouts, navigation) or by reading the recorded evidence and repeating the
+behaviour on the site.
+
+**Target:** 0 false confirmed defects, 0 empty passes, sign-in working wherever a login was recorded.
+**Result: the target was missed in both rounds** (see the totals).
+
+## Round 1 (build `fb66c9d`)
+
+| Run | Site | Tests | Passed | Confirmed causes (false) | Possible findings | Sign-in | AI cost |
+|---|---|---|---|---|---|---|---|
+| RUN-2026-000058 | quotes.toscrape.com | 78 | 57 | 7 (0) | 7 | worked; the site has no login-only page | $0.0009 |
+| RUN-2026-000059 | testpages.eviltester.com | 124 | 106 | 6 (0) | 16 | **worked; 4 tests ran signed in** | $0.0046 |
+| RUN-2026-000060 | bstackdemo.com | 42 | 21 | 17 (0) | 1 | **failed**; report: "Run not valid", "Signed-in areas not tested" | $0.0009 |
+| RUN-2026-000061 | coffee-cart.app | 39 | 31 | 6 (0) | 0 | no login | $0.0017 |
+| RUN-2026-000062 | practice-automation.com | 129 | 97 | 8 (0) | 1 | no login | $0.0072 |
+
+- **Confirmed causes: 44, all real.**
+- **Passes: 312, all true when re-observed, but 6 with incomplete recorded evidence:** four "unknown address" tests
+  checked the 404 status without recording it; one "panel can be closed" test left only "page loaded" on record; one
+  test titled "Login form requires both fields" ran on a feedback form that is not a login form.
+- **Sign-in failed on bstackdemo.** Its name and password are picked from styled dropdowns: clicks on them were not
+  recorded, and the typed variant was replayed by filling the field in one go, which selected a different entry.
+- **Other platform bugs found:** the security check crashed on a form with a field named "action" (so
+  practice-automation's missing security headers were not reported); the dashboard's run page showed confirmed
+  defects as "possible issues" (the report was right); bstackdemo's three missing pages were counted as six causes.
+
+**Fixed after round 1, generally and with tests (build `b253b65`, 373 tests):** every check records what it saw (value,
+state, status, "not shown") and a pass with only "page loaded" on record is "not checked"; only a small form with a
+name and a password is a login form; the security check no longer crashes; the run page and the report use the same
+rule; a missing page is one cause; the recorder captures clicks on custom dropdowns, and the replay types
+type-and-Enter picks key by key, re-enters values a starting page wiped, and tries once more with settling time.
+With these, bstackdemo's recorded login signs in.
+
+## Round 2 (build `b253b65`)
+
+| Run | Site | Tests | Passed | Confirmed causes (false) | Possible findings | Sign-in | AI cost |
+|---|---|---|---|---|---|---|---|
+| RUN-2026-000063 | the-internet.herokuapp.com | 115 | 75 | 15 (0) | 21 | **failed**; report: "Run not valid", "Signed-in areas not tested" | $0.0012 |
+| RUN-2026-000064 | practice.qabrains.com | 22 | 18 | 5 (0) | 0 | worked; no page that needs the login was found | $0.0013 |
+| RUN-2026-000065 | sweetshop.netlify.app | 82 | 63 | 8 (0) | 7 | worked; no page that needs the login was found | $0.0044 |
+| RUN-2026-000066 | weathershopper.pythonanywhere.com | 49 | 31 | 15 (0) | 0 | no login | $0.0030 |
+| RUN-2026-000067 | bonigarcia.dev (Selenium practice pages) | 176 | 149 | 11 (0) | 0 | no login | $0.0012 |
+
+- **Confirmed causes: 54, all real.** One was confirmed for the wrong reason: on qabrains the contrast verifier
+  reported "1.00:1" because it cannot read the site's `oklch()` colours. The low contrast is real (2.4:1 to 4.4:1
+  measured by hand), but on such a site the verifier would also "confirm" a false contrast finding.
+- **Passes: 336. One empty pass:** qabrains "Login form requires both fields" took the page's always-present
+  information box (it has the role "alert") as the validation message; the site does show the right messages, but the
+  test would have passed without them. One partly evidenced: the same test on sweetshop checks the e-mail field only,
+  while its title says "both fields". The round-1 evidence gaps did not recur: not-found tests record "HTTP 404",
+  "is hidden" checks record "is not shown", value checks record the value.
+- **Sign-in failed on the-internet.** The site answered very slowly and with random 503 errors during the run. The
+  same recorded steps, repeated by hand with the same code, took 38 seconds per sign-in and worked 2 times out of 3.
+  The platform's waits are too short for a site this slow, and the report's reason ("the recorded login no longer
+  works") does not say that the site was slow.
+- **No signed-in test ran in round 2.** On qabrains and sweetshop the sign-in worked, but the platform found no page
+  that needs it (sweetshop's account page is public; qabrains shows its signed-in view at the same address). The
+  reports say so: "Signed-in areas not tested".
+- Six of the-internet's passes did not match on re-observation; all six are explained by the site (five by its random
+  503 answers for pages and scripts, one by three links that answer 401 because they are password-protected).
+- The dashboard's run page agreed with the report on every result of all five runs.
+
+## Totals of the final proof (ten runs on ten new sites)
+
+| Measure | Round 1 | Round 2 |
+|---|---|---|
+| Confirmed causes, all checked by hand | 44 | 54 |
+| **False confirmed causes** | **0** | **0** (1 confirmed by a verifier that could not measure) |
+| Passes, all checked | 312 | 336 |
+| **Empty or wrongly titled passes** | 6 (evidence incomplete; 1 wrongly titled) | **1** (+1 partly evidenced) |
+| **Sign-in, where a login was recorded** | worked 2 of 3 | worked 2 of 3 |
+| Runs with tests behind the login | 1 (testpages, 4 tests) | 0 |
+| Results left for a person ("needs review") | 2 | 3 |
+| Created on a live site | nothing | nothing |
+| Runs scored that should not have been | 0 | 0 |
+| AI cost (gpt-4o-mini) | $0.015 | $0.011 |
+
+AI cost of the whole final goal, including the Toolshop regeneration: **about $0.03** (limit $0.50).
+
+## Still open after the final proof
+
+1. **Sign-in is not reliable enough.** It failed on 2 of 6 sites with a recorded login. The bstackdemo cause is fixed
+   and checked on that site. The slow-site cause (the-internet) is not fixed.
+2. **Little was tested behind the login:** 4 tests on 1 of the 4 sites where the sign-in worked.
+3. **The validation-message check accepts an alert box that was on the page before the form was sent,** and "Login
+   form requires both fields" checks one field. Not fixed.
+4. **The contrast verifier cannot read modern colour formats** (`oklch()`), so on such sites it is not an independent
+   check. Not fixed.
+5. **Single-page apps are mapped thinly:** 1 page on qabrains, 2 on bstackdemo.
+6. **Some results still need a person:** 5 "needs review" results in ten runs, and live-site safe mode skips login and
+   form-sending tests unless a person opts in.

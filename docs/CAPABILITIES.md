@@ -1,19 +1,48 @@
 # What the platform can and cannot test
 
-**This page is written only from the client-delivery proof of October 2026: six runs on five public practice sites.**
-- Two sites have documented bugs: saucedemo `problem_user`, and the buggy version of Toolshop (run twice, the second
-  time with a fresh login recording).
-- Three sites the platform had never seen: rahulshettyacademy.com, qa-practice.razvanvancea.ro and GlobalSQA's XYZ
-  Bank.
+**This page is written only from real proof runs.** The newest and strictest is the final proof of 11 October 2026:
+ten runs on ten public practice sites the platform had never seen, in live-site safe mode, with every confirmed
+defect and every pass checked by hand afterwards. Details per run: `docs/PROOF_RUNS.md`.
 
-Every confirmed defect was checked by hand in a plain browser session that uses none of the platform's code. Details
-per run, including which fix came after which run: `docs/PROOF_RUNS.md`.
+**It is proven on practice sites, not on client sites.** Each round found platform bugs. Those of round 1 were fixed
+generally, with tests, before round 2; those found in round 2 are listed below as open.
 
-**It is proven on five sites, not on client sites.** Each run found platform bugs, which were fixed generally (with a
-fixture check) before the next run. So the numbers below describe the platform as it was during the proof. The fixes
-since then are tested on fixtures, not yet on a live site.
+## Final proof (October 2026, ten new sites)
 
-## Measured results
+| Measure | Round 1 (5 sites) | Round 2 (5 other sites) |
+|---|---|---|
+| Confirmed defects (distinct causes), all checked by hand | 44 | 54 |
+| **False confirmed defects** | **0** | **0** |
+| Passes, all checked by hand | 312 | 336 |
+| **Passes that did not prove what their title says** | 6 (the behaviour was right, the recorded evidence incomplete; 1 wrongly titled) | **1** (plus 1 partly evidenced) |
+| **Sign-in, where a login was recorded** | worked on 2 of 3 | worked on 2 of 3 |
+| Runs with tests behind the login | 1 | 0 |
+| Results left for a person to decide | 2 | 3 |
+| Anything created on a live site | nothing | nothing |
+| AI cost per run (gpt-4o-mini) | $0.001–0.007 | $0.001–0.004 |
+
+**Is it ready to deliver without a person checking? No.** What is still missing:
+- **Sign-in failed on 2 of 6 sites** with a recorded login. One cause (logins picked from styled dropdowns) is fixed.
+  The other (a very slow site) is not. When sign-in fails the report says "Run not valid" and "Signed-in areas not
+  tested"; it never scores signed-in tests that ran signed out.
+- **Little was tested behind the login:** on 3 of the 4 sites where sign-in worked, the platform found no page that
+  needs the login, and said so in the report.
+- **One pass in round 2 proved nothing:** the validation-message check accepted an information box that was already
+  on the page. Not fixed.
+- **The contrast verifier cannot read `oklch()` colours.** On a site that uses them it confirms contrast findings
+  without really measuring. Not fixed. (The one such finding in the proof was real.)
+- **A few results still need a person** ("needs review"), and single-page apps are mapped thinly (1–2 pages on two
+  of the sites).
+
+What the proof does support: **in 98 confirmed causes on ten unseen sites, none was false.** Findings a second check
+could not reproduce (53 in all) were listed apart as "Possible issues, not verified" and never scored.
+
+## Earlier proof (six runs on five sites, before independent verification)
+
+The numbers in the next two sections are from the earlier client-delivery proof (saucedemo, Toolshop twice, Rahul
+Shetty, QA Practice, XYZ Bank). They describe the platform before the verification and evidence rules existed.
+
+### Measured results (earlier proof)
 
 | Measure | Result |
 |---|---|
@@ -27,7 +56,7 @@ since then are tested on fixtures, not yet on a live site.
 | Runs scored that should not have been | none |
 | AI cost (gpt-4o-mini for every stage) | **$0.004–0.019 per run**, $0.055 for all six |
 
-## Signed-in testing
+### Signed-in testing (earlier proof)
 
 Record login: a person signs in once in a browser shown in the dashboard. The session is checked before and during each
 run and, when it has expired, renewed by repeating the recorded steps. No AI is involved.
@@ -62,11 +91,14 @@ report says "Signed-in area: not tested" or "Run not valid". It never reports pu
 
 ## How it avoids wrong results
 
-- **A confirmed defect must be reproduced a second way,** in a fresh browser: the file fetched directly, the check
-  measured again on a plain load, or the whole test repeated. If the two disagree, or a test can't safely be repeated
-  on a live site, the result is "not checked", never a defect.
-- **A pass must have observed what its title claims.** A check that can't judge (fewer than 3 items to sort, say) is
-  "not checked", never a pass.
+- **A confirmed defect must be reproduced a second way,** in a fresh browser, by a different method: the file
+  fetched directly, the element read directly, a real sideways scroll, a plain request for the headers. Only
+  reproduced findings are "confirmed". Everything else (not reproduced, could not be repeated safely on a live site,
+  or no second method exists, as for load times) is a **"Possible issue, not verified"**: listed in its own section
+  and never part of the score or the verdict.
+- **A pass must have recorded evidence of what its title claims** (the value read, the status answered, "is not
+  shown"). A check that can't judge (fewer than 3 items to sort, say), or a pass with only "the page loaded" on
+  record, is "not checked", never a pass.
 - **A run with no valid session is "Run not valid"** and gets no score.
 - **Explored tests are kept only if they pass twice** in fresh browsers. An error message seen while exploring is
   never written down as expected; it's listed for a person to review.
@@ -85,7 +117,7 @@ report says "Signed-in area: not tested" or "Run not valid". It never reports pu
   creation allowed; purchases need explicit permission and test payment details.
 - **Bot protection, robots.txt bans, one-time codes and CAPTCHAs** are respected, never worked around. The report
   says what was not tested.
-- **Signed-in testing worked on 2 of 4 proof sites** (see above).
-- **Accuracy on client sites is not measured.** 10% false confirmed defects is the measured rate on five practice
-  sites with the platform as it was then. Each false defect's cause has been fixed since, but newer sites have found
-  new causes every time.
+- **Signed-in testing is not dependable yet:** in the final proof the sign-in worked on 4 of 6 sites, and tests behind
+  the login ran on 1 (see the top of this page).
+- **Accuracy on client sites is not measured.** 0 false confirmed defects in 98 is the measured result on ten practice
+  sites. Every proof round so far has still found new platform bugs of other kinds.

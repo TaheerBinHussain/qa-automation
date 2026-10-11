@@ -32,12 +32,16 @@ during every run, and signs in again by repeating the recorded steps when it exp
   exempted from it. The platform never works around these;
 - someone who can do the one-time **Record login** in the dashboard (about two minutes).
 
-**Known limits:**
-- **Sites that keep the sign-in only in the open page** (it's lost when a page is opened directly) are supported: each
-  signed-in test signs in inside its own page. Proven on fixtures only, not on a live site.
-- **Pages that look the same signed in and out** are only recognised as signed-in when they offer to sign out or show
-  clearly different content. Otherwise their tests may run signed out. Proof site 5 found this, and it's fixed
-  generally since, but not proven on a live site.
+**Known limits (from the final proof, October 2026: sign-in worked on 4 of 6 sites with a recorded login):**
+- **Slow sites:** on a site that took over 30 seconds to answer, the sign-in was given up and the run was marked
+  "Run not valid". Not fixed yet. A test site that answers within a few seconds avoids it.
+- **Logins picked from styled dropdowns** are recorded and repeated since the final proof (checked on the one site
+  that needed it).
+- **Sites that keep the sign-in only in the open page** are supported: each signed-in test signs in inside its own
+  page. Checked on two earlier proof sites, outside a scored run.
+- **The platform must find a page that needs the login.** If every page it reaches looks the same signed in and out,
+  or the signed-in view appears at the same address as the login, the report says "Signed-in areas not tested". Tell
+  us the addresses of the signed-in pages that matter, so they can be given as start pages.
 
 ## 3. Written requirements for business rules
 

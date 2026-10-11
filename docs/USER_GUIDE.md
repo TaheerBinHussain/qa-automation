@@ -104,6 +104,12 @@ What happens next:
 - Some sites keep the sign-in only in the open page (it's gone when a page is opened directly). The platform notices
   this: discovery and each signed-in test then sign in inside their own page.
 - **Test login** on the credential runs the same check at any time.
+- **Styled dropdowns** (a name or password picked from a custom list, not the browser's own): click the list and the
+  entry as usual, or click the list, type the entry and press Enter. Both are recorded and repeated.
+- **Known limit:** on a very slow site (over 30 seconds per page) signing in can be given up, and the run is then
+  "Run not valid". The report says "Signed-in areas not tested" and why.
+- The report always states whether signed-in areas were tested. "Signing in worked, but no page that needs the login
+  was found" means the session was fine but nothing behind the login was reached.
 
 Other login types (**Add credential**) remain for special cases: HTTP Basic, an API token header, session cookies, a
 saved Playwright session, or a login form filled in by the platform (it finds the fields itself, a fallback only).
@@ -180,6 +186,9 @@ What the run page and report separate:
   reason. Tests for signed-in pages that ended signed out are not scored.
 
 ## 9. Decide "needs review" results
+
+The run page and the report use the same groups: **Confirmed application defects** (reproduced by a second, different
+check), **Possible issues, not verified** (never scored), **Not checked**, **Needs review**.
 
 When the run finishes, the run page shows **Needs review — your decision** if the platform could not tell whether the
 site or the test is wrong.
