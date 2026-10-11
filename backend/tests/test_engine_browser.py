@@ -171,3 +171,51 @@ def test_all_checks_run_and_failed_checks_are_reported(demo_url):
     assert (r["checks_total"], r["checks_passed"], r["checks_failed"], r["checks_not_run"]) == (4, 2, 2, 0)
     assert [c["step_index"] for c in r["check_failures"]] == [3, 4]
     assert "+1 more failed check" in r["error_message"]
+
+
+def test_a_pass_records_what_each_check_saw(demo_url):
+    """Final round 1: passes whose evidence said only "found <element>", or nothing at all for "is hidden" and
+    "answers 404". Each check now records what it read: the value, the state, the status, "not shown"."""
+    L = lambda strategy, value: {"strategy": strategy, "value": value}  # noqa: E731
+    form = [{"action": "goto", "value": "/contact"},
+            {"action": "select_option", "locator": L("css", "#topic"), "value": "general"},
+            {"action": "assert_value", "locator": L("css", "#topic"), "value": "general"},
+            {"action": "check", "locator": L("css", "#subscribe")},
+            {"action": "assert_checked", "locator": L("css", "#subscribe")},
+            {"action": "assert_hidden", "locator": L("css", "#no-such-panel")},
+            {"action": "assert_http_ok"}]
+    missing = [{"action": "goto", "value": "/qa-nonexistent-page-404", "expect_status": 404},
+               {"action": "assert_not_text", "value": "/traceback|stack trace/"}]
+    required = [{"action": "goto", "value": "/login"},
+                {"action": "click", "locator": L("css", "button[type=submit], input[type=submit]")},
+                {"action": "assert_validation_message", "locator": L("css", "#email")}]
+    out = _run(demo_url, [T("TC-1", form), T("TC-2", missing), T("TC-3", required)], step_timeout_ms=3000)
+    seen = {k: {e["check"]: e["observed"] for e in (r["environment"].get("evidence") or [])} for k, r in out.items()}
+    assert [r["status"] for r in out.values()] == ["PASSED"] * 3, [(r["status"], r["error_message"]) for r in out.values()]
+    assert "value 'general'" in seen["TC-1"]["assert_value"] and seen["TC-1"]["assert_checked"].endswith("checked")
+    assert "not" in seen["TC-1"]["assert_hidden"]  # "... is not shown" / "is not on the page"
+    assert seen["TC-2"]["goto"].startswith("HTTP 404")
+    assert "validation message: '" in seen["TC-3"]["assert_validation_message"]
+
+
+def test_the_security_audit_runs_on_a_form_with_a_field_named_action():
+    """Final round 1 (practice-automation, a WordPress contact form): a field named "action" hides the form's own
+    action, the audit crashed, and the site's missing security headers were never reported."""
+    from fastapi import FastAPI
+    from fastapi.responses import HTMLResponse
+
+    from tests.sites.harness import serve
+
+    app = FastAPI(docs_url=None, redoc_url=None)
+
+    @app.get("/", response_class=HTMLResponse)
+    def home():
+        return """<html lang="en"><head><title>Form</title></head><body><h1>Contact</h1>
+          <form action="/send" method="post"><input type="hidden" name="action" value="grunion-contact-form">
+          <label>Name <input name="n"></label><button>Send</button></form></body></html>"""
+
+    with serve(app) as base:
+        r = _run(base, [T("TC-1", [{"action": "goto", "value": "/"}, {"action": "audit_security"}], category="security")],
+                 step_timeout_ms=5000)["TC-1"]
+    assert "could not run" not in r["error_message"], r["error_message"]
+    assert r["status"] == "FAILED" and "X-Content-Type-Options" in r["error_message"]  # the finding itself

@@ -1226,3 +1226,31 @@ def test_a_retired_test_the_next_exploration_produces_again_is_switched_back_on(
         assert not [x for x in (back.validation_issues or []) if x.startswith("Retired:")]
         assert old.is_enabled is False and off.is_enabled is False
     assert out["reinstated"] == [back.test_key] and live == ["Banner", "New footer"], (out, live)
+
+
+def test_the_run_page_and_the_report_put_a_verified_defect_in_the_same_bucket(client, app_map):
+    """Final round 1: the run page (outcomes) left the verification out, so every confirmed defect of the report was
+    shown there as a "possible issue"."""
+    from app.db.session import SessionLocal
+    from app.models import TestResult, TestRun
+    from app.services.reports.builder import build_report_data
+
+    h, pid, target, env, dr_id, org_id = _seed_project_with_map(client, app_map)
+    for title in ("Security headers", "SEO metadata"):
+        r = client.post(f"/api/v1/projects/{pid}/tests", headers=h, json={
+            "title": title, "expected_result": "Things work", "steps": [{"action": "goto", "value": "/"}, {"action": "assert_http_ok"}]})
+        assert client.post(f"/api/v1/tests/{r.json()['id']}/approve", headers=h).status_code == 200
+    run_id = client.post(f"/api/v1/projects/{pid}/runs", headers=h, json={}).json()["id"]
+    now = datetime.now(timezone.utc)
+    with SessionLocal() as db:
+        run = db.get(TestRun, run_id)
+        for t, env_ in zip(run.config["tests"], ({"verification": {"independent": "agreed", "method": "a plain request"}},
+                                                 {"verification": {"independent": "disagreed", "method": "read the tag"}})):
+            db.add(TestResult(run_id=run.id, test_case_id=t["test_case_id"], test_case_version_id=t["version_id"],
+                              test_key=t["test_key"], test_version=1, status="FAILED", error_type="Quality",
+                              error_message="Security issues: Missing X-Content-Type-Options: nosniff", started_at=now,
+                              finished_at=now, finalized=True, environment=env_))
+        db.commit()
+        report = {r["test_id"]: r["bucket"] for r in build_report_data(db, db.get(TestRun, run_id))["execution_log"]}
+    page = {o["test_key"]: o["bucket"] for o in client.get(f"/api/v1/runs/{run_id}/outcomes", headers=h).json()}
+    assert page == report and sorted(page.values()) == ["application_defect", "possible_issue"], (page, report)

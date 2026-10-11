@@ -526,3 +526,19 @@ def test_share_links_are_not_broken_and_a_page_that_renders_empty_signed_out_nee
         asyncio.run(protect())
     assert not ok and "#nothere" in msg and "mailto" not in msg and "#print" not in msg, msg
     assert page["requires_auth"] is True, page.get("auth_check")
+
+
+def test_a_missing_page_is_one_cause_whether_opened_or_linked_to():
+    """Final round 1 (bstackdemo): /contact, /privacy and /careers answer 404; the link audit and the navigation tests
+    each reported them, and the report counted six causes."""
+    from app.services.reports.summary import distinct_causes
+
+    base = {"bucket": DEFECT, "priority": "P2", "severity": "Medium", "verification": {"independent": "agreed"}}
+    link = base | {"test_id": "T1", "url": "https://x.test/", "error_message": "1 broken link(s)",
+                   "audit": {"type": "links", "broken": [{"href": "https://x.test/contact", "status": 404},
+                                                         {"href": "https://x.test/other", "status": 500}]}}
+    nav = base | {"test_id": "T2", "url": "https://x.test/contact", "title": "Navigate to /contact",
+                  "error_message": "HTTP error observed: main document returned HTTP 404"}
+    causes = distinct_causes([link, nav])
+    assert sorted(causes) == ["http|document /contact 404", "links|https://x.test/other"]
+    assert causes["http|document /contact 404"]["tests"] == ["T2", "T1"]

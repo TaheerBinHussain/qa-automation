@@ -552,6 +552,8 @@ def cause_findings(rows: list[dict]) -> list[dict]:
     for r in rows:
         audit = r.get("audit") or {}
         for key, label in defect_causes(r):
+            if key in getattr(causes, "same_as", {}):  # a broken link to a page that is itself reported: one finding
+                key, label = causes.same_as[key], causes[key]["label"]
             f = by_key.get(key)
             if f is None:
                 f = by_key[key] = _new_finding(key, label, r, audit, causes[key]["severity"])

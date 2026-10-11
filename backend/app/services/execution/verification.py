@@ -80,6 +80,8 @@ async def observe_step(page, step, meta: dict, telemetry=None) -> str:
     """What a step that just passed observed, read from the page itself. Empty when nothing could be read."""
     a = step.action
     try:
+        if a == "goto" and meta.get("observed"):
+            return str(meta["observed"])  # an expected status was checked
         if a in ("assert_url", "goto", "go_back", "go_forward", "wait_for_url"):
             return page.url
         if a == "assert_title":
@@ -106,6 +108,9 @@ async def observe_step(page, step, meta: dict, telemetry=None) -> str:
         if a == "assert_count":
             return f"{step.value} matching element(s)"
         used = (meta.get("locator") or {}).get("used") or ""
+        seen = str(meta.get("observed") or "")  # what the check itself read: a value, a state, a status, "not shown"
+        if seen:
+            return f"found {used}: {seen}" if used else seen
         if used and (a.startswith("assert_") or a in ("click", "dblclick", "fill", "type", "select_option", "check",
                                                         "uncheck", "press", "hover")):
             return f"found {used}"
@@ -140,8 +145,8 @@ def pass_evidence(title: str, steps: list[dict], step_results: list[dict]) -> tu
         pool += [fl.get("value") for fl in (st.get("fallback_locators") or [])[:3]]
         d = entry.get("details") or {}
         pool += [it.get("name") for it in ((d.get("checks") or {}).get("items") or [])[:40]] + [d.get("message")]
-        if not a.startswith(("assert_", "audit_")):
-            continue
+        if not a.startswith(("assert_", "audit_")) and not (a == "goto" and st.get("expect_status") is not None):
+            continue  # a goto that expects a status is a check too (the not-found test)
         observed = str(entry.get("observed") or "")
         if a == "assert_url" and not observed.lower().startswith(("http://", "https://")):
             continue  # a blank or internal page is not the site (proof run 3: "leads to blank")
@@ -153,6 +158,12 @@ def pass_evidence(title: str, steps: list[dict], step_results: list[dict]) -> tu
                          "target": str(loc.get("value") or "")[:120], "observed": observed[:200]})
     if not evidence:
         return [], "it recorded no evidence of what it checked"
+    own = [st for st in steps if str(st.get("action") or "").startswith(("assert_", "audit_"))
+           and st.get("action") not in _SMOKE]
+    if own and all(e["check"] in _SMOKE for e in evidence):
+        # Its own checks left nothing on record: "the page loaded" is not evidence of what the title says (final
+        # round 1: "panel can be closed" passed with only HTTP 200 and "no script error" on record).
+        return evidence, "its own checks left no record of what they saw (only that the page loaded)"
     text = " | ".join(_norm(p) for p in pool if p)
     for term in _QUOTED.findall(title or ""):
         m = re.match(r"^(.*?)\s*\((/[^)]*)\)$", term)  # 'Page title (/route)': the route is checked below

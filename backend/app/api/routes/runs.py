@@ -346,11 +346,13 @@ def run_outcomes(run_id: str, p: Principal = Depends(get_principal), db: Session
         a, rv = analyses.get(r.id), reviews.get(r.id)
         review = {"decision": rv.decision, "note": rv.note, "by": users.get(rv.decided_by, ""),
                   "at": rv.created_at.isoformat()} if rv else None
-        platform_bucket = outcome_bucket({"status": r.status, "error_type": r.error_type,
+        verification = (r.environment or {}).get("verification")  # the same rule as the report: verified or not
+        platform_bucket = outcome_bucket({"status": r.status, "error_type": r.error_type, "verification": verification,
                                           "ai": {"bucket": (a.details or {}).get("bucket", "")} if a else None})
         out.append({"result_id": r.id, "test_key": r.test_key, "profile": r.profile, "title": titles.get(r.test_case_id, ""),
                     "status": r.status, "platform_bucket": platform_bucket,
                     "bucket": outcome_bucket({"status": r.status, "error_type": r.error_type, "review": review,
+                                              "verification": verification,
                                               "ai": {"bucket": (a.details or {}).get("bucket", "")} if a else None}),
                     "reason": (a.root_cause_hypothesis if a else r.error_message)[:600], "review": review})
     return out

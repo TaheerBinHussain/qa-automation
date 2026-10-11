@@ -221,3 +221,26 @@ def test_a_pass_needs_evidence_of_what_its_title_says():
     assert pass_evidence("Link leads on", *blank)[0] == []
     rule = [{"action": "audit_sort"}], [{"status": "passed", "step_index": 1, "observed": "sorted", "details": {"not_judged": "no list"}}]
     assert pass_evidence("Sorting works", *rule)[0] == []
+
+
+def test_a_pass_with_only_page_loaded_on_record_is_not_checked():
+    """Final round 1 (coffee-cart, "panel can be closed with x"): the test's own check left nothing on record, and the
+    pass stood on HTTP 200 and "no script error". A page load that expects a status is evidence (the not-found test)."""
+    from app.services.execution.verification import pass_evidence
+
+    steps = [{"action": "goto", "value": "/"}, {"action": "click", "locator": {"strategy": "text", "value": "x"}},
+             {"action": "assert_hidden", "locator": {"strategy": "text", "value": "Promotion"}},
+             {"action": "assert_http_ok"}, {"action": "assert_no_console_errors"}]
+    res = [{"status": "passed", "step_index": i + 1, "url": "http://x.test/"} for i in range(5)]
+    res[3]["observed"], res[4]["observed"] = "HTTP 200", "no script error reported by the browser"
+    assert "left no record" in pass_evidence("The panel can be closed", steps, res)[1]
+    res[2]["observed"] = "text 'Promotion' is not shown"
+    ev, gap = pass_evidence("The panel can be closed", steps, res)
+    assert gap == "" and ev[0]["check"] == "assert_hidden"
+    # smoke-only tests (page loads) stay passes on their smoke evidence
+    assert pass_evidence("Page loads", steps[:1] + steps[3:], [res[0]] + res[3:])[1] == ""
+    nf = [{"action": "goto", "value": "/nope", "expect_status": 404}, {"action": "assert_not_text", "value": "traceback"}]
+    nres = [{"status": "passed", "step_index": 1, "url": "http://x.test/nope", "observed": "HTTP 404 for http://x.test/nope"},
+            {"status": "passed", "step_index": 2, "observed": "the page does not show 'traceback'"}]
+    ev, gap = pass_evidence("Unknown URL shows a not-found page", nf, nres)
+    assert gap == "" and ev[0]["check"] == "goto" and ev[0]["observed"].startswith("HTTP 404")

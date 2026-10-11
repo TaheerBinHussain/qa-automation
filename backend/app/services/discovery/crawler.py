@@ -167,7 +167,11 @@ def form_purpose(form: dict, fields: list[dict]) -> str:
     pw = form.get("password_fields", 0)
     if pw >= 2:
         return "registration"
-    if pw == 1:
+    # A sign-in form is small: a name, a password, perhaps a code or "remember me". A long form that happens to have a
+    # password field among drinks, colours and a message is not one (final round 1: practice-automation's form-fields
+    # page got "Login form requires both fields").
+    others = [t for t in types if t not in ("password", "hidden", "checkbox", "submit", "button", "image", "reset")]
+    if pw == 1 and len(others) <= 2 and not any(t in ("textarea", "radio", "file", "range") for t in others):
         # A login form often links to "Create account" (Shopify does): one password field means login.
         return "login" if not re.search(r"\b(confirm|repeat|retype) password\b", text) else "registration"
     if re.search(r"\b(sign ?up|register|create (an )?account)\b", text) and len(fields) >= 2:

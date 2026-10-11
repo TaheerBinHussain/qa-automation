@@ -291,7 +291,7 @@ async def audit_security(page: Page, scope: Scope, mode: str | None) -> AuditRes
         performance.getEntriesByType('resource').map(r => r.name).filter(n => n.startsWith('http:')).slice(0, 10) : []""")
     # Only an https page posting to http is a downgrade; a plain-http site is already covered by the HTTPS rule.
     insecure_forms = await page.evaluate("""() => location.protocol === 'https:' ?
-        Array.from(document.forms).filter(f => f.action && f.action.startsWith('http:')).length : 0""")
+        Array.from(document.forms).filter(f => (f.getAttribute('action') || '').trim().toLowerCase().startsWith('http:')).length : 0""")
     required, advisory = [], []
     if parsed.scheme != "https" and not local:
         required.append("Page is not served over HTTPS")

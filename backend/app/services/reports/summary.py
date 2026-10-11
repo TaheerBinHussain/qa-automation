@@ -230,10 +230,25 @@ _SCRIPT_ERR = re.compile(r"uncaught first-party script error\(s\): (.+)$", re.S)
 _HTTP_ERR = re.compile(r"HTTP error observed: (GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)?\s*(?:https?://[^/\s]+)?(\S+?)\s*->\s*(\S+)")
 
 
+class _Causes(dict):
+    """Causes by key. A cause merged into another (a broken link into the page it points at) is still found by its
+    own key, but is neither counted nor listed twice."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.same_as: dict[str, str] = {}
+
+    def __missing__(self, key: str) -> dict:
+        return self[self.same_as[key]]
+
+    def get(self, key, default=None):  # noqa: ANN001
+        return super().get(self.same_as.get(key, key), default)
+
+
 def distinct_causes(rows: list[dict]) -> dict[str, dict]:
     """cause key -> {label, tests, priority weight (highest), severity (highest)} over all confirmed defects."""
     weights = {"P0": 4, "P1": 3, "P2": 2, "P3": 1}
-    out: dict[str, dict] = {}
+    out: dict[str, dict] = _Causes()
     for r in rows:
         for key, label in defect_causes(r):
             c = out.setdefault(key, {"key": key, "label": label, "tests": [], "weight": 0, "severity": ""})
@@ -243,6 +258,24 @@ def distinct_causes(rows: list[dict]) -> dict[str, dict]:
             sev = r.get("base_severity", r["severity"])
             if _ORDER.index(sev) > (_ORDER.index(c["severity"]) if c["severity"] else -1):
                 c["severity"] = sev
+    # A page that answers an error is one cause, whether a test opened it or the link audit followed a link to it
+    # (final round 1: three missing footer pages were counted as six causes).
+    from urllib.parse import urlparse
+
+    def _path(u: str) -> str:
+        pu = urlparse(u or "")
+        return (pu.path or "/") + ("#" + pu.fragment if pu.fragment.startswith("/") else "")
+
+    pages = {key.split(" ")[1]: key for key in out if key.startswith("http|document ") and len(key.split(" ")) == 3}
+    for key in [k for k in out if k.startswith("links|http")]:
+        doc = pages.get(_path(key[len("links|"):]))
+        if doc and re.search(rf"\(({re.escape(doc.split(' ')[2])})\)", out[key]["label"]):
+            link, page = out.pop(key), out[doc]
+            out.same_as[key] = doc  # a row asking by the link's own key gets the page's cause
+            page["tests"] += [t for t in link["tests"] if t not in page["tests"]]
+            page["weight"] = max(page["weight"], link["weight"])
+            if _ORDER.index(link["severity"] or "Low") > _ORDER.index(page["severity"] or "Low"):
+                page["severity"] = link["severity"]
     for key, c in out.items():
         if key.startswith("http|rendered"):
             c["severity"] = "Low"  # visitors see the page; monitoring, bookmarks and link checkers see an error

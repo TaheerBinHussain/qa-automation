@@ -249,6 +249,8 @@ def _cause_matches(p: Planted, finding: dict) -> bool:
         return False
     prefix = {"a11y": "a11y|", "seo": "seo|", "security": "security|", "link": "links|", "image": "images|",
               "perf": "perf|"}.get(p.kind)
+    if p.kind == "link" and key.startswith("http|document ") and p.match.lower() in key.lower():
+        return True  # the dead page a link points at is reported once, as the page (also when a test opened it)
     if prefix:
         return key.startswith(prefix) and p.match.lower() in key.lower()
     text = (finding.get("headline", "") + " " + finding.get("what_happened", "") + " " + key).lower()

@@ -570,3 +570,106 @@ def test_report_says_plainly_when_signed_in_areas_were_not_tested():
     for m, rows, session, why in cases:
         out = signed_in_summary(m, rows, session)
         assert out["status"] == "not_tested" and out["text"].startswith("Signed-in areas not tested: ") and why in out["text"], out
+
+
+def test_a_login_picked_from_custom_dropdowns_is_recorded_and_replayed():
+    """Final round 1 (bstackdemo): the name and password are picked from styled dropdowns made of plain <div>s. Clicks
+    on them were not recorded at all; and when the entry was typed and confirmed with Enter, the replay filled the
+    field in one go, which offered a different entry first, so the replay never signed in."""
+    from playwright.async_api import async_playwright
+
+    from app.services.execution.browser import launch_browser
+    from app.services.login_recording import Recording, replay_login
+    from app.services.scope import Scope
+
+    app = FastAPI(docs_url=None, redoc_url=None)
+
+    @app.get("/signin", response_class=HTMLResponse)
+    def signin():
+        box = "position:absolute;left:10px;width:200px;height:30px"
+        return f"""<html><body style="margin:0"><div id="app"></div><script>
+          let who = '', pw = '', last = '', hl = '';
+          const draw = () => {{
+            if (localStorage.who && location.hash === '#/account') {{
+              document.getElementById('app').innerHTML = '<h1>Welcome ' + localStorage.who + '</h1><button>Logout</button>'; return; }}
+            document.getElementById('app').innerHTML =
+              '<div id="ctl" style="{box};top:10px;border:1px solid #999">Select Username</div>'
+              + '<div id="menu" style="display:none;position:absolute;left:10px;top:42px;width:200px;background:#eee">'
+              + '<div class="o" style="height:30px">demouser</div><div class="o" style="height:30px">locked_user</div></div>'
+              + '<input id="q" style="{box};top:120px" placeholder="Select Password">'
+              + '<button id="login" style="{box};top:170px">Log in</button>';
+            const menu = document.getElementById('menu'), ctl = document.getElementById('ctl'), q = document.getElementById('q');
+            ctl.onmousedown = () => {{ menu.style.display = 'block'; }};
+            menu.querySelectorAll('.o').forEach((o) => o.onclick = () => {{ who = o.innerText; ctl.innerText = who; menu.style.display = 'none'; }});
+            // A search-as-you-type list: typed key by key the matching entry stays first; pasted in one go, "Create" is.
+            q.oninput = () => {{ hl = (q.value.length - last.length > 1 || !'secret99'.startsWith(q.value)) ? 'create' : 'secret99'; last = q.value; }};
+            q.onkeydown = (e) => {{ if (e.key === 'Enter') pw = hl === 'secret99' ? 'secret99' : 'created:' + q.value; }};
+            document.getElementById('login').onclick = () => {{
+              if (who === 'demouser' && pw === 'secret99') {{ localStorage.who = who; location.hash = '#/account'; }} }}; }};
+          window.onhashchange = draw; draw();</script></body></html>"""
+
+    async def main(base):
+        scope = Scope(["127.0.0.1"], allow_private=True)
+        rec = Recording(id="r5", org_id="o", project_id="p", environment_id="e", user_id="u", start_url=base + "/signin",
+                        scope=scope)
+        await rec.start()
+        try:
+            await rec.act({"type": "click", "x": 60, "y": 25})   # opens the styled list
+            await rec.act({"type": "click", "x": 60, "y": 57})   # "demouser"
+            await rec.act({"type": "click", "x": 60, "y": 135})
+            await rec.act({"type": "type", "text": "secret99"})
+            await rec.act({"type": "key", "key": "Enter"})
+            await rec.act({"type": "click", "x": 60, "y": 185})
+            await rec.page.wait_for_function("location.hash === '#/account'")
+            recorded = await rec.finish()
+        finally:
+            await rec.close()
+        steps = [(s["action"], bool(s.get("soft"))) for s in recorded["steps"]]
+        assert steps == [("click", True), ("click", True), ("fill", False), ("press", False), ("click", False)], \
+            [(s["action"], s["selectors"][0]) for s in recorded["steps"]]
+        async with async_playwright() as pw:
+            b = await launch_browser(pw, "chromium")
+            state, problem = await replay_login(b, recorded, scope)
+            assert state and not problem, problem
+            await b.close()
+
+    with serve(app) as base:
+        asyncio.run(main(base))
+
+
+def test_a_value_the_page_throws_away_while_starting_up_is_entered_again():
+    """Final round 1 (bstackdemo): the sign-in page wires its fields a moment after it appears; what the replay had
+    typed before that was thrown away, and the login was sent empty."""
+    from playwright.async_api import async_playwright
+
+    from app.services.execution.browser import launch_browser
+    from app.services.login_recording import replay_login
+    from app.services.scope import Scope
+
+    app = FastAPI(docs_url=None, redoc_url=None)
+
+    @app.get("/signin", response_class=HTMLResponse)
+    def signin():
+        return """<html><body><div id="app"><input id="user"><button id="go">Log in</button></div><script>
+          const draw = () => { if (localStorage.who && location.hash === '#/in')
+              document.getElementById('app').innerHTML = '<h1>Welcome</h1><button>Logout</button>'; };
+          // the app "starts" 900 ms after the page appears and replaces the field with its own, empty one
+          setTimeout(() => { if (location.hash === '#/in') return;
+            document.getElementById('app').innerHTML = '<input id="user"><button id="go">Log in</button>';
+            document.getElementById('go').onclick = () => { if (document.getElementById('user').value === 'jane') {
+              localStorage.who = 'jane'; location.hash = '#/in'; } }; }, 900);
+          window.onhashchange = draw; draw();</script></body></html>"""
+
+    async def main(base):
+        recorded = {"start_url": base + "/signin", "check": {"url": base + "/signin#/in", "login_url": base + "/signin",
+                                                              "logout_seen": True},
+                    "steps": [{"action": "fill", "selectors": ["#user"], "value": "jane", "name": "user"},
+                              {"action": "click", "selectors": ["#go"], "name": "Log in"}]}
+        async with async_playwright() as pw:
+            b = await launch_browser(pw, "chromium")
+            state, problem = await replay_login(b, recorded, Scope(["127.0.0.1"], allow_private=True))
+            assert state and not problem, problem
+            await b.close()
+
+    with serve(app) as base:
+        asyncio.run(main(base))

@@ -287,6 +287,8 @@ async def execute_step(ctx: StepContext, step: TestStep) -> dict:
             raise StepFailure(f"Expected HTTP {step.expect_status} for {url}, got {resp.status}"
                               + (" (a 'not found' page answered as a normal page: soft 404)" if step.expect_status == 404 else ""),
                               kind="assertion", actual=f"HTTP {resp.status}")
+        if step.expect_status is not None and resp is not None:
+            meta["observed"] = f"HTTP {resp.status} for {url}"
         await ctx.telemetry.wait_for_quiet(page, timeout_ms=5000)
         await wait_for_stable(page, 300, 4000)  # content a single-page app renders after load
         found = await handle_overlays(page, ctx.overlays)  # same handling as discovery: consistent page state
@@ -421,6 +423,7 @@ async def execute_step(ctx: StepContext, step: TestStep) -> dict:
                     .map(e => (e.innerText || '').trim() || 'invalid field').join(' | ');
             }""")
             if msg and (not value or _match_text(value, msg)):
+                meta["observed"] = f"validation message: '{str(msg)[:120]}'"
                 return meta
             if time.monotonic() >= deadline:
                 raise StepFailure(f"Expected a validation message{f' containing {value!r}' if value else ''} on the page",
@@ -436,12 +439,15 @@ async def execute_step(ctx: StepContext, step: TestStep) -> dict:
         while True:
             try:
                 if not await target.is_visible():
+                    meta["observed"] = f"{describe_locator(step.locator)} is not shown"
                     return meta
                 box = await target.bounding_box()
                 vw = await page.evaluate("() => innerWidth")
                 if box is None or box["x"] >= vw or box["x"] + box["width"] <= 0:
+                    meta["observed"] = f"{describe_locator(step.locator)} is off screen"
                     return meta
             except Exception:
+                meta["observed"] = f"{describe_locator(step.locator)} is not on the page"
                 return meta
             if time.monotonic() >= deadline:
                 raise StepFailure(f"Expected {describe_locator(step.locator)} to be hidden", kind="assertion", actual="visible")
@@ -547,7 +553,7 @@ async def execute_step(ctx: StepContext, step: TestStep) -> dict:
             else:
                 await expect(el).to_have_attribute(name.strip(), re.compile(re.escape(expected)), timeout=timeout)
         elif a == "assert_validation_message":
-            await _assert_validation(page, el, value, timeout)
+            meta["observed"] = f"validation message: '{(await _assert_validation(page, el, value, timeout))[:120]}'"
         else:  # pragma: no cover - guarded by schema
             raise StepFailure(f"Unsupported action {a}", kind="test")
     except StepFailure:
@@ -569,10 +575,31 @@ async def execute_step(ctx: StepContext, step: TestStep) -> dict:
             raise StepFailure(f"{a} failed: {why}", kind="locator", details={"reason": reason, "log": _call_log(exc)}) from exc
         kind = "timeout" if "Timeout" in msg else "action"
         raise StepFailure(f"{a} failed: {msg}", kind=kind) from exc
+    if a.startswith("assert_") and not meta.get("observed"):
+        meta["observed"] = await _what_was_seen(el, a, value)
     return meta
 
 
-async def _assert_validation(page: Page, el: PWLocator, expected: str | None, timeout: int) -> None:
+async def _what_was_seen(el: PWLocator, a: str, value: str | None) -> str:
+    """What a passed element assertion read from the element itself (the value, the state, the attribute), so the
+    evidence of a pass says what was there and not only that the element was found (final round 1)."""
+    try:
+        if a == "assert_value":
+            return f"value '{(await el.input_value(timeout=1000))[:120]}'"
+        if a in ("assert_checked", "assert_unchecked"):
+            return "checked" if await el.is_checked(timeout=1000) else "not checked"
+        if a in ("assert_enabled", "assert_disabled"):
+            return "enabled" if await el.is_enabled(timeout=1000) else "disabled"
+        if a == "assert_attribute":
+            name = (value or "").partition("=")[0].strip()
+            return f"{name}='{str(await el.get_attribute(name, timeout=1000) or '')[:120]}'"
+    except Exception:
+        return ""
+    return ""
+
+
+async def _assert_validation(page: Page, el: PWLocator, expected: str | None, timeout: int) -> str:
+    """Waits for the field's validation message; returns the message that was shown."""
     deadline = time.monotonic() + timeout / 1000
     while True:
         msg = await el.evaluate(
@@ -585,7 +612,7 @@ async def _assert_validation(page: Page, el: PWLocator, expected: str | None, ti
                     texts.append(await alerts.nth(i).inner_text())
             msg = " | ".join(t for t in texts if t.strip())
         if msg and (not expected or _match_text(expected, msg)):
-            return
+            return str(msg)
         if time.monotonic() >= deadline:
             raise StepFailure(f"Expected a validation message{f' containing {expected!r}' if expected else ''}",
                               kind="assertion", actual=msg or "(no validation message shown)")

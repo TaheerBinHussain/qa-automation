@@ -92,7 +92,16 @@ RECORD_JS = r"""
   }, true);
   document.addEventListener('click', (ev) => {
     const el = ev.target && ev.target.closest && ev.target.closest('a,button,input[type=submit],input[type=button],input[type=image],[role=button],[role=link],[role=option],[role=menuitem],label,li,[onclick]');
-    if (!el) return;
+    if (!el) {
+      // A custom control (a styled dropdown and its options are plain <div>s): recorded as a "soft" click on what was
+      // clicked, found again by its id or its own short text. A soft click that cannot be repeated is skipped.
+      const t = ev.target;
+      if (!t || !t.tagName || /^(HTML|BODY|INPUT|TEXTAREA|SELECT|OPTION)$/.test(t.tagName)) return;
+      const d = describe(t), own = (t.innerText || '').trim().replace(/\s+/g, ' ');
+      if (own && own.length <= 60 && t.children.length <= 2) d.selectors.splice(Math.max(d.selectors.length - 1, 0), 0, `text=${own}`);
+      send({action: 'click', soft: true, ...d});
+      return;
+    }
     if (el.tagName === 'INPUT' && !/^(submit|button|image)$/i.test(el.type)) return;
     send({action: 'click', ...describe(el)});
   }, true);
@@ -120,7 +129,11 @@ def _final_attempt(raw: list[dict]) -> list[dict]:
     last_input = {}
     for i, st in enumerate(block):
         if st.get("action") in ("fill", "select", "check", "uncheck"):
-            last_input[(st.get("selectors") or [""])[0]] = i
+            key = (st.get("selectors") or [""])[0]
+            prev = block[last_input[key]] if key in last_input else None
+            if prev is not None and prev.get("action") == st.get("action") and prev.get("value") == st.get("value"):
+                continue  # the same value reported again (on Enter, on leaving the field): it stays where it was typed
+            last_input[key] = i
     pos = anchor - start
     out = []
     for i, st in enumerate(block):
@@ -151,7 +164,7 @@ def clean_steps(raw: list[dict]) -> list[dict]:
         sels = [x for x in (st.get("selectors") or []) if not any(v in x for v in typed)][:8]  # nothing typed in a selector
         out.append({"action": st["action"], "selectors": sels, "value": st.get("value", ""),
                     "name": st.get("name", "")[:60], "tag": st.get("tag", ""), "type": st.get("type", ""),
-                    "secret": _secret_step(st), "url": st.get("url", "")})
+                    "secret": _secret_step(st), "url": st.get("url", "")} | ({"soft": True} if st.get("soft") else {}))
     return out
 
 
@@ -231,12 +244,14 @@ async def sign_in_on_page(page, recorded: dict) -> tuple[bool, str]:
     Used on its own for sites that keep the sign-in only in the open page: each test signs in in its own page.
     A page that did not load fully the first time (a control of the login is missing) is tried once more."""
     ok, reason = False, ""
-    for _ in range(2):
+    for attempt in range(2):
         try:
-            ok, reason = await _sign_in_once(page, recorded)
+            # The second try gives the page time to finish starting up before anything is typed or clicked: a click
+            # that came before the page had wired its button does nothing (final round 1).
+            ok, reason = await _sign_in_once(page, recorded, settle_ms=2500 if attempt else 0)
         except Exception as exc:
             ok, reason = False, f"replaying the recorded login failed: {str(exc).splitlines()[0][:120]}"
-        if ok or not ("could not be found" in reason or "net::" in reason or "Timeout" in reason):
+        if ok:
             break
         try:
             await page.wait_for_timeout(1000)
@@ -246,17 +261,64 @@ async def sign_in_on_page(page, recorded: dict) -> tuple[bool, str]:
     return ok, reason
 
 
-async def _sign_in_once(page, recorded: dict) -> tuple[bool, str]:
+async def _enter(page, el, value: str, *, typed: bool) -> None:
+    """Put the value in the field and make sure it stayed: a page that is still starting up (a single-page app wiring
+    its fields) throws away what was entered too early, so it is entered again (final round 1: bstackdemo)."""
+    for attempt in range(4):
+        if typed:
+            await el.fill("")
+            await el.press_sequentially(value, delay=25)
+            await page.wait_for_timeout(300)
+        else:
+            await el.fill(value)
+        try:
+            if not value or await el.input_value(timeout=1000) == value:
+                return
+        except Exception:
+            return  # not a field whose value can be read back
+        await page.wait_for_timeout(700)
+
+
+async def _sign_in_once(page, recorded: dict, settle_ms: int = 0) -> tuple[bool, str]:
     check = recorded.get("check") or {}
     await page.goto(recorded["start_url"], wait_until="domcontentloaded", timeout=30000)
     await wait_for_stable(page, 400, 5000)
-    for i, st in enumerate(recorded.get("steps", []), start=1):
-        el = await _locate(page, st.get("selectors") or [], 10000)
+    if settle_ms:
+        await page.wait_for_timeout(settle_ms)
+    steps = recorded.get("steps", [])
+    entered: list[tuple[list, str, bool]] = []  # plain fills so far: checked again before anything is clicked
+
+    async def still_there() -> None:
+        for sels, val, typed in entered:
+            f = await _locate(page, sels, 1500)
+            try:
+                if f is not None and val and await f.input_value(timeout=1000) != val:
+                    await _enter(page, f, val, typed=typed)  # the page wiped it while starting up
+            except Exception:
+                pass
+
+    for i, st in enumerate(steps, start=1):
+        if st["action"] in ("click", "press"):
+            await still_there()
+        el = await _locate(page, st.get("selectors") or [], 4000 if st.get("soft") else 10000)
         if el is None:
+            if st.get("soft"):
+                continue  # a click on a custom control that is not there this time (a menu that is already open)
             return False, f"step {i} ({st['action']} '{st.get('name') or 'element'}') could not be found on the page"
         try:
-            if st["action"] == "fill":
-                await el.fill(st.get("value", ""))
+            nxt = steps[i] if i < len(steps) else {}
+            if st["action"] == "fill" and nxt.get("action") == "press" and \
+                    (nxt.get("selectors") or [""])[0] == (st.get("selectors") or [""])[0]:
+                # Typed and confirmed with a key (a search-as-you-type list): typed key by key as the person did.
+                # Filling it in one go offers a different entry first (final round 1: bstackdemo's name list).
+                await _enter(page, el, st.get("value", ""), typed=True)
+                entered = [e for e in entered if e[0] != st.get("selectors")] + [(st.get("selectors") or [], st.get("value", ""), True)]
+            elif st["action"] == "fill":
+                await _enter(page, el, st.get("value", ""), typed=False)
+                entered = [e for e in entered if e[0] != st.get("selectors")] + [(st.get("selectors") or [], st.get("value", ""), False)]
+            elif st["action"] == "press":
+                await el.press(st.get("value") or "Enter")
+                entered = [e for e in entered if e[0] != st.get("selectors")]  # a pick confirmed with a key clears its field
             elif st["action"] == "select":
                 await el.select_option(value=st.get("value", ""))
             elif st["action"] in ("check", "uncheck"):
@@ -264,8 +326,10 @@ async def _sign_in_once(page, recorded: dict) -> tuple[bool, str]:
             elif st["action"] == "press":
                 await el.press(st.get("value") or "Enter")
             else:
-                await el.click()
+                await el.click(timeout=5000 if st.get("soft") else 30000)
         except Exception as exc:
+            if st.get("soft"):
+                continue
             return False, f"step {i} ({st['action']} '{st.get('name') or 'element'}') failed: {str(exc).splitlines()[0][:100]}"
         try:
             await page.wait_for_load_state("domcontentloaded", timeout=15000)

@@ -131,3 +131,19 @@ def test_global_form_is_tested_where_its_fields_are_visible():
     # Acceptance run 2026-10-03: the header search sits in a closed drawer everywhere except /search.
     g = mark_global_forms([page("P-001", "/", []), page("P-002", "/cart", []), page("P-003", "/search", ["E-9"])])[0]
     assert g["first_page"] == "P-003" and g["first_route"] == "/search"
+
+
+def test_a_long_form_with_a_password_field_is_not_a_login_form():
+    """Final round 1 (practice-automation /form-fields/): a feedback form with name, password, drinks, colours, email
+    and a message was called the login form, and "Login form requires both fields" passed on it."""
+    f = lambda t, n: {"input_type": t, "field_name": n, "tag": "textarea" if t == "textarea" else "input"}  # noqa: E731
+    long_form = [f("text", "name"), f("password", "password"), f("checkbox", "drink"), f("radio", "colour"),
+                 f("email", "email"), f("textarea", "message")]
+    assert form_purpose(_form("/form-fields/", "", "Submit", password_fields=1), long_form) != "login"
+    assert form_purpose(_form("/x", "", "Send", password_fields=1), [f("text", "a"), f("text", "b"), f("text", "c"),
+                                                                     f("password", "p")]) != "login"
+    # A real one: name, password, a remember-me box; also with a one-time code.
+    assert form_purpose(_form("/login", "", "Sign in", password_fields=1),
+                        [f("text", "username"), f("password", "password"), f("checkbox", "remember")]) == "login"
+    assert form_purpose(_form("/login", "", "Sign in", password_fields=1),
+                        [f("email", "email"), f("password", "password"), f("text", "code")]) == "login"
