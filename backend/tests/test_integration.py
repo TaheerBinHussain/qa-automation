@@ -1175,3 +1175,54 @@ def test_a_retired_explored_test_is_replaced_by_the_new_one_for_the_same_scenari
             TestCase.project_id == pid, TestCase.origin == "ai_explored", TestCase.is_enabled.is_(True)))]
         assert db.get(TestCase, old_id).is_enabled is False
     assert len(out["created"]) == 1 and live == [("New text", "approved")], (out["duplicates"], live)
+
+
+def test_a_retired_test_the_next_exploration_produces_again_is_switched_back_on(client, app_map):
+    """Found when regenerating Toolshop a second time: tests retired by an exploration that had stopped early stayed
+    off, and the same tests produced by the next exploration were dropped as their duplicates, leaving none."""
+    from app.db.session import SessionLocal
+    from app.models import TestCase
+    from app.models.enums import JobType
+    from app.services import jobs
+    from app.services.generation.validator import validate_test
+    from app.services.scope import Scope
+    from app.services.storage import get_storage
+    from app.services.test_cases import create_test_case
+    from app.workers.handlers import handle_validation
+
+    h, pid, target, env, dr_id, org_id = _seed_project_with_map(client, app_map)
+    spec = lambda title, text: {"title": title, "category": "functional", "expected_result": text,  # noqa: E731
+                                "steps": [{"action": "goto", "value": "/"}, {"action": "assert_text", "value": text}]}
+    again, changed, new = spec("Explored: banner", "Banner"), spec("Explored: footer", "Old footer"), spec("Explored: footer", "New footer")
+
+    def validate(db, n, candidates):
+        payload = {"discovery_run_id": dr_id, "candidates": [{"spec": c, "origin": "ai_explored", "generation_id": None}
+                                                             for c in candidates]}
+        obj = get_storage().put(f"projects/{pid}/generation/back{n}/candidates.json", json.dumps(payload).encode(), "application/json")
+        job = jobs.create_job(db, JobType.TEST_VALIDATION, org_id=org_id, project_id=pid, input={"candidates_key": obj.key})
+        db.commit()
+        out = handle_validation(db, job)
+        db.commit()
+        return out
+
+    with SessionLocal() as db:
+        ids = {}
+        for name, sp in (("again", again), ("changed", changed), ("off", spec("Explored: switched off by a person", "Off"))):
+            s0, rep = validate_test(dict(sp), app_map, Scope(["localhost"], allow_private=True), "http://localhost:8088")
+            tc = create_test_case(db, pid, s0, origin="ai_explored", report=rep)
+            tc.status = "approved"
+            ids[name] = tc.id
+        db.get(TestCase, ids["off"]).is_enabled = False
+        db.commit()
+        # An exploration that produced something else retires all of them...
+        validate(db, 1, [spec("Explored: something else", "Else")])
+        assert db.get(TestCase, ids["again"]).is_enabled is False and db.get(TestCase, ids["changed"]).is_enabled is False
+        # ...and the next one produces the first again, and the second with a new expectation.
+        out = validate(db, 2, [again, new])
+        back, old, off = (db.get(TestCase, ids[k]) for k in ("again", "changed", "off"))
+        live = sorted(t.expected_result for t in db.scalars(select(TestCase).where(
+            TestCase.project_id == pid, TestCase.origin == "ai_explored", TestCase.is_enabled.is_(True))))
+        assert back.is_enabled is True and "outdated" not in (back.tags or [])
+        assert not [x for x in (back.validation_issues or []) if x.startswith("Retired:")]
+        assert old.is_enabled is False and off.is_enabled is False
+    assert out["reinstated"] == [back.test_key] and live == ["Banner", "New footer"], (out, live)

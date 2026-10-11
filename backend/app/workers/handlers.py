@@ -464,6 +464,28 @@ def retire_outdated_explored_tests(db: Session, project_id: str, explored_candid
     return out
 
 
+def reinstate_retired_tests(db: Session, project_id: str, candidates: list) -> tuple[list[str], list[str]]:
+    """Tests retired by an earlier generation. One this generation produces again (same steps) is switched back on,
+    with its retirement note removed; the others stay retired and must not block or crowd out what this generation
+    produced (Toolshop: retired explored tests left the project with none, the new ones dropped as their duplicates).
+    Returns (reinstated keys, keys still retired)."""
+    hashes = {v[2].dedupe_hash for v in candidates} - {""}
+    back, still = [], []
+    for t in db.scalars(select(TestCase).where(TestCase.project_id == project_id, TestCase.deleted_at.is_(None),
+                                               TestCase.is_enabled.is_(False),
+                                               TestCase.origin.in_(["heuristic", "ai_explored"]))):
+        if "outdated" not in (t.tags or []):
+            continue  # switched off by a person
+        if t.dedupe_hash and t.dedupe_hash in hashes:
+            t.is_enabled = True
+            t.tags = [x for x in (t.tags or []) if x != "outdated"]
+            t.validation_issues = [x for x in (t.validation_issues or []) if not str(x).startswith("Retired:")]
+            back.append(t.test_key)
+        else:
+            still.append(t.test_key)
+    return back, still
+
+
 def handle_validation(db: Session, job: Job) -> dict:
     if job.output.get("created"):
         return job.output  # idempotent re-delivery
@@ -495,13 +517,16 @@ def handle_validation(db: Session, job: Job) -> dict:
     existing = list(db.scalars(select(TestCase).where(TestCase.project_id == project.id, TestCase.deleted_at.is_(None))))
     ex_scenarios = {scenario_key({"category": t.category}, t.steps or [], indexes): t.test_key for t in existing}
     # A retired test is replaced by what this generation produced, not counted as "already there".
-    gone = set(retired)
+    reinstated, still_retired = reinstate_retired_tests(db, project.id, validated)
+    gone = (set(retired) | set(still_retired)) - set(reinstated)
     ex_hash, ex_titles, ex_scenarios = ({k: v for k, v in d.items() if v not in gone} for d in (ex_hash, ex_titles, ex_scenarios))
     dups = dedupe([(v[0], v[2]) for v in validated], ex_hash, ex_titles, ex_scenarios)
     # Keep the suite proportionate: at most N test cases per test condition (existing ones included).
     limit = int(project.settings.get("max_tests_per_condition", 8))
     ex_counts: dict[str, int] = {}
     for t in existing:
+        if t.test_key in gone:
+            continue  # retired tests take no place in the suite
         ex_counts[t.test_condition] = ex_counts.get(t.test_condition, 0) + 1
     ordered = sorted((v for v in validated if v[0] not in dups),
                      key=lambda v: (PRIORITY_ORDER.get(v[2].priority, 2), -v[2].confidence))
@@ -552,7 +577,7 @@ def handle_validation(db: Session, job: Job) -> dict:
         audit(db, action="tests.auto_approved", org_id=project.org_id, project_id=project.id, entity_type="job",
               entity_id=job.id, details={"approved": len(auto_approved), "left_for_review": len(not_approved)})
     out = {"auto_approved": len(auto_approved), "left_for_review": not_approved[:100], "held_for_review": held_for_review,
-           "created": created, "retired_outdated": retired, "duplicates": duplicates, "over_condition_cap": over_cap[:100], "blocking_issues": blocked,
+           "created": created, "retired_outdated": retired, "reinstated": reinstated, "duplicates": duplicates, "over_condition_cap": over_cap[:100], "blocking_issues": blocked,
            "over_ai_test_cap": over_ai_cap[:100], "ai_budget": payload.get("ai_budget"),
            "conflicts": payload.get("conflicts", [])[:50], "rejected": payload.get("rejected", [])[:50],
            "coverage_notes": payload.get("coverage_notes", [])[:20], "assumptions": payload.get("assumptions", [])[:20]}
