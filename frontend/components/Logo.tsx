@@ -1,7 +1,7 @@
 import React from "react";
 
 /** The product name shown in the header, on the sign-in page and in the browser tab. Change it here only. */
-export const PRODUCT_NAME = "QA Automation";
+export const PRODUCT_NAME = "SiteProof";
 
 /** The mark: a page being checked. A tick that ends on the line it has verified. */
 export function LogoMark({ size = 28 }: { size?: number }) {
