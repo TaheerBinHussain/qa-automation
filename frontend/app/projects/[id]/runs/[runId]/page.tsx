@@ -383,9 +383,11 @@ function ResultModal({ resultId, onClose, onRerun }: { resultId: string; onClose
             {o.failed_step && <div><div className="text-xs text-ink-muted">Failed step</div>{o.failed_step}</div>}
             {o.url && <div><div className="text-xs text-ink-muted">URL</div><span className="mono text-xs">{o.url}</span></div>}
             {o.error_message && <div className="md:col-span-2"><div className="text-xs text-ink-muted">Error</div><span className="mono text-xs">{o.error_message}</span></div>}
-            {o.console_errors.length > 0 && <div className="md:col-span-2"><div className="text-xs text-ink-muted">Console</div><ul className="mono text-xs text-critical">{o.console_errors.slice(0, 6).map((c: any, i: number) => <li key={i}>[{c.type}] {c.text}</li>)}</ul></div>}
-            {o.network_failures.length > 0 && <div className="md:col-span-2"><div className="text-xs text-ink-muted">Failed requests</div><ul className="mono text-xs text-critical">{o.network_failures.slice(0, 8).map((n: any, i: number) => <li key={i}>{n.method} {n.url} → {n.status ?? n.error}</li>)}</ul></div>}
-            {o.blocked_requests.length > 0 && <div className="md:col-span-2"><div className="text-xs text-ink-muted">Blocked by scope allowlist</div><ul className="mono text-xs">{o.blocked_requests.slice(0, 5).map((n: any, i: number) => <li key={i}>{n.url}</li>)}</ul></div>}
+            {(o.console_errors.length > 0 || o.network_failures.length > 0 || o.blocked_requests.length > 0) && <div className="md:col-span-2"><Disclosure title="Technical details" count={o.console_errors.length + o.network_failures.length + o.blocked_requests.length} hint="browser messages and requests, for developers"><div className="grid gap-3">
+              {o.console_errors.length > 0 && <div className="md:col-span-2"><div className="text-xs text-ink-muted">Console</div><ul className="mono text-xs text-critical">{o.console_errors.slice(0, 6).map((c: any, i: number) => <li key={i}>[{c.type}] {c.text}</li>)}</ul></div>}
+              {o.network_failures.length > 0 && <div className="md:col-span-2"><div className="text-xs text-ink-muted">Failed requests</div><ul className="mono text-xs text-critical">{o.network_failures.slice(0, 8).map((n: any, i: number) => <li key={i}>{n.method} {n.url} → {n.status ?? n.error}</li>)}</ul></div>}
+              {o.blocked_requests.length > 0 && <div className="md:col-span-2"><div className="text-xs text-ink-muted">Blocked by scope allowlist</div><ul className="mono text-xs">{o.blocked_requests.slice(0, 5).map((n: any, i: number) => <li key={i}>{n.url}</li>)}</ul></div>}
+            </div></Disclosure></div>}
             {o.evidence_unavailable_reason && <div className="md:col-span-2 text-xs text-amber-800">Evidence unavailable: {o.evidence_unavailable_reason}</div>}
           </div>
         </section>

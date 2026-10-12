@@ -38,12 +38,12 @@ export default function Runs() {
         </div>
       )}>
         {!runs.data ? <Spinner /> : runs.data.length === 0 ? <Empty title="No runs yet">Approve test cases, then start a run.</Empty> : (
-          <Table head={["Run", "Status", "Trigger", "Total", "Passed", "Failed", "Blocked", "Skipped", "Duration", "Started"]}>
+          <Table head={["Run", "Status", "Started by", "Total", "Passed", "Failed", "Blocked", "Skipped", "Duration", "Started"]}>
             {runs.data.map((r) => (
               <tr key={r.id} className="border-b border-line last:border-0 hover:bg-surface">
                 <td className="px-2 py-1.5"><Link className="mono text-brand" href={`/projects/${project.id}/runs/${r.id}`}>{r.run_key}</Link>{r.parent_run_id && <div className="text-xs text-ink-muted">re-run</div>}</td>
                 <td className="px-2 py-1.5"><StatusBadge status={r.status} />{ACTIVE_RUN.includes(r.status) && <div className="text-xs text-ink-muted">{r.completed}/{r.total}</div>}</td>
-                <td className="px-2 py-1.5">{r.trigger}</td>
+                <td className="px-2 py-1.5">{({ manual: "a person", api: "a script (API)", automatic: "Run everything", schedule: "the schedule", rerun: "a re-run" } as Record<string, string>)[r.trigger] || r.trigger}</td>
                 <td className="px-2 py-1.5 tabular-nums">{r.total}</td>
                 <td className="px-2 py-1.5 tabular-nums">{r.passed}</td>
                 <td className="px-2 py-1.5 tabular-nums">{r.failed}</td>

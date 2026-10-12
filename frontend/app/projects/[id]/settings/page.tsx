@@ -1,11 +1,12 @@
 "use client";
 import { useRouter } from "next/navigation";
-import { useEffect, useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { api } from "@/lib/api";
 import { useApi } from "@/lib/hooks";
+import { usd, useAiCosts } from "@/lib/costs";
 import { useMe } from "@/components/AuthProvider";
 import { useProject } from "@/components/ProjectContext";
-import { Badge, Button, Card, Check, Field, Input, Select, Table, Textarea, useAction, Disclosure, useConfirm } from "@/components/ui";
+import { Badge, Button, Card, Check, Field, Input, Select, Table, Textarea, useAction, Disclosure, useConfirm, cx } from "@/components/ui";
 
 export default function ProjectSettings() {
   const { project, reload } = useProject();
@@ -51,6 +52,7 @@ export default function ProjectSettings() {
   }, [anyDirty]);
   return (
     <div className="space-y-4">
+      <AtAGlance />
       <Card title="General & execution settings" actions={editable && <span className="flex items-center gap-2">{dirty.f && <Badge tone="warn">Unsaved changes</Badge>}<Button variant="primary" disabledReason={!dirty.f ? "nothing in this section has changed" : false} busy={busy === "s"} onClick={() => run("s", async () => {
         const settings: any = {};
         for (const k of ["screenshot_every_step", "trace_on_failure", "video_enabled", "retries", "workers", "step_timeout_ms", "test_timeout_ms", "navigation_timeout_ms", "max_tests_per_generation", "ai_enabled", "ai_budget_usd_per_run", "max_ai_tests_per_run", "report_title", "auto_analyze", "auto_report", "review_before_run", "allow_destructive", "retry_on"]) settings[k] = (f as any)[k] === "" ? null : (f as any)[k];
@@ -92,7 +94,7 @@ export default function ProjectSettings() {
             <Check label="Record video (storage cost)" checked={f.video_enabled} onChange={(v) => setF({ ...f, video_enabled: v })} />
             <Check label="Analyze failures automatically" checked={f.auto_analyze} onChange={(v) => setF({ ...f, auto_analyze: v })} />
             <Check label="Generate report automatically" checked={f.auto_report} onChange={(v) => setF({ ...f, auto_report: v })} />
-            {can("admin") && <Check label="Allow destructive tests in runs" hint="Admins only. Destructive tests remain disabled individually until enabled." checked={f.allow_destructive} onChange={(v) => setF({ ...f, allow_destructive: v })} />}
+            {can("admin") && <RiskCheck risk="tests that delete or change data may run. What they remove cannot be brought back." tone="bad" label="Allow destructive tests in runs" hint="Admins only. Destructive tests remain disabled individually until enabled." checked={f.allow_destructive} onChange={(v) => setF({ ...f, allow_destructive: v })} />}
             </div>
           </div>
         </Disclosure>
@@ -101,21 +103,21 @@ export default function ProjectSettings() {
         await api(`/projects/${project.id}`, { method: "PATCH", body: { settings: { environment_type: env, safe_mode: sm } } });
         saved.current.safe = now.safe; reload();
       }, "Safety settings saved")}>Save</Button></span>}>
-        <p className="mb-3 text-sm text-ink-muted">On a production site, tests that log in, send security probes or create data (subscriptions,
+        <p className="mb-3 text-sm text-ink-muted">On a live site, tests that log in, send security probes or create data (subscriptions,
           messages, accounts) are skipped unless you opt in, and form submissions per run are capped. Loosening these needs an admin.</p>
         <div className="grid gap-3 md:grid-cols-3">
-          <Field label="Environment type"><Select disabled={!editable} value={env} onChange={(e) => setEnv(e.target.value)}>
-            {["production", "staging", "development"].map((x) => <option key={x}>{x}</option>)}</Select></Field>
-          <Field label="Form submissions per run" hint="Production only"><Input type="number" min={0} max={200} value={sm.max_form_submissions}
+          <Field label="What kind of site is this?" hint="Live site keeps safe mode on."><Select disabled={!editable} value={env} onChange={(e) => setEnv(e.target.value)}>
+            {[["production", "Live site (production)"], ["staging", "Practice copy (staging)"], ["development", "Practice copy (development)"]].map(([v, label]) => <option key={v} value={v}>{label}</option>)}</Select></Field>
+          <Field label="Form submissions per run" hint="Live site only"><Input type="number" min={0} max={200} value={sm.max_form_submissions}
             onChange={(e) => setSm({ ...sm, max_form_submissions: e.target.value === "" ? 0 : +e.target.value })} /></Field>
           <Field label="Test email address" hint="Used for every email a test enters, e.g. qa@yourstore.com (made unique with +tags)"><Input value={sm.test_email}
             onChange={(e) => setSm({ ...sm, test_email: e.target.value })} /></Field>
           <div className="space-y-2 md:col-span-3">
-            <Check label="Allow login attempts on production" checked={sm.allow_login_attempts} onChange={(v) => setSm({ ...sm, allow_login_attempts: v })} />
-            <Check label="Allow security probes (e.g. script injection) on production" checked={sm.allow_security_probes} onChange={(v) => setSm({ ...sm, allow_security_probes: v })} />
-            <Check label="Allow tests that create data on production" checked={sm.allow_data_creation} onChange={(v) => setSm({ ...sm, allow_data_creation: v })} />
-            <Check label="Allow form submits with invalid or empty data to reach production" hint="Off: such forms are still tested, but any data they try to send is stopped in the browser, so only the browser's own validation is checked." checked={sm.allow_validation_submits} onChange={(v) => setSm({ ...sm, allow_validation_submits: v })} />
-            <Check label="Allow completing purchases or payments (never on production)" hint="Only for a test or staging environment with test payment details. Ignored when the environment type is production." checked={sm.allow_purchases} onChange={(v) => setSm({ ...sm, allow_purchases: v })} />
+            <RiskCheck risk="tests type passwords into the live login form, including wrong ones. Repeated wrong passwords can lock the account." tone="warn" label="Allow login attempts on the live site" checked={sm.allow_login_attempts} onChange={(v) => setSm({ ...sm, allow_login_attempts: v })} />
+            <RiskCheck risk="tests send harmless script-injection strings to the live site. They can end up stored and visible in its data." tone="warn" label="Allow security probes (e.g. script injection) on the live site" checked={sm.allow_security_probes} onChange={(v) => setSm({ ...sm, allow_security_probes: v })} />
+            <RiskCheck risk="real sign-ups, messages and subscriptions are created on the live site and stay there." tone="bad" label="Allow tests that create data on the live site" checked={sm.allow_data_creation} onChange={(v) => setSm({ ...sm, allow_data_creation: v })} />
+            <RiskCheck risk="forms with wrong or empty data are really sent to the live site. A site that does not validate them stores junk." tone="warn" label="Let forms with invalid or empty data be sent to the live site" hint="Off: such forms are still tested, but any data they try to send is stopped in the browser, so only the browser's own validation is checked." checked={sm.allow_validation_submits} onChange={(v) => setSm({ ...sm, allow_validation_submits: v })} />
+            <RiskCheck risk="orders are placed and payments attempted. Use test payment details only; never switch this on for a real shop." tone="bad" label="Allow completing purchases or payments (never on a live site)" hint="Only for a practice copy with test payment details. Ignored on a live site." checked={sm.allow_purchases} onChange={(v) => setSm({ ...sm, allow_purchases: v })} />
           </div>
         </div>
       </Card>
@@ -195,5 +197,80 @@ export default function ProjectSettings() {
         </Card>
       )}
     </div>
+  );
+}
+
+
+/** A safety switch that shows what it risks as soon as it is on. */
+function RiskCheck({ label, hint, risk, tone, checked, onChange }: { label: string; hint?: string; risk: string; tone: "warn" | "bad"; checked: boolean; onChange: (v: boolean) => void }) {
+  return (
+    <div className={cx("rounded-md", checked && (tone === "bad" ? "border border-red-300 bg-red-50 p-2" : "border border-amber-300 bg-amber-50 p-2"))}>
+      <Check label={label} hint={hint} checked={!!checked} onChange={onChange} />
+      {checked && <p className={cx("ml-6 mt-1 text-xs", tone === "bad" ? "text-red-900" : "text-amber-900")}><b>Risk:</b> {risk}</p>}
+    </div>
+  );
+}
+
+const RISKY: [string, string][] = [["allow_login_attempts", "login attempts"], ["allow_security_probes", "security probes"], ["allow_data_creation", "creating data"],
+  ["allow_validation_submits", "sending invalid forms"], ["allow_purchases", "purchases"]];
+
+/** The settings that matter most, as they are saved now (not as they are being edited below). */
+function AtAGlance() {
+  const { project } = useProject();
+  const st = project.settings || {};
+  const envs = useApi<any[]>(`/projects/${project.id}/environments`);
+  const creds = useApi<any[]>(`/projects/${project.id}/credentials`);
+  const costs = useAiCosts();
+  const live = (st.environment_type ?? "production") === "production";
+  const sm = st.safe_mode || {};
+  // Purchases are never made on a live site, whatever the switch says.
+  const loosened = RISKY.filter(([k]) => sm[k] && !(live && k === "allow_purchases")).map(([, name]) => name).concat(st.allow_destructive ? ["destructive tests"] : []);
+  const budget = st.ai_enabled === false ? 0 : Number(st.ai_budget_usd_per_run ?? 0.25);
+  const c = costs.project(project.id, (project as any).created_at);
+  const cov = st.coverage || {};
+  const browsers: string[] = cov.browsers?.length ? cov.browsers : st.browsers || ["chromium"];
+  const sizes: any[] = cov.viewports?.length ? cov.viewports : st.viewports || [];
+  const BROWSER: Record<string, string> = { chromium: "Chrome / Edge", firefox: "Firefox", webkit: "Safari" };
+  const hasLogin = !!envs.data?.some((e) => e.credential_id);
+  const loginName = creds.data?.find((x) => envs.data?.some((e) => e.credential_id === x.id))?.name;
+  const Item = ({ label, children }: { label: string; children: React.ReactNode }) => (
+    <div className="min-w-0"><dt className="text-[13px] text-ink-muted">{label}</dt><dd className="mt-0.5 text-sm">{children}</dd></div>);
+  return (
+    <Card title="At a glance">
+      <dl className="grid gap-x-6 gap-y-4 sm:grid-cols-2 lg:grid-cols-3">
+        <Item label="Site type and safety">
+          <div className="flex flex-wrap items-center gap-2">
+            <Badge tone={live ? "info" : "warn"}>{live ? "Live site" : st.environment_type === "staging" ? "Practice copy (staging)" : "Practice copy (development)"}</Badge>
+            {live && loosened.length === 0 && <Badge tone="good">✓ Safe mode on</Badge>}
+            {live && loosened.length > 0 && <Badge tone="warn">! Safe mode on, {loosened.length} exception{loosened.length === 1 ? "" : "s"}</Badge>}
+            {!live && <Badge tone="bad">✕ Safe mode off</Badge>}
+          </div>
+          <p className="mt-1 text-xs text-ink-muted">{live && loosened.length === 0 ? "Nothing is bought, sent or created on the site."
+            : live ? `Allowed on the live site: ${loosened.join(", ")}.` : "Tests may send forms and create data, because this is not marked as a live site."}</p>
+        </Item>
+        <Item label="AI budget">
+          <span className="text-base font-semibold tabular-nums">{budget > 0 ? `${usd(budget)} max per run` : "AI is switched off"}</span>
+          <p className="mt-1 text-xs text-ink-muted">{budget > 0 ? "AI work stops when a run reaches this amount." : "Only rule-based tests and analysis are used."}</p>
+        </Item>
+        <Item label="AI cost so far">
+          {!costs.ready ? <span className="text-ink-muted">…</span> : <>
+            <span className="text-base font-semibold tabular-nums">{c.complete ? usd(c.total) : `at least ${usd(c.total)}`}</span> <span className="text-xs text-ink-muted">in {c.calls} AI call{c.calls === 1 ? "" : "s"}</span>
+            <p className="mt-1 text-xs text-ink-muted">Last run: {c.lastRun == null ? "no AI used in a run yet" : `${usd(c.lastRun)} (explaining its failures)`}.
+              {!c.complete && " Older calls are no longer listed, so the total is a minimum."}</p></>}
+        </Item>
+        <Item label="Login for signed-in pages">
+          {hasLogin ? <Badge tone="good">✓ Recorded{loginName ? `: ${loginName}` : ""}</Badge> : <Badge>None recorded</Badge>}
+          <p className="mt-1 text-xs text-ink-muted">{hasLogin ? "Signed-in pages are tested when the login works." : "Only public pages are tested. Record one under Setup & scope."}</p>
+        </Item>
+        <Item label="Browsers and screen sizes">
+          {browsers.map((b) => BROWSER[b] || b).join(", ")}
+          <p className="mt-1 text-xs text-ink-muted">{sizes.length ? sizes.map((v) => `${v.name} ${v.width}×${v.height}`).join(", ") : "desktop 1366×768"}</p>
+        </Item>
+        <Item label="Email used in forms">
+          {sm.test_email ? <span className="mono break-all">{sm.test_email}</span> : <span className="text-ink-muted">Not set</span>}
+          <p className="mt-1 text-xs text-ink-muted">{sm.test_email ? "Typed wherever a test needs an email address." : "Tests that need an email address are skipped on a live site."}</p>
+        </Item>
+      </dl>
+    </Card>
   );
 }

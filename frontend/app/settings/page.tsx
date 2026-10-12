@@ -1,9 +1,11 @@
 "use client";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { api } from "@/lib/api";
 import { fmtDate, useApi } from "@/lib/hooks";
+import { ACTIVITY_FILTERS, describeActivity } from "@/lib/activity";
+import { usd, useAiCosts } from "@/lib/costs";
 import { useMe } from "@/components/AuthProvider";
-import { Badge, Button, Card, Field, Input, Json, Modal, Progress, Select, Spinner, Stat, Table, useAction, useConfirm } from "@/components/ui";
+import { Badge, Button, Card, Field, Folded, Input, Json, Modal, Progress, Select, Spinner, Stat, Table, useAction, cx, useConfirm } from "@/components/ui";
 
 export default function OrgSettings() {
   const { me, can, reload: reloadMe } = useMe();
@@ -15,9 +17,9 @@ export default function OrgSettings() {
       <OrgGeneral onSaved={reloadMe} />
       <MyPassword />
       <Members />
-      {can("admin") && <ApiKeys />}
-      {can("admin") && <Webhooks />}
-      {can("admin") && <Audit />}
+      {can("admin") && <Folded title="API keys" about="For scripts and CI that use the platform without a password." showLabel="Show API keys" hideLabel="Hide API keys"><ApiKeys /></Folded>}
+      {can("admin") && <Folded title="Webhooks" about="Notify another system when runs and reports finish." showLabel="Show webhooks" hideLabel="Hide webhooks"><Webhooks /></Folded>}
+      {can("admin") && <Folded title="Activity log" about="Who did what, and when: sign-ins, members, settings, runs." showLabel="Show activity log" hideLabel="Hide activity log"><Audit /></Folded>}
     </div>
   );
 }
@@ -42,8 +44,10 @@ function MyPassword() {
 
 function Usage() {
   const { data } = useApi<any>("/usage");
+  const costs = useAiCosts();
   if (!data) return <Spinner />;
   const L = data.limits, U = data.usage;
+  const aiOver = L.ai_tokens > 0 && (U.ai_tokens || 0) > L.ai_tokens;
   const bar = (used: number, limit: number) => limit < 0 ? "unlimited" : <>
     <Progress value={(100 * used) / Math.max(1, limit)} label={`${used.toLocaleString()} / ${limit.toLocaleString()}`} />
     {used > limit ? <span className="font-medium text-critical">Over the plan&apos;s limit</span> : used >= 0.8 * limit ? <span className="text-amber-700">Close to the plan&apos;s limit</span> : null}</>;
@@ -54,6 +58,12 @@ function Usage() {
         <Stat label="Discovery runs" value={U.discovery || 0} sub={bar(U.discovery || 0, L.discovery)} />
         <Stat label="AI tokens" value={(U.ai_tokens || 0).toLocaleString()} sub={bar(U.ai_tokens || 0, L.ai_tokens)} />
         <Stat label="Execution minutes" value={U.execution_minutes} sub={bar(U.execution_ms || 0, L.execution_ms)} />
+      </div>
+      <div className={cx("mt-3 rounded-md border px-3 py-2 text-sm", aiOver ? "border-red-200 bg-red-50 text-red-900" : "border-line bg-surface")}>
+        <b>AI this month:</b> {(U.ai_tokens || 0).toLocaleString()} of {L.ai_tokens < 0 ? "unlimited" : L.ai_tokens.toLocaleString()} tokens
+        {L.ai_tokens > 0 && ` (${Math.round((100 * (U.ai_tokens || 0)) / L.ai_tokens)}% of the plan's limit)`}, in {U.ai_calls || 0} AI calls.
+        {costs.ready && costs.since && <> AI cost on record since {fmtDate(costs.since)}: <b>{usd(costs.sinceDate(costs.since > data.period_start ? costs.since : data.period_start))}</b>
+          {costs.since > data.period_start && !costs.everything && <span className="text-ink-muted"> (the cost of earlier calls this month is no longer listed; the token count is complete)</span>}.</>}
       </div>
       <p className="mt-2 text-xs text-ink-muted">Period since {fmtDate(data.period_start)} · {U.tests_executed || 0} tests executed · {U.ai_calls || 0} AI calls · {U.projects} active projects (limit {L.projects < 0 ? "∞" : L.projects}).</p>
     </Card>
@@ -122,7 +132,7 @@ function ApiKeys() {
   const { busy, run } = useAction();
   const ask = useConfirm();
   return (
-    <Card title="API keys">
+    <div>
       <p className="mb-2 text-xs text-ink-muted">Use with the <span className="mono">X-API-Key</span> header for CI/CD and integrations. Full API reference at <span className="mono">/docs</span> on the API server.</p>
       <Table head={["Name", "Prefix", "Role", "Last used", "Expires", "Status", ""]} empty="No API keys.">
         {data?.map((k) => (
@@ -141,7 +151,7 @@ function ApiKeys() {
         <Button hint="Create a key for scripts and CI to use the platform without a password" disabled={!f.name} busy={busy === "c"} onClick={() => run("c", async () => { const r = await api("/api-keys", { body: { ...f, expires_in_days: f.expires_in_days ? +f.expires_in_days : null } }); setKey(r.key); reload(); })}>Create key</Button>
       </div>
       <Modal open={!!key} onClose={() => setKey(null)} title="API key created"><p className="text-sm">Copy it now — it will not be shown again.</p><div className="mono mt-2 break-all rounded bg-surface p-2 text-sm">{key}</div></Modal>
-    </Card>
+    </div>
   );
 }
 
@@ -155,18 +165,14 @@ function Webhooks() {
   const ask = useConfirm();
   const events: string[] = integ.data?.webhooks.events || [];
   return (
-    <Card title="Integrations">
-      <div className="mb-3 flex flex-wrap gap-2 text-xs">
-        <Badge tone="good">✓ Webhooks</Badge><Badge tone="good">✓ REST API</Badge>
-        {["jira", "github", "slack"].map((k) => <Badge key={k}>{k} — planned</Badge>)}
-      </div>
+    <div>
       <Table head={["Name", "URL", "Events", "Last delivery", ""]} empty="No webhooks.">
         {data?.map((w) => (
           <tr key={w.id} className="border-b border-line last:border-0">
             <td className="px-2 py-1.5">{w.name}</td><td className="mono px-2 py-1.5 text-xs">{w.url}</td><td className="px-2 py-1.5 text-xs">{w.events.join(", ") || "all"}</td>
             <td className="px-2 py-1.5 text-xs">{w.last_status || "—"}</td>
             <td className="whitespace-nowrap px-2 py-1.5 text-right">
-              <Button hint="Check now that this login still works" size="sm" variant="ghost" onClick={() => run("t" + w.id, () => api(`/webhooks/${w.id}/test`, { method: "POST" }), "Test delivery queued")}>Test login</Button>
+              <Button hint="Send a test notification to this address now" size="sm" variant="ghost" onClick={() => run("t" + w.id, () => api(`/webhooks/${w.id}/test`, { method: "POST" }), "Test delivery queued")}>Send a test</Button>
               <Button hint="See the notifications sent to this address and whether they arrived" size="sm" variant="ghost" onClick={() => run("d" + w.id, async () => setDeliv(await api(`/webhooks/${w.id}/deliveries`)))}>Deliveries</Button>
               <Button size="sm" variant="ghost" onClick={() => run("a" + w.id, () => api(`/webhooks/${w.id}?is_active=${!w.is_active}`, { method: "PATCH" }).then(reload))}>{w.is_active ? "Pause" : "Resume"}</Button>
               <Button size="sm" variant="ghost" onClick={async () => (await ask({ title: "Delete this webhook?", body: "No more notifications are sent to its address.", confirmLabel: "Delete webhook" })) && run("x" + w.id, () => api(`/webhooks/${w.id}`, { method: "DELETE" }).then(reload))}>Delete</Button>
@@ -182,24 +188,65 @@ function Webhooks() {
       </div>
       <Modal open={!!secret} onClose={() => setSecret(null)} title="Webhook signing secret"><p className="text-sm">Verify the <span className="mono">X-QA-Signature: sha256=…</span> header (HMAC-SHA256 of the raw body) with this secret. Shown once.</p><div className="mono mt-2 break-all rounded bg-surface p-2 text-sm">{secret}</div></Modal>
       <Modal open={!!deliv} onClose={() => setDeliv(null)} title="Recent deliveries" wide><Json value={deliv} maxHeight={500} /></Modal>
-    </Card>
+    </div>
   );
 }
 
 function Audit() {
-  const [action, setAction] = useState("");
-  const { data } = useApi<any[]>(`/audit-logs?limit=200${action ? `&action=${encodeURIComponent(action)}` : ""}`);
+  const { me } = useMe();
+  const PAGE = 20;
+  const [prefix, setPrefix] = useState("");
+  const [rows, setRows] = useState<any[] | null>(null);
+  const [more, setMore] = useState(true);
+  const [open, setOpen] = useState<Record<string, boolean>>({});
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const projects = useApi<any[]>("/projects?include_archived=true");
+  const nameOf = (id?: string | null) => projects.data?.find((p) => p.id === id)?.name;
+  const load = async (offset: number, pre: string) => {
+    setBusy(true); setError(null);
+    try {
+      const got = await api<any[]>(`/audit-logs?limit=${PAGE}&offset=${offset}${pre ? `&action=${encodeURIComponent(pre)}` : ""}`);
+      setRows((cur) => (offset === 0 ? got : [...(cur || []), ...got]));
+      setMore(got.length === PAGE);
+    } catch (e: any) { setError(e.message || "The activity log could not be loaded"); } finally { setBusy(false); }
+  };
+  useEffect(() => { load(0, prefix); }, [prefix]); // eslint-disable-line react-hooks/exhaustive-deps
   return (
-    <Card title="Audit trail" actions={<Input placeholder="Filter action prefix, e.g. run." value={action} onChange={(e) => setAction(e.target.value)} />}>
-      <Table head={["When", "Actor", "Action", "Entity", "Details", "IP"]}>
-        {data?.map((a) => (
-          <tr key={a.id} className="border-b border-line align-top last:border-0">
-            <td className="whitespace-nowrap px-2 py-1 text-xs">{fmtDate(a.created_at)}</td><td className="px-2 py-1 text-xs">{a.actor}</td>
-            <td className="mono px-2 py-1 text-xs">{a.action}</td><td className="mono px-2 py-1 text-xs">{a.entity_type}:{String(a.entity_id).slice(0, 12)}</td>
-            <td className="mono max-w-md truncate px-2 py-1 text-xs" title={JSON.stringify(a.details)}>{JSON.stringify(a.details)}</td><td className="px-2 py-1 text-xs">{a.ip}</td>
-          </tr>
-        ))}
-      </Table>
-    </Card>
+    <div>
+      <div className="mb-3 flex flex-wrap items-center gap-2">
+        <label className="text-sm text-ink-muted" htmlFor="activity-filter">Show</label>
+        <Select id="activity-filter" className="!w-auto" value={prefix} onChange={(e) => setPrefix(e.target.value)}>
+          {ACTIVITY_FILTERS.map(([v, label]) => <option key={v} value={v}>{label}</option>)}
+        </Select>
+      </div>
+      {error && <p className="text-sm text-critical">{error}</p>}
+      {!rows ? <Spinner /> : rows.length === 0 ? <p className="py-4 text-sm text-ink-muted">Nothing recorded for this choice yet.</p> : (
+        <ul className="divide-y divide-line">
+          {rows.map((a) => (
+            <li key={a.id} className="py-2">
+              <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
+                <span className="min-w-0 flex-1 text-sm">{describeActivity(a, me?.user?.id, nameOf(a.project_id))}</span>
+                <span className="whitespace-nowrap text-xs text-ink-muted">{fmtDate(a.created_at)}</span>
+                <button type="button" aria-expanded={!!open[a.id]} className="text-xs text-brand hover:underline" onClick={() => setOpen((o) => ({ ...o, [a.id]: !o[a.id] }))}>{open[a.id] ? "Hide technical details" : "Technical details"}</button>
+              </div>
+              {open[a.id] && (
+                <dl className="mt-2 grid gap-x-4 gap-y-1 rounded-md bg-surface p-3 text-xs sm:grid-cols-[9rem_1fr]">
+                  <dt className="text-ink-muted">Recorded as</dt><dd className="mono break-all">{a.action}</dd>
+                  <dt className="text-ink-muted">Done by</dt><dd className="break-all">{a.actor || "the platform"}{a.actor_api_key_id && " (API key)"}</dd>
+                  {a.entity_type && <><dt className="text-ink-muted">Applies to</dt><dd className="mono break-all">{a.entity_type} {a.entity_id}</dd></>}
+                  {a.project_id && <><dt className="text-ink-muted">Project</dt><dd className="break-all">{nameOf(a.project_id) || "—"} <span className="mono text-ink-muted">{a.project_id}</span></dd></>}
+                  {a.ip && <><dt className="text-ink-muted">Network address</dt><dd className="mono">{a.ip}</dd></>}
+                  {a.correlation_id && <><dt className="text-ink-muted">Request ID</dt><dd className="mono break-all">{a.correlation_id}</dd></>}
+                  {a.details && Object.keys(a.details).length > 0 && <><dt className="text-ink-muted">Data</dt><dd><pre className="mono overflow-auto whitespace-pre-wrap break-all">{JSON.stringify(a.details, null, 2)}</pre></dd></>}
+                </dl>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      {rows && rows.length > 0 && more && <div className="mt-3"><Button busy={busy} onClick={() => load(rows.length, prefix)}>Load more</Button></div>}
+      {rows && rows.length > 0 && !more && <p className="mt-3 text-xs text-ink-muted">That is everything recorded{prefix ? " for this choice" : ""}.</p>}
+    </div>
   );
 }

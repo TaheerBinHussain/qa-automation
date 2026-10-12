@@ -4,6 +4,7 @@ import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { api } from "@/lib/api";
 import { fmtDate, useApi } from "@/lib/hooks";
+import { usd, useAiCosts } from "@/lib/costs";
 import { useMe } from "@/components/AuthProvider";
 import { Badge, Button, Empty, ErrorBox, Field, Input, Modal, Spinner, Textarea } from "@/components/ui";
 
@@ -12,15 +13,18 @@ export default function ProjectsPage() {
   const { data, error, loading, reload } = useApi<any[]>(showArchived ? "/projects?include_archived=true" : "/projects");
   const [open, setOpen] = useState(false);
   const { can } = useMe();
+  const costs = useAiCosts();
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-semibold">Projects</h1>
-          <p className="text-sm text-ink-muted">Each project tests one application — a live website or uploaded website code — across its environments.</p>
+          <p className="text-sm text-ink-muted">Each project tests one website.</p>
         </div>
-        <label className="flex items-center gap-1 text-sm text-ink-muted"><input type="checkbox" checked={showArchived} onChange={(e) => setShowArchived(e.target.checked)} /> Show archived</label>
-        {can("editor") && <Button hint="Set up testing for another website" variant="primary" onClick={() => setOpen(true)}>New project</Button>}
+        <div className="flex flex-wrap items-center gap-4">
+          <label className="flex items-center gap-1.5 text-sm text-ink-muted"><input type="checkbox" checked={showArchived} onChange={(e) => setShowArchived(e.target.checked)} /> Show archived</label>
+          {can("editor") && <Button hint="Set up testing for another website" variant="primary" onClick={() => setOpen(true)}>New project</Button>}
+        </div>
       </div>
       <ErrorBox error={error} />
       {loading && <Spinner />}
@@ -31,10 +35,13 @@ export default function ProjectsPage() {
           <Link key={p.id} href={`/projects/${p.id}`} className="rounded-lg border border-line bg-white p-4 hover:border-brand">
             <div className="flex items-start justify-between gap-2">
               <div className="font-medium">{p.name}</div>
-              <Badge tone={p.mode === "requirements_context" ? "info" : "neutral"}>{p.mode === "requirements_context" ? "Requirements + context" : "Discover & test"}</Badge>
+              {p.mode === "requirements_context" && <Badge tone="info">with requirements</Badge>}
             </div>
             {p.description && <p className="mt-1 line-clamp-2 text-sm text-ink-muted">{p.description}</p>}
-            <div className="mt-3 flex items-center justify-between text-xs text-ink-muted">Created {fmtDate(p.created_at)}
+            {costs.ready && (() => { const c = costs.project(p.id, p.created_at); return (
+              <div className="mt-3 text-xs text-ink-soft">AI cost: <b className="tabular-nums">{c.calls === 0 ? (c.complete ? "$0" : "not listed any more") : `${c.complete ? "" : "at least "}${usd(c.total)}`}</b>
+                {c.lastRun != null && <span className="text-ink-muted"> · last run {usd(c.lastRun)}</span>}</div>); })()}
+            <div className="mt-2 flex items-center justify-between text-xs text-ink-muted">Created {fmtDate(p.created_at)}
               {p.archived && <span className="flex items-center gap-2"><Badge>Archived</Badge>
                 {can("editor") && <button className="text-brand underline" onClick={async (e) => { e.preventDefault();
                   await api(`/projects/${p.id}`, { method: "PATCH", body: { archived: false } }); reload(); }}>Restore</button>}</span>}</div>

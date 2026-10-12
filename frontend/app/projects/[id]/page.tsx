@@ -4,6 +4,7 @@ import { useSearchParams } from "next/navigation";
 import { Suspense } from "react";
 import { useProject } from "@/components/ProjectContext";
 import { fmtDate, useApi } from "@/lib/hooks";
+import { usd, useAiCosts } from "@/lib/costs";
 import { Badge, Callout, Card, Spinner, Stat, StatusBadge } from "@/components/ui";
 
 export default function OverviewPage() {
@@ -14,6 +15,7 @@ function Overview() {
   const { project } = useProject();
   const hosted = useSearchParams().get("hosted");
   const { data } = useApi<any>(`/projects/${project.id}/overview`, { interval: 8000 });
+  const costs = useAiCosts();
   const last = data?.last_run;
   const outcomes = useApi<any[]>(last && !["queued", "running"].includes(last.status) ? `/runs/${last.id}/outcomes` : null);
   if (!data) return <Spinner />;
@@ -56,6 +58,10 @@ function Overview() {
             <Stat label="Confirmed defects" value="—" sub={lr ? "shown when the run has finished" : ""} />
           </>}
         </div>
+        {costs.ready && (() => { const c = costs.project(project.id, (project as any).created_at); const lastCost = lr ? costs.run(lr.id) : null; return (
+          <p className="text-sm text-ink-soft">AI cost of this project: <b className="tabular-nums">{c.calls === 0 ? (c.complete ? "$0" : "not listed any more") : `${c.complete ? "" : "at least "}${usd(c.total)}`}</b> in {c.calls} AI call{c.calls === 1 ? "" : "s"}
+            {lr && <> · last run ({lr.run_key}): <b className="tabular-nums">{lastCost == null ? "$0" : usd(lastCost)}</b></>}
+            <span className="text-ink-muted"> · limit {usd(Number(project.settings?.ai_budget_usd_per_run ?? 0.25))} per run</span></p>); })()}
         {lr && (
           <Card title="Latest run" actions={<Link className="text-sm text-brand" href={`${base}/runs/${lr.id}`}>Open →</Link>}>
             <div className="flex flex-wrap items-center gap-3 text-sm">

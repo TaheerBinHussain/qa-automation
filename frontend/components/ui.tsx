@@ -377,3 +377,20 @@ export function ConfirmProvider({ children }: { children: React.ReactNode }) {
   );
 }
 export const useConfirm = () => useContext(ConfirmCtx);
+
+/** A whole section kept shut behind a named button ("Show activity log"). Its content is only loaded once opened. */
+export function Folded({ title, about, showLabel, hideLabel, children }: { title: string; about?: React.ReactNode; showLabel: string; hideLabel: string; children: React.ReactNode }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <section className="rounded-lg border border-line bg-white">
+      <div className="flex flex-wrap items-center gap-3 px-4 py-3">
+        <div className="min-w-0 flex-1">
+          <h2 className="text-[15px] font-semibold">{title}</h2>
+          {about && <p className="text-sm text-ink-muted">{about}</p>}
+        </div>
+        <Button aria-expanded={open} onClick={() => setOpen(!open)}>{open ? hideLabel : showLabel}</Button>
+      </div>
+      {open && <div className="border-t border-line p-4">{children}</div>}
+    </section>
+  );
+}

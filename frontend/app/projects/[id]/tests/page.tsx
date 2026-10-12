@@ -11,6 +11,9 @@ const CATS = ["functional", "validation", "negative", "boundary", "navigation", 
   "error_handling", "responsive", "api", "accessibility", "performance", "seo", "content", "links"];
 const nChecks = (t: any) => (t.steps || []).filter((s: any) => String(s.action).startsWith("assert_") || String(s.action).startsWith("audit_")).length;
 
+const ORIGIN: Record<string, string> = { heuristic: "rule-based", ai_generated: "AI-written", ai_explored: "AI-explored", manual: "by hand", imported: "imported", api_spec: "from the API spec" };
+const JOB: Record<string, string> = { DISCOVERY: "Mapping the site", TEST_GENERATION: "Writing test cases", TEST_VALIDATION: "Checking the new test cases", REQUIREMENT_PROCESSING: "Reading your documents" };
+
 export default function Tests() {
   const { project } = useProject();
   const { can } = useMe();
@@ -59,9 +62,9 @@ export default function Tests() {
           busy={busy === "conv"} onClick={() => run("conv", async () => { await api(`/projects/${project.id}/tests/convert`, { method: "POST" }); jobs.reload(); }, "Conversion started")}>Convert {needConversion} imported with AI</Button>}
         <Button size="sm" variant="primary" disabledReason={activeGen ? "discovery or generation is already running" : false} hint="Create test conditions and test cases from the discovered application and your requirements" onClick={() => setGen(true)}>Generate test plan</Button>
       </>}>
-        {activeGen ? <Progress value={activeGen.progress} label={`${activeGen.job_type}: ${activeGen.progress_message || activeGen.status}`} /> : (
+        {activeGen ? <Progress value={activeGen.progress} label={`${JOB[activeGen.job_type] || "Working"}: ${activeGen.progress_message || String(activeGen.status).toLowerCase()}`} /> : (
           <div className="flex flex-wrap gap-2 text-sm">
-            {summary.data?.by_origin && Object.entries(summary.data.by_origin).map(([k, v]: any) => <Badge key={k} tone={k === "ai_generated" ? "ai" : "neutral"}>{v} {k.replace("_", " ")}</Badge>)}
+            {summary.data?.by_origin && Object.entries(summary.data.by_origin).map(([k, v]: any) => <Badge key={k} tone={k === "ai_generated" || k === "ai_explored" ? "ai" : "neutral"}>{v} {ORIGIN[k] || k.replace("_", " ")}</Badge>)}
             {rows.length > 0 && <span className="text-ink-muted">{new Set(rows.map((t) => t.test_condition || "Other")).size} test conditions · {rows.length} test cases · {rows.reduce((a, t) => a + nChecks(t), 0)} checks designed.</span>}
             {needConversion > 0 && <Badge tone="warn">{needConversion} imported test case(s) need conversion to steps</Badge>}
             {val && <span className="text-ink-muted">Last generation: {val.created?.length ?? 0} created · {val.duplicates?.length ?? 0} duplicates removed · {val.rejected?.length ?? 0} invalid AI outputs rejected</span>}
@@ -93,10 +96,10 @@ export default function Tests() {
           <Select value={filters.status} onChange={(e) => setFilters({ ...filters, status: e.target.value })}><option value="">All statuses</option>{["draft", "approved", "passed", "failed", "blocked", "skipped", "rejected"].map((s) => <option key={s}>{s}</option>)}</Select>
           <Select value={filters.category} onChange={(e) => setFilters({ ...filters, category: e.target.value })}><option value="">All categories</option>{CATS.map((s) => <option key={s}>{s}</option>)}</Select>
           <Select value={filters.priority} onChange={(e) => setFilters({ ...filters, priority: e.target.value })}><option value="">All priorities</option>{["P0", "P1", "P2", "P3"].map((s) => <option key={s}>{s}</option>)}</Select>
-          <Select value={filters.origin} onChange={(e) => setFilters({ ...filters, origin: e.target.value })}><option value="">All origins</option>{["ai_generated", "heuristic", "manual", "imported", "api_spec"].map((s) => <option key={s}>{s}</option>)}</Select>
+          <Select value={filters.origin} onChange={(e) => setFilters({ ...filters, origin: e.target.value })}><option value="">All origins</option>{["ai_generated", "ai_explored", "heuristic", "manual", "imported", "api_spec"].map((s) => <option key={s} value={s}>{ORIGIN[s]}</option>)}</Select>
         </div>
         {!tests.data ? <Spinner /> : rows.length === 0 ? <Empty title="No test cases">Run discovery, then generate the test plan.</Empty> : (
-          <Table head={[<input key="a" type="checkbox" aria-label="Select all" checked={allSel} onChange={() => setSel(allSel ? new Set() : new Set(rows.map((t) => t.id)))} />, "ID", "Test case", "Checks", "Category", "Prio", "Status", "Origin", "Conf.", "Flags"]}>
+          <Table head={[<input key="a" type="checkbox" aria-label="Select all" checked={allSel} onChange={() => setSel(allSel ? new Set() : new Set(rows.map((t) => t.id)))} />, "ID", "Test case", "Checks", "Category", "Prio", "Status", "Written by", "Confidence", "Flags"]}>
             {(grouped ? [...rows].sort((a, b) => (a.test_condition || "~").localeCompare(b.test_condition || "~") || a.test_key.localeCompare(b.test_key)) : rows).map((t, i, arr) => (<Fragment key={t.id}>
               {grouped && (i === 0 || condOf(arr[i - 1]) !== condOf(t)) && (() => {
                 const c = condOf(t), mine = arr.filter((x) => condOf(x) === c), open = groupOpen(c);
@@ -126,7 +129,7 @@ export default function Tests() {
                 <td className="px-2 py-1.5">{t.category}</td>
                 <td className="px-2 py-1.5">{t.priority}</td>
                 <td className="px-2 py-1.5"><StatusBadge status={t.status} />{(t as any).approval_mode === "auto" && <div className="text-[10px] text-ink-muted">auto-approved</div>}</td>
-                <td className="px-2 py-1.5"><Badge tone={t.origin === "ai_generated" ? "ai" : "neutral"}>{t.origin.replace("_", " ")}</Badge></td>
+                <td className="px-2 py-1.5"><Badge tone={t.origin === "ai_generated" || t.origin === "ai_explored" ? "ai" : "neutral"}>{ORIGIN[t.origin] || t.origin.replace("_", " ")}</Badge></td>
                 <td className="px-2 py-1.5 tabular-nums">{Math.round(t.confidence * 100)}%</td>
                 <td className="space-x-1 px-2 py-1.5">
                   {t.is_destructive && <Badge tone="bad" title="Destructive — disabled by default">destructive</Badge>}

@@ -6,7 +6,7 @@ import { fmtDate, useApi } from "@/lib/hooks";
 import { useMe } from "@/components/AuthProvider";
 import { useProject } from "@/components/ProjectContext";
 import { RecordLogin } from "@/components/RecordLogin";
-import { Badge, Button, Callout, Card, Check, ErrorBox, Field, Help, Input, Modal, PageIntro, Select, Spinner, Table, Textarea, useAction, useConfirm } from "@/components/ui";
+import { Badge, Button, Callout, Card, Check, ErrorBox, Field, Help, Input, Modal, PageIntro, Select, Spinner, Table, Textarea, useAction, useConfirm, Disclosure } from "@/components/ui";
 
 export default function SetupPage() {
   return <Suspense><Setup /></Suspense>;
@@ -146,7 +146,7 @@ function Targets({ targets, envs, reload }: { targets: any[]; envs: any[]; reloa
               <span className="mono text-sm">{t.url}</span>
               <Badge>{t.target_type === "private_url" ? "private / staging" : "public"}</Badge>
               {t.authorization_confirmed ? <Badge tone="good">✓ Authorized</Badge> : <Badge tone="bad">✕ Authorization required</Badge>}
-              {t.verified_at ? <Badge tone="good">✓ Ownership verified</Badge> : <Badge>ownership not verified</Badge>}
+              {t.verified_at ? <Badge tone="good">✓ Ownership verified</Badge> : <Badge title="Optional: proves the site is yours by placing a small file on it">ownership not proven (optional)</Badge>}
             </div>
             <div className="mt-2 grid gap-1 text-xs text-ink-soft sm:grid-cols-2">
               <div>Allowed domains: <span className="mono">{t.allowed_domains.join(", ")}</span></div>
@@ -165,7 +165,9 @@ function Targets({ targets, envs, reload }: { targets: any[]; envs: any[]; reloa
                 if (!r.verified) throw new Error(`Not verified. Serve the token below at ${r.url}${r.error ? ` (${r.error})` : ""}`);
               }, "Ownership verified")}>Verify ownership</Button>}
             </div>
-            {!t.verified_at && <p className="mt-2 text-xs text-ink-muted">Optional ownership check: serve <span className="mono">{t.verification_token}</span> at <span className="mono">/.well-known/qa-platform-verification.txt</span>.</p>}
+            {!t.verified_at && <Disclosure className="mt-2" title="How to prove the site is yours (optional)" hint="for your web developer">
+              <p className="text-xs text-ink-muted">Put a text file on the site at <span className="mono break-all">/.well-known/qa-platform-verification.txt</span> containing exactly <span className="mono break-all">{t.verification_token}</span>, then click “Verify ownership”. Testing works without this step.</p>
+            </Disclosure>}
           </div>
         ))}
       </div>
@@ -255,7 +257,7 @@ function Credentials({ creds, envs, reload }: { creds: any[]; envs: any[]; reloa
   const stale = creds.filter((c) => c.auth_type === "recorded" && c.last_verification_status === "needs re-recording");
   return (
     <Card title="Credentials" actions={can("editor") && <div className="flex gap-2"><Button hint="Sign in once in a browser shown here; the platform keeps the session and repeats your steps when it expires" size="sm" variant="primary" onClick={() => setRecording(true)}>Record login</Button><Button hint="Other ways to sign in: HTTP Basic, an API token, session cookies or a saved browser session" size="sm" onClick={() => setForm({})}>Add credential</Button></div>}>
-      <p className="mb-3 text-xs text-ink-muted">Secrets are encrypted in the secret store, never shown again, never logged and never sent to the AI. Tests reference them as <span className="mono">{"{{credential.username}}"}</span> / <span className="mono">{"{{credential.password}}"}</span>.</p>
+      <p className="mb-3 text-xs text-ink-muted">Passwords are stored encrypted. They are never shown again, never written to logs and never sent to the AI.</p>
       <p className="mb-3 text-xs text-ink-muted"><b>Record login</b> is the recommended way to test signed-in pages: you sign in once in a browser shown here, and every run checks and, when needed, renews that session without guessing.</p>
       {stale.length > 0 && <Callout tone="bad" title="Record the login again" action={can("editor") && <Button hint="Sign in once in a browser shown here; the platform keeps the session and repeats your steps when it expires" size="sm" onClick={() => setRecording(true)}>Record login</Button>}>
         The recorded login &ldquo;{stale[0].name}&rdquo; no longer works: its session has ended and repeating the recorded steps did not sign in (the password or the login page may have changed). Runs that need a signed-in user are not valid until it is recorded again.</Callout>}

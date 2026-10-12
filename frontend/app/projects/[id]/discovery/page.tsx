@@ -61,8 +61,10 @@ function DiscoveryDetail({ dr }: { dr: any }) {
           <Stat label="Pages" value={dr.pages_found} /><Stat label="Elements" value={dr.elements_found} /><Stat label="Forms" value={dr.forms_found} />
           <Stat label="Journeys" value={dr.journeys_found} /><Stat label="Blocked requests" value={dr.blocked_requests} sub="outside allowlist" />
         </div>
-        {map.data?.authentication && <p className="mt-3 text-sm">Authentication: <Badge tone={map.data.authentication.status === "failed" ? "bad" : "neutral"}>{map.data.authentication.type} · {map.data.authentication.status}</Badge>{map.data.stats && <span className="ml-2 text-ink-muted">Duration {fmtMs(map.data.stats.duration_ms)}</span>}</p>}
-        {dr.errors?.length > 0 && <details className="mt-2 text-sm"><summary className="cursor-pointer text-amber-800">{dr.errors.length} discovery warning(s)</summary><Json value={dr.errors} /></details>}
+        {map.data?.authentication && <p className="mt-3 text-sm">Signed in for this mapping: <Badge tone={map.data.authentication.status === "failed" ? "bad" : map.data.authentication.status === "ok" || map.data.authentication.status === "authenticated" ? "good" : "neutral"}>{map.data.authentication.status === "failed" ? "✕ sign-in failed" : map.data.authentication.type === "none" || map.data.authentication.status === "not_required" ? "no, public pages only" : "✓ yes"}</Badge>{map.data.stats && <span className="ml-2 text-ink-muted">Took {fmtMs(map.data.stats.duration_ms)}</span>}</p>}
+        {dr.errors?.length > 0 && <Disclosure className="mt-3" title="Things to know about this mapping" count={dr.errors.length} tone="warn">
+          <ul className="list-disc space-y-1 pl-4 text-sm">{dr.errors.map((e: any, k: number) => <li key={k}>{typeof e === "string" ? e : (e.error || e.message || "A step did not finish")}{e?.stage && <span className="text-xs text-ink-muted"> (while {String(e.stage).replace(/_/g, " ")})</span>}</li>)}</ul>
+        </Disclosure>}
       </Card>
       {map.data?.blocked_hosts?.length > 0 && <BlockedHosts dr={dr} hosts={map.data.blocked_hosts} />}
       {map.data && (
