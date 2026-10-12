@@ -1,5 +1,8 @@
 import React from "react";
 
+/** The product name shown in the header, on the sign-in page and in the browser tab. Change it here only. */
+export const PRODUCT_NAME = "QA Automation";
+
 /** The mark: a page being checked. A tick that ends on the line it has verified. */
 export function LogoMark({ size = 28 }: { size?: number }) {
   return (
@@ -16,7 +19,7 @@ export function Logo({ size = 28, tagline }: { size?: number; tagline?: string }
     <span className="flex items-center gap-2.5">
       <LogoMark size={size} />
       <span className="leading-tight">
-        <span className="block font-semibold tracking-tight text-ink">QA Automation</span>
+        <span className="block font-semibold tracking-tight text-ink">{PRODUCT_NAME}</span>
         {tagline && <span className="block text-xs text-ink-muted">{tagline}</span>}
       </span>
     </span>

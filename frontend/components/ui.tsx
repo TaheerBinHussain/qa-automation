@@ -263,7 +263,7 @@ export function Help({ text, className }: { text: string; className?: string }) 
   return (
     <span className={cx("group relative inline-flex align-middle", className)}>
       <span tabIndex={0} aria-label={text} className="ml-1 grid h-4 w-4 cursor-help place-items-center rounded-full border border-line text-[10px] font-semibold text-ink-muted hover:border-brand hover:text-brand focus:border-brand">i</span>
-      <span role="tooltip" className="pointer-events-none invisible absolute left-1/2 top-5 z-50 w-64 -translate-x-1/2 rounded-md bg-ink px-2.5 py-1.5 text-xs font-normal normal-case leading-snug tracking-normal text-white opacity-0 shadow-lg transition group-hover:visible group-hover:opacity-100 group-focus-within:visible group-focus-within:opacity-100">{text}</span>
+      <span role="tooltip" className="pointer-events-none absolute left-1/2 top-5 z-50 hidden w-64 max-w-[70vw] -translate-x-1/2 rounded-md bg-ink px-2.5 py-1.5 text-xs font-normal normal-case leading-snug tracking-normal text-white shadow-lg group-hover:block group-focus-within:block">{text}</span>
     </span>
   );
 }

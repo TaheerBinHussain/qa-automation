@@ -4,7 +4,7 @@ import { usePathname, useRouter } from "next/navigation";
 import React from "react";
 import { logout } from "@/lib/api";
 import { useMe } from "./AuthProvider";
-import { Logo, LogoMark } from "./Logo";
+import { Logo, LogoMark, PRODUCT_NAME } from "./Logo";
 import { cx } from "./ui";
 
 export function Shell({ children }: { children: React.ReactNode }) {
@@ -20,7 +20,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
     <div className="min-h-screen">
       <header className="sticky top-0 z-40 border-b border-line bg-white/95 backdrop-blur">
         <div className="mx-auto flex max-w-7xl items-center gap-2 px-4 py-3 sm:gap-6">
-          <Link href="/projects" aria-label="QA Automation, all projects" className="shrink-0"><span className="sm:hidden"><LogoMark /></span><span className="hidden sm:block"><Logo /></span></Link>
+          <Link href="/projects" aria-label={`${PRODUCT_NAME}, all projects`} className="shrink-0"><span className="sm:hidden"><LogoMark /></span><span className="hidden sm:block"><Logo /></span></Link>
           <nav className="flex gap-1">
             {nav.map((n) => (
               <Link key={n.href} href={n.href} className={cx("rounded px-3 py-1.5 text-sm", path.startsWith(n.href) ? "bg-brand-soft font-medium text-brand-dark" : "text-ink-soft hover:bg-surface")}>
