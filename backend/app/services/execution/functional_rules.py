@@ -26,14 +26,25 @@ ITEMS_JS = r"""
   const money = /(?:[$€£¥₹]|Rs\.?\s?|USD\s?|EUR\s?|GBP\s?)\d[\d.,\s]*\d|\d[\d.,\s]*\d\s?(?:[$€£¥₹]|USD|EUR|GBP|zł|kr|Kč)|(?:[$€£¥₹])\d/;
   const shown = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 && getComputedStyle(e).visibility !== 'hidden'; };
   // The price the customer pays: a crossed-out "regular"/compare-at price and a "Save $5" amount are not it (Zahrun,
-  // a Shopify shop: sorted by sale price, every card also shows a higher crossed-out price).
-  const struck = (e) => { for (let n = e; n && n !== root.parentElement; n = n.parentElement) {
-      if (/^(S|DEL|STRIKE)$/.test(n.tagName) || /line-through/.test(getComputedStyle(n).textDecorationLine || '')) return true; }
-    return false; };
-  const saving = (e) => /^\s*(you\s+)?sav(e|ed|ing|ings)\b|\boff\s*$/i.test((e.textContent || '').trim());
-  const leaves = Array.from(root.querySelectorAll('*')).filter((e) => shown(e) && money.test(e.textContent || '')
-    && (e.textContent || '').trim().length <= 40 && !Array.from(e.children).some((c) => money.test(c.textContent || ''))
-    && !struck(e) && !saving(e));
+  // a Shopify shop: sorted by sale price, every card also shows a higher crossed-out price, and the sale price is
+  // bare text beside it).
+  const crossed = (x) => /^(S|DEL|STRIKE)$/.test(x.tagName) || /line-through/.test(getComputedStyle(x).textDecorationLine || '');
+  const struck = (e) => { for (let n = e; n && n !== root.parentElement; n = n.parentElement) if (crossed(n)) return true; return false; };
+  const saving = (x) => /^\s*(you\s+)?sav(e|ed|ing|ings)\b|\boff\s*$/i.test((x.textContent || '').trim());
+  // An element's text without what is crossed out or a saving inside it.
+  const payText = (e) => { let out = ''; const w = document.createTreeWalker(e, NodeFilter.SHOW_TEXT);
+    for (let n = w.nextNode(); n; n = w.nextNode()) { let skip = false;
+      for (let x = n.parentElement; x && x !== e; x = x.parentElement) if (crossed(x) || saving(x)) { skip = true; break; }
+      if (!skip) out += ' ' + n.textContent; }
+    return out.replace(/\s+/g, ' ').trim(); };
+  const pays = new Map();
+  for (const e of root.querySelectorAll('*')) {
+    const t = e.textContent || '';
+    if (t.length > 400 || !money.test(t) || !shown(e) || struck(e) || saving(e)) continue;
+    const pt = payText(e);
+    if (money.test(pt) && pt.length <= 60) pays.set(e, pt);
+  }
+  const leaves = Array.from(pays.keys()).filter((e) => !Array.from(e.querySelectorAll('*')).some((c) => pays.has(c)));
   const priceIn = (c) => leaves.filter((l) => c.contains(l)).length;
   const cards = [];
   for (const leaf of leaves) {
@@ -49,7 +60,7 @@ ITEMS_JS = r"""
     if (!name || money.test(name) || name.length > 120) continue;
     const img = card.querySelector('img');
     const qty = card.querySelector('input[type=number], input[name*="qty" i], input[name*="quantity" i], [class*="quantity" i]');
-    cards.push({el: card, name, price: (leaf.textContent || '').trim(), img: img ? (img.currentSrc || img.src || '') : '',
+    cards.push({el: card, name, price: pays.get(leaf), img: img ? (img.currentSrc || img.src || '') : '',
                 qty: qty ? (qty.value || qty.textContent || '').trim() : ''});
   }
   return cards.map(({name, price, img, qty}) => ({name, price, img, qty}));

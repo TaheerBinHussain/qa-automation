@@ -27,8 +27,8 @@ def make(buggy: bool) -> FastAPI:
     def shop():
         cards = "".join(
             f"""<div class="card" data-price="{p}"><a href="/product/{i}"><img src="/img/{'dog.png' if buggy else img}" alt="{n}"></a>
-            <h3><a href="/product/{i}">{n}</a></h3><span class="price"><span class="was" style="text-decoration:line-through">Regular price ${WAS[i]:.2f}</span>
-              <span class="now">Sale price ${p:.2f}</span> <span class="save">Save ${WAS[i] - p:.2f}</span></span>
+            <h3><a href="/product/{i}">{n}</a></h3><div class="price"><span class="vh">Regular price</span> <span class="was" style="text-decoration:line-through">${WAS[i]:.2f}</span>
+              <span class="vh">Sale price</span>${p:.2f} <span class="save"> Save {round(100 - 100 * p / WAS[i])}% </span></div>
             <button class="add" data-i="{i}">Add to cart</button></div>""" for i, (n, p, img) in enumerate(ITEMS))
         return f"""<html><head><title>Tool shop</title>{common}</head><body>{nav}<h1>Tools</h1>
           <label>Sort <select id="sort"><option value="">Featured</option><option value="az">Name (A to Z)</option>
