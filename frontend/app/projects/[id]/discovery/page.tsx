@@ -4,7 +4,7 @@ import { api, blobUrl } from "@/lib/api";
 import { ACTIVE_JOB, fmtDate, fmtMs, useApi } from "@/lib/hooks";
 import { useMe } from "@/components/AuthProvider";
 import { useProject } from "@/components/ProjectContext";
-import { Badge, Button, Callout, Card, Check, Empty, Help, Json, Modal, Progress, Select, Spinner, Stat, StatusBadge, Table, useAction } from "@/components/ui";
+import { Badge, Button, Callout, Card, Check, Empty, Help, Json, Modal, Progress, Select, Spinner, Stat, StatusBadge, Table, useAction, Disclosure } from "@/components/ui";
 
 export default function Discovery() {
   const { project } = useProject();
@@ -57,7 +57,7 @@ function DiscoveryDetail({ dr }: { dr: any }) {
       {map.data?.blocked_hosts?.length > 0 && <BlockedHosts dr={dr} hosts={map.data.blocked_hosts} />}
       {map.data && (
         <div className="grid gap-4 lg:grid-cols-3">
-          <Card title="Candidate user journeys" className="lg:col-span-1">
+          <Card title="User journeys found" className="lg:order-2 lg:col-span-1">
             <ul className="space-y-2 text-sm">
               {map.data.journeys.map((j: any) => (
                 <li key={j.journey_key}><span className="font-medium">{j.name}</span> <Badge tone={j.source === "ai" ? "ai" : "neutral"}>{j.source === "ai" ? "AI-inferred" : "observed"}</Badge>{j.inferred && <Badge tone="warn">inferred</Badge>}
@@ -65,9 +65,9 @@ function DiscoveryDetail({ dr }: { dr: any }) {
               ))}
             </ul>
             {map.data.ai_insights?.application_summary && <div className="mt-3 rounded border border-violet-200 bg-violet-50 p-2 text-sm"><Badge tone="ai">AI summary</Badge> {map.data.ai_insights.application_summary}</div>}
-            {map.data.api_endpoints?.length > 0 && <><h3 className="mt-4 text-sm font-semibold">API calls observed</h3><ul className="mono mt-1 space-y-0.5 text-xs">{map.data.api_endpoints.map((e: any) => <li key={e.method + e.path}>{e.method} {e.path} → {e.statuses.join(",")}</li>)}</ul></>}
+            {map.data.api_endpoints?.length > 0 && <Disclosure className="mt-4" title="Requests the site made" count={map.data.api_endpoints.length} hint="technical detail"><ul className="mono space-y-0.5 break-all text-xs">{map.data.api_endpoints.map((e: any) => <li key={e.method + e.path}>{e.method} {e.path} → {e.statuses.join(",")}</li>)}</ul></Disclosure>}
           </Card>
-          <Card title="Application Map — pages" className="lg:col-span-2" actions={<Button size="sm" variant="ghost" onClick={() => setRaw(true)}>Raw JSON</Button>}>
+          <Card title={`Pages mapped (${pages.data?.length ?? 0})`} className="lg:order-1 lg:col-span-2" actions={<Button size="sm" variant="ghost" onClick={() => setRaw(true)}>Raw JSON</Button>}>
             <Table head={["Page", "Route", "Title", "Kinds", "Auth", "Forms", "Errors", ""]}>
               {pages.data?.map((p) => (
                 <tr key={p.id} className="border-b border-line last:border-0">
@@ -99,10 +99,7 @@ function BlockedHosts({ dr, hosts }: { dr: any; hosts: any[] }) {
   const target = targets.data?.find((t) => t.id === dr.target_id);
   const allowed: string[] = target?.allowed_domains || [];
   const needed = hosts.filter((h) => h.recommendation === "allow" && !allowed.includes(h.host));
-  return (
-    <Card title={<span>Third-party domains blocked by your scope <Help text="For safety, the test browser only contacts your allowed domains. If the site loads its own scripts or styles from a CDN (e.g. cdn.shopify.com), blocking it breaks the site during tests. Analytics and tracking are safe to keep blocked." /></span>}>
-      {needed.length > 0 && <div className="mb-3"><Callout tone="warn" title={`The site needs ${needed.length} blocked domain(s) to work properly`}>
-        Without them the site&apos;s own scripts or styles do not load, which causes false failures. Allow them, confirm authorization again on Setup, then re-run discovery and tests.</Callout></div>}
+  const table = (
       <Table head={["Domain", "Requests", "Types", "Recommendation", ""]}>
         {hosts.slice(0, 15).map((h) => (
           <tr key={h.host} className="border-b border-line last:border-0">
@@ -117,6 +114,15 @@ function BlockedHosts({ dr, hosts }: { dr: any; hosts: any[] }) {
           </tr>
         ))}
       </Table>
+  );
+  if (!needed.length) {
+    return <Disclosure title="Other hosts the site contacts, kept blocked" count={hosts.length} tone="good" hint="trackers and analytics: nothing to do">{table}</Disclosure>;
+  }
+  return (
+    <Card title={<span>Third-party domains blocked by your scope <Help text="For safety, the test browser only contacts your allowed domains. If the site loads its own scripts or styles from a CDN (e.g. cdn.shopify.com), blocking it breaks the site during tests. Analytics and tracking are safe to keep blocked." /></span>}>
+      {needed.length > 0 && <div className="mb-3"><Callout tone="warn" title={`The site needs ${needed.length} blocked domain(s) to work properly`}>
+        Without them the site&apos;s own scripts or styles do not load, which causes false failures. Allow them, confirm authorization again on Setup, then re-run discovery and tests.</Callout></div>}
+      {table}
     </Card>
   );
 }

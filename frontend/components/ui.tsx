@@ -274,3 +274,69 @@ export function Callout({ tone = "info", title, children, action }: { tone?: "in
     </div>
   );
 }
+
+/** A section that stays closed until asked for: a one-line summary with a count, details behind it. */
+export function Disclosure({ title, count, tone = "neutral", hint, defaultOpen = false, open, onToggle, children, className }: {
+  title: React.ReactNode; count?: number | string; tone?: "neutral" | "warn" | "bad" | "good" | "info" | "ai"; hint?: React.ReactNode;
+  defaultOpen?: boolean; open?: boolean; onToggle?: (open: boolean) => void; children: React.ReactNode; className?: string }) {
+  const [own, setOwn] = useState(defaultOpen);
+  const isOpen = open ?? own;
+  const toggle = () => { setOwn(!isOpen); onToggle?.(!isOpen); };
+  return (
+    <div className={cx("rounded-md border border-line bg-white", className)}>
+      <button type="button" aria-expanded={isOpen} onClick={toggle}
+        className="flex w-full items-center gap-2 rounded-md px-3 py-2 text-left text-sm hover:bg-surface">
+        <span aria-hidden className={cx("inline-block w-3 text-ink-muted transition-transform", isOpen && "rotate-90")}>›</span>
+        <span className="font-medium">{title}</span>
+        {count !== undefined && <Badge tone={tone}>{count}</Badge>}
+        {hint && <span className="ml-auto truncate text-xs text-ink-muted">{hint}</span>}
+      </button>
+      {isOpen && <div className="border-t border-line px-3 py-3">{children}</div>}
+    </div>
+  );
+}
+
+/** A "More" button that opens a short list of secondary actions. */
+export function Menu({ label = "More", items }: { label?: string; items: ({ label: string; hint?: string; onClick: () => void; danger?: boolean; busy?: boolean } | false | null | undefined)[] }) {
+  const [open, setOpen] = useState(false);
+  const ref = React.useRef<HTMLDivElement>(null);
+  const list = items.filter(Boolean) as { label: string; hint?: string; onClick: () => void; danger?: boolean; busy?: boolean }[];
+  useEffect(() => {
+    if (!open) return;
+    const away = (e: MouseEvent) => { if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false); };
+    const esc = (e: KeyboardEvent) => e.key === "Escape" && setOpen(false);
+    document.addEventListener("mousedown", away); window.addEventListener("keydown", esc);
+    return () => { document.removeEventListener("mousedown", away); window.removeEventListener("keydown", esc); };
+  }, [open]);
+  if (!list.length) return null;
+  return (
+    <div ref={ref} className="relative">
+      <Button aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(!open)}>{label} <span aria-hidden className="text-ink-muted">▾</span></Button>
+      {open && (
+        <div role="menu" className="absolute right-0 z-40 mt-1 w-72 rounded-md border border-line bg-white py-1 shadow-lg">
+          {list.map((it) => (
+            <button key={it.label} role="menuitem" disabled={it.busy} onClick={() => { setOpen(false); it.onClick(); }}
+              className={cx("block w-full px-3 py-2 text-left text-sm hover:bg-surface disabled:opacity-50", it.danger && "text-critical")}>
+              <span className="font-medium">{it.label}</span>
+              {it.hint && <span className="block text-xs text-ink-muted">{it.hint}</span>}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** Asks before something that cannot be undone or that starts work on the tested site. */
+export function Confirm({ open, title, children, confirmLabel, danger, busy, onConfirm, onClose }: {
+  open: boolean; title: string; children?: React.ReactNode; confirmLabel: string; danger?: boolean; busy?: boolean; onConfirm: () => void; onClose: () => void }) {
+  return (
+    <Modal open={open} onClose={onClose} title={title}>
+      {children && <div className="text-sm text-ink-soft">{children}</div>}
+      <div className="mt-4 flex justify-end gap-2">
+        <Button onClick={onClose}>Cancel</Button>
+        <Button variant={danger ? "danger" : "primary"} busy={busy} onClick={onConfirm}>{confirmLabel}</Button>
+      </div>
+    </Modal>
+  );
+}

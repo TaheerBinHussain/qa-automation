@@ -6,7 +6,7 @@ import { api, blobUrl, download } from "@/lib/api";
 import { ACTIVE_RUN, fmtDate, fmtMs, useApi } from "@/lib/hooks";
 import { useMe } from "@/components/AuthProvider";
 import { useProject } from "@/components/ProjectContext";
-import { Badge, Button, Callout, Card, Help, Input, Json, Modal, Progress, Select, SeverityBadge, Spinner, Stat, StatusBadge, Table, cx, useAction } from "@/components/ui";
+import { Badge, Button, Callout, Card, Disclosure, Help, Input, Json, Menu, Modal, Progress, Select, SeverityBadge, Spinner, Stat, StatusBadge, Table, cx, useAction } from "@/components/ui";
 
 export default function RunPage() {
   return <Suspense><RunDetail /></Suspense>;
@@ -27,7 +27,9 @@ function RunDetail() {
   const reports = useApi<any[]>(`/runs/${runId}/reports`, { interval: 5000, pollWhile: (r) => !!active || r.some((x) => x.status === "generating") });
   const insights = useApi<any>(active ? null : `/runs/${runId}/insights`);
   const tcs = useApi<any[]>(`/projects/${project.id}/tests?include_deleted=true&limit=2000`);
+  const outcomes = useApi<any[]>(active ? null : `/runs/${runId}/outcomes`);
   const [groupBy, setGroupBy] = useState<"condition" | "none">("condition");
+  const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({});
   const [statusFilter, setStatusFilter] = useState("");
   const [openResult, setOpenResult] = useState<string | null>(params.get("result"));
   const compareBase = params.get("compare");
@@ -48,6 +50,9 @@ function RunDetail() {
   const runAnalysis = (analysis.data || []).find((a) => a.scope === "run");
   const latestReport = reports.data?.[0];
   const pct = prog.data.pct;
+  // The same groups as the report: a failure counts as a confirmed defect only when a second check reproduced it.
+  const buckets: Record<string, number> | null = !active && outcomes.data?.length
+    ? outcomes.data.reduce((a: Record<string, number>, o: any) => { a[o.bucket] = (a[o.bucket] || 0) + 1; return a; }, {}) : null;
   const doRerun = (mode: string, ids?: string[]) => act("rerun", async () => {
     const r = await api(`/runs/${runId}/rerun`, { body: { mode, test_case_ids: ids } });
     router.push(`/projects/${project.id}/runs/${r.id}?compare=${runId}`);
@@ -62,13 +67,16 @@ function RunDetail() {
         <div className="ml-auto flex flex-wrap gap-2">
           {can("editor") && active && <Button variant="danger" busy={busy === "cancel"} onClick={() => act("cancel", () => api(`/runs/${runId}/cancel`, { method: "POST" }).then(prog.reload), "Cancellation requested")} hint="Stop after the tests currently running; finished results are kept and a report is still produced">Cancel run</Button>}
           {can("editor") && !active && run.status === "cancelled" && <Button busy={busy === "resume"} onClick={() => act("resume", () => api(`/runs/${runId}/resume`, { method: "POST" }).then(prog.reload), "Resumed")} hint="Run only the tests that were not executed; completed results stay untouched">Resume</Button>}
-          {can("editor") && !active && (run.failed + run.blocked > 0) && <Button variant="primary" busy={busy === "rerun"} onClick={() => doRerun("failed")} hint="Start a new run with only the failed and blocked test cases, then compare with this run">Re-run failed</Button>}
-          {can("editor") && !active && <Button busy={busy === "all"} onClick={() => doRerun("all")} hint="Start a new run with all test cases from this run">Re-run all</Button>}
-          {can("editor") && !active && (run.failed + run.blocked > 0) && <Button busy={busy === "an"} onClick={() => act("an", () => api(`/runs/${runId}/analyze?force=true`, { method: "POST" }).then(prog.reload), "Analysis started")} hint="Ask the AI to explain the failures again">Re-analyze</Button>}
-          {can("editor") && !active && <Button busy={busy === "rep"} onClick={() => act("rep", () => api(`/runs/${runId}/reports`, { method: "POST" }).then(reports.reload), "Report generation started")} hint="Build a new PDF/JSON report from this run's results">New report</Button>}
+          {can("editor") && !active && (run.failed + run.blocked > 0) && <Button busy={busy === "rerun"} onClick={() => doRerun("failed")} hint="Start a new run with only the failed and blocked test cases, then compare with this run">Re-run failed</Button>}
           {latestReport?.has_client_pdf && <Button variant="primary" onClick={() => act("cpdf", () => download(`/reports/${latestReport.id}/download?format=pdf&audience=client`, `qa-report-${run.run_key}-client.pdf`))} hint="The report for your client: no internal settings, AI cost or internal runs">Client PDF</Button>}
-          {latestReport?.has_pdf && <Button onClick={() => act("pdf", () => download(`/reports/${latestReport.id}/download?format=pdf`, `qa-report-${run.run_key}.pdf`))} hint="The full report for your team (includes the AI audit trail and internal details)">Full PDF</Button>}
-          {latestReport?.has_json && <Button onClick={() => act("json", () => download(`/reports/${latestReport.id}/download?format=json`, `qa-report-${run.run_key}.json`))} hint="Download the machine-readable report (for CI and integrations)">Export JSON</Button>}
+          {!active && <Menu items={[
+            can("editor") && { label: "Re-run all tests", hint: "A new run with every test case of this run", onClick: () => doRerun("all") },
+            can("editor") && (run.failed + run.blocked > 0) && { label: "Explain failures again", hint: "Ask the AI to analyse the failures of this run once more",
+              onClick: () => act("an", () => api(`/runs/${runId}/analyze?force=true`, { method: "POST" }).then(prog.reload), "Analysis started") },
+            can("editor") && { label: "Build a new report", hint: "After you decided results that needed review", onClick: () => act("rep", () => api(`/runs/${runId}/reports`, { method: "POST" }).then(reports.reload), "Report generation started") },
+            latestReport?.has_pdf && { label: "Download full PDF", hint: "For your team: includes the AI audit trail and internal details", onClick: () => act("pdf", () => download(`/reports/${latestReport.id}/download?format=pdf`, `qa-report-${run.run_key}.pdf`)) },
+            latestReport?.has_json && { label: "Export JSON", hint: "Machine-readable report, for CI and integrations", onClick: () => act("json", () => download(`/reports/${latestReport.id}/download?format=json`, `qa-report-${run.run_key}.json`)) },
+          ]} />}
         </div>
       </div>
 
@@ -82,6 +90,16 @@ function RunDetail() {
       )}
       {run.error && <div className="rounded-md border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">{run.error}</div>}
 
+      {buckets ? (
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+          <Stat label="Passed" value={buckets.passed || 0} icon={<span aria-hidden className="text-good">✓</span>} sub={`of ${run.total} test cases`} />
+          <Stat label="Confirmed defects" value={buckets.application_defect || 0} icon={<span aria-hidden className="text-critical">✕</span>} sub="reproduced by a second check" />
+          <Stat label="Possible issues" value={buckets.possible_issue || 0} icon={<span aria-hidden className="text-amber-600">?</span>} sub="not verified, not scored" />
+          <Stat label="Not checked" value={buckets.not_checked || 0} icon={<span aria-hidden>–</span>} sub="could not be proven" />
+          <Stat label="Needs your decision" value={buckets.needs_review || 0} icon={<span aria-hidden className="text-amber-600">!</span>} sub={(buckets.test_issue || 0) ? `${buckets.test_issue} test issue(s)` : "site or test?"} />
+          <Stat label="Not run" value={(buckets.skipped || 0) + (buckets.blocked || 0) + (buckets.environment || 0)} icon={<span aria-hidden>≈</span>} sub={`skipped or blocked · ${fmtMs(run.duration_ms)}`} />
+        </div>
+      ) : (
       <div className="grid grid-cols-2 gap-3 md:grid-cols-6">
         <Stat label="Tests" value={run.total} sub={`${run.completed} done`} />
         <Stat label="Passed" value={run.passed} icon={<span aria-hidden className="text-good">✓</span>} sub={pctOf(run.passed, run.total)} />
@@ -91,33 +109,43 @@ function RunDetail() {
         {run.environment > 0 && <Stat label="Environment / noise" value={run.environment} icon={<span aria-hidden>≈</span>} sub={pctOf(run.environment, run.total)} />}
         <Stat label="Duration" value={fmtMs(run.duration_ms)} sub={`${run.config.browser} · ${run.config.viewport} · ${run.config.workers} workers`} />
       </div>
-
-      {results.data && results.data.length > 0 && (
-        <Callout tone={totals.failed ? "warn" : "good"} title={`${results.data.length} test cases performed ${totals.total} individual checks`}>
-          {totals.passed} checks passed and {totals.failed} failed across {new Set(results.data.map(conditionOf)).size} test conditions.
-          A test case fails if any of its checks fail, and every check is still evaluated so you see all problems at once.
-        </Callout>
       )}
-      {!active && <ReviewDecisions runId={runId} canEdit={can("editor")} />}
+      {results.data && results.data.length > 0 && (
+        <p className="text-xs text-ink-muted">
+          {results.data.length} test cases made {totals.total} individual checks: {totals.passed} passed, {totals.failed} failed, across {new Set(results.data.map(conditionOf)).size} test conditions
+          · {run.config.browser} · {run.config.viewport} · {run.config.workers} workers · {fmtMs(run.duration_ms)}
+        </p>
+      )}
       {insights.data?.available && <InsightsPanel data={insights.data} />}
+      {!active && <ReviewDecisions runId={runId} canEdit={can("editor")} />}
       {(compareBase || run.parent_run_id) && <Comparison runId={runId} base={compareBase || run.parent_run_id} />}
 
       <Card title={<span>Test results by test condition <Help text="A test condition is what we verify (e.g. 'Verify email format validation'). Each is covered by test cases, and each test case performs several checks." /></span>} actions={<>
         <Select value={groupBy} onChange={(e) => setGroupBy(e.target.value as any)} aria-label="Grouping"><option value="condition">Group by test condition</option><option value="none">No grouping</option></Select>
         <Select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} aria-label="Filter by result"><option value="">All results</option>{["PASSED", "FAILED", "BLOCKED", "SKIPPED", "ENVIRONMENT"].map((s) => <option key={s}>{s}</option>)}</Select></>}>
         {!results.data ? <Spinner /> : rows.length === 0 ? <p className="py-6 text-center text-sm text-ink-muted">{active ? "Waiting for first results…" : "No results match the filter."}</p> : (
-          <div className="space-y-4">
+          <div className="space-y-2">
+            {groups.length > 1 && (
+              <div className="flex justify-end gap-2 text-xs">
+                <button className="text-brand hover:underline" onClick={() => setOpenGroups(Object.fromEntries(groups.map(([c]) => [c, true])))}>Expand all</button>
+                <button className="text-brand hover:underline" onClick={() => setOpenGroups(Object.fromEntries(groups.map(([c]) => [c, false])))}>Collapse all</button>
+              </div>
+            )}
             {groups.map(([cond, rs]) => {
               const failedN = rs.filter((r) => ["FAILED", "BLOCKED"].includes(r.status)).length;
               const ck = rs.reduce((a, r) => [a[0] + r.checks_passed, a[1] + r.checks_total], [0, 0]);
+              // Open by default only where something failed; one group (no grouping, or a filter) is always open.
+              const isOpen = openGroups[cond] ?? (failedN > 0 || groups.length === 1 || !!statusFilter);
               return (
-                <div key={cond}>
-                  <div className="mb-1 flex flex-wrap items-center gap-2 border-b border-line pb-1">
+                <div key={cond} className="rounded-md border border-line">
+                  <button type="button" aria-expanded={isOpen} onClick={() => setOpenGroups((g) => ({ ...g, [cond]: !isOpen }))}
+                    className="flex w-full flex-wrap items-center gap-2 rounded-md px-3 py-2 text-left hover:bg-surface">
+                    <span aria-hidden className={cx("inline-block w-3 text-ink-muted transition-transform", isOpen && "rotate-90")}>›</span>
                     <span aria-hidden className={failedN ? "text-critical" : "text-good"}>{failedN ? "✕" : "✓"}</span>
-                    <span className="font-semibold">{cond}</span>
-                    <span className="text-xs text-ink-muted">{rs.length} test case{rs.length === 1 ? "" : "s"} · {failedN} failed · {ck[0]}/{ck[1]} checks passed</span>
-                  </div>
-                  <Table head={["Test case", "Result", "Checks", "Severity", "What failed", "Duration", "AI", ""]}>
+                    <span className="text-sm font-semibold">{cond}</span>
+                    <span className="ml-auto text-xs text-ink-muted">{rs.length} test case{rs.length === 1 ? "" : "s"}{failedN > 0 && <span className="text-critical"> · {failedN} failed</span>} · {ck[0]}/{ck[1]} checks passed</span>
+                  </button>
+                  {isOpen && <div className="border-t border-line px-1"><Table head={["Test case", "Result", "Checks", "Severity", "What failed", "Duration", "AI", ""]}>
                     {rs.map((r) => {
                       const a = byResult.get(r.id);
                       return (
@@ -135,7 +163,7 @@ function RunDetail() {
                         </tr>
                       );
                     })}
-                  </Table>
+                  </Table></div>}
                 </div>
               );
             })}
@@ -144,7 +172,7 @@ function RunDetail() {
       </Card>
 
       {runAnalysis && (
-        <Card title={<span className="flex items-center gap-2">Run analysis <Badge tone="ai">AI-inferred · {runAnalysis.provider}/{runAnalysis.model}</Badge></span>}>
+        <Disclosure title="AI summary of this run" tone="ai" count="AI-inferred">
           <p className="text-sm">{runAnalysis.summary}</p>
           {runAnalysis.details?.clusters?.length > 0 && <>
             <h3 className="mt-3 text-sm font-semibold">Repeated failures with a likely common root cause</h3>
@@ -152,10 +180,10 @@ function RunDetail() {
           </>}
           {runAnalysis.details?.missing_coverage?.length > 0 && <details className="mt-3 text-sm"><summary className="cursor-pointer font-semibold">Missing coverage ({runAnalysis.details.missing_coverage.length})</summary><ul className="mt-1 list-disc pl-5">{runAnalysis.details.missing_coverage.map((m: string, i: number) => <li key={i}>{m}</li>)}</ul></details>}
           {runAnalysis.details?.uncertain_conclusions?.length > 0 && <p className="mt-2 text-xs text-amber-800">Uncertain: {runAnalysis.details.uncertain_conclusions.join("; ")}</p>}
-        </Card>
+        </Disclosure>
       )}
       {recs.data && recs.data.length > 0 && (
-        <Card title={<span className="flex items-center gap-2">Recommendations <Badge tone="ai">AI-inferred</Badge></span>}>
+        <Disclosure title="Recommendations" tone="ai" count="AI-inferred">
           <div className="grid gap-4 md:grid-cols-2">
             {(["developer", "qa"] as const).map((aud) => (
               <div key={aud}>
@@ -164,10 +192,10 @@ function RunDetail() {
               </div>
             ))}
           </div>
-        </Card>
+        </Disclosure>
       )}
       {reports.data && reports.data.length > 0 && (
-        <Card title="Reports">
+        <Disclosure title="Report versions" count={reports.data.length}>
           <Table head={["Version", "Status", "Overall", "Generated", ""]}>
             {reports.data.map((r) => (
               <tr key={r.id} className="border-b border-line last:border-0">
@@ -180,7 +208,7 @@ function RunDetail() {
               </tr>
             ))}
           </Table>
-        </Card>
+        </Disclosure>
       )}
       {openResult && <ResultModal resultId={openResult} onClose={() => setOpenResult(null)} onRerun={(tcId) => doRerun("selected", [tcId])} />}
     </div>
@@ -209,30 +237,15 @@ function InsightsPanel({ data }: { data: any }) {
           {data.areas.map((a: any) => (
             <div key={a.key} className="rounded-md border border-line px-3 py-2" title={a.description}>
               <div className="flex items-center justify-between gap-2"><span className="text-sm font-medium">{a.name}</span>
-                {a.status === "pass" ? <Badge tone="good">✓ pass</Badge> : a.status === "fail" ? <Badge tone="bad">✕ {a.failed} issue{a.failed === 1 ? "" : "s"}</Badge> : <Badge>– not run</Badge>}</div>
+                {a.status === "pass" ? <Badge tone="good">✓ pass</Badge> : a.status === "fail" ? <Badge tone="bad">✕ {a.failed} issue{a.failed === 1 ? "" : "s"}</Badge> : a.needs_review > 0 ? <Badge tone="warn">? needs your decision</Badge> : a.passed > 0 ? <Badge tone="good">✓ pass</Badge> : <Badge>– not run</Badge>}</div>
               <div className="text-xs text-ink-muted">{a.passed}/{a.tests} test cases passed{a.worst_severity && ` · worst: ${a.worst_severity}`}</div>
             </div>
           ))}
         </div>
       )}
-      {data.not_checked?.length > 0 && (
-        <div className="mt-4"><Callout tone="warn" title={`${data.not_checked.length} result(s) not checked (counted neither as passes nor as defects)`}>
-          The platform could not prove these either way: a check that had nothing to observe, or a failure an independent re-check did not reproduce.
-          <ul className="mt-1 text-xs">{data.not_checked.map((m: any) => <li key={m.test_id}><b>{m.test_id}</b> {m.title} — {m.reason}</li>)}</ul></Callout></div>
-      )}
-      {data.possible_issues?.length > 0 && (
-        <div className="mt-4"><Callout tone="warn" title={`${data.possible_issues.length} possible issue(s), not verified (not counted in the score or verdict)`}>
-          A check reported these, but the platform&apos;s independent re-check did not confirm them, or has no second way to look. They are listed separately from confirmed defects.
-          <ul className="mt-1 text-xs">{data.possible_issues.map((m: any, i: number) => <li key={i}><b>{m.test_id}</b> {m.what} — {m.reason}</li>)}</ul></Callout></div>
-      )}
-      {data.test_maintenance?.length > 0 && (
-        <div className="mt-4"><Callout tone="warn" title={`${data.test_maintenance.length} test case(s) need maintenance (not counted against the product)`}>
-          These failed because of the test itself (a changed label, a control that does not exist in that form), not an application defect.
-          <ul className="mt-1 text-xs">{data.test_maintenance.map((m: any) => <li key={m.test_id}><b>{m.test_id}</b> {m.title} — {m.reason}</li>)}</ul></Callout></div>
-      )}
       {data.key_findings?.length > 0 && (
         <div className="mt-4">
-          <h3 className="mb-1 text-sm font-semibold">Key findings (plain language)</h3>
+          <h3 className="mb-1 text-sm font-semibold">Confirmed findings</h3>
           <ol className="space-y-2">
             {data.key_findings.slice(0, 6).map((f: any, i: number) => (
               <li key={i} className="rounded-md border border-line p-2 text-sm">
@@ -245,6 +258,25 @@ function InsightsPanel({ data }: { data: any }) {
           </ol>
         </div>
       )}
+      <div className="mt-4 space-y-2">
+        {data.possible_issues?.length > 0 && (
+          <Disclosure title="Possible issues, not verified" count={data.possible_issues.length} tone="warn" hint="not counted in the score or verdict">
+            <p className="text-xs text-ink-muted">A check reported these, but the second, independent check did not confirm them or has no other way to look.</p>
+            <ul className="mt-2 space-y-1 text-xs">{data.possible_issues.map((m: any, i: number) => <li key={i}><span className="mono text-ink-muted">{m.test_id}</span> {m.what} <span className="text-ink-muted">— {m.reason}</span></li>)}</ul>
+          </Disclosure>
+        )}
+        {data.not_checked?.length > 0 && (
+          <Disclosure title="Not checked" count={data.not_checked.length} tone="neutral" hint="neither a pass nor a defect">
+            <p className="text-xs text-ink-muted">The platform could not prove these either way: the check had nothing to observe, or left no evidence of what its title says.</p>
+            <ul className="mt-2 space-y-1 text-xs">{data.not_checked.map((m: any) => <li key={m.test_id}><span className="mono text-ink-muted">{m.test_id}</span> {m.title} <span className="text-ink-muted">— {m.reason}</span></li>)}</ul>
+          </Disclosure>
+        )}
+        {data.test_maintenance?.length > 0 && (
+          <Disclosure title="Tests that need fixing" count={data.test_maintenance.length} tone="neutral" hint="the test is wrong, not the site">
+            <ul className="space-y-1 text-xs">{data.test_maintenance.map((m: any) => <li key={m.test_id}><span className="mono text-ink-muted">{m.test_id}</span> {m.title} <span className="text-ink-muted">— {m.reason}</span></li>)}</ul>
+          </Disclosure>
+        )}
+      </div>
     </Card>
   );
 }

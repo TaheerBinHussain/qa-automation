@@ -5,7 +5,7 @@ import { api } from "@/lib/api";
 import { useApi } from "@/lib/hooks";
 import { useMe } from "@/components/AuthProvider";
 import { useProject } from "@/components/ProjectContext";
-import { Button, Card, Check, Field, Input, Select, Table, Textarea, useAction } from "@/components/ui";
+import { Button, Card, Check, Field, Input, Select, Table, Textarea, useAction, Disclosure } from "@/components/ui";
 
 export default function ProjectSettings() {
   const { project, reload } = useProject();
@@ -49,6 +49,19 @@ export default function ProjectSettings() {
         <div className="grid gap-3 md:grid-cols-3">
           <Field label="Name"><Input disabled={!editable} value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} /></Field>
           <div className="md:col-span-2"><Field label="Description"><Textarea disabled={!editable} rows={2} value={f.description} onChange={(e) => setF({ ...f, description: e.target.value })} /></Field></div>
+          <Field label="Report title" hint="Shown on reports for clients. Empty = the project name.">
+            <Input disabled={!editable} value={f.report_title ?? ""} placeholder={project.name} onChange={(e) => setF({ ...f, report_title: e.target.value })} /></Field>
+          <Field label="Max AI spend per run (USD)" hint="Generation + failure analysis. AI work stops at the limit and the report says what was skipped. 0 = no paid AI calls.">
+            <Input type="number" min={0} step={0.05} placeholder="0.25" value={f.ai_budget_usd_per_run ?? ""} onChange={num("ai_budget_usd_per_run")} /></Field>
+          <Field label="Max AI-generated tests per run" hint="Hard cap; rule-based tests are not counted.">
+            <Input type="number" min={0} max={300} placeholder="30" value={f.max_ai_tests_per_run ?? ""} onChange={num("max_ai_tests_per_run")} /></Field>
+          <div className="space-y-2 md:col-span-3">
+            <Check label="Use AI (test ideas and failure explanations)" hint="Off: only rule-based tests and analysis; the report says AI was turned off. A $0 spend limit also turns AI off." checked={f.ai_enabled !== false} onChange={(v) => setF({ ...f, ai_enabled: v })} />
+            <Check label="Review generated tests before they run" hint="Off (default): generated tests are approved by the platform and shown as auto-approved, so a run needs no manual step. On: they wait as drafts for a person's approval." checked={!!f.review_before_run} onChange={(v) => setF({ ...f, review_before_run: v })} />
+          </div>
+        </div>
+        <Disclosure className="mt-4" title="Advanced: speed, retries and evidence" hint="the defaults suit most sites">
+          <div className="grid gap-3 md:grid-cols-3">
           <Field label="Parallel workers"><Input type="number" min={1} max={16} value={f.workers} onChange={num("workers")} /></Field>
           <Field label="Retries for transient failures"><Input type="number" min={0} max={5} value={f.retries} onChange={num("retries")} /></Field>
           <Field label="Retry on error types" hint="Original results are always preserved">
@@ -60,24 +73,17 @@ export default function ProjectSettings() {
           <Field label="Per-test (global) timeout (ms)"><Input type="number" value={f.test_timeout_ms} onChange={num("test_timeout_ms")} /></Field>
           <Field label="Navigation timeout (ms)"><Input type="number" value={f.navigation_timeout_ms} onChange={num("navigation_timeout_ms")} /></Field>
           <Field label="AI tests per generation"><Input type="number" value={f.max_tests_per_generation} onChange={num("max_tests_per_generation")} /></Field>
-          <Field label="Report title" hint="Shown on reports for clients. Empty = the project name.">
-            <Input disabled={!editable} value={f.report_title ?? ""} placeholder={project.name} onChange={(e) => setF({ ...f, report_title: e.target.value })} /></Field>
-          <Field label="Max AI spend per run (USD)" hint="Generation + failure analysis. AI work stops at the limit and the report says what was skipped. 0 = no paid AI calls.">
-            <Input type="number" min={0} step={0.05} placeholder="0.25" value={f.ai_budget_usd_per_run ?? ""} onChange={num("ai_budget_usd_per_run")} /></Field>
-          <Field label="Max AI-generated tests per run" hint="Hard cap; rule-based tests are not counted.">
-            <Input type="number" min={0} max={300} placeholder="30" value={f.max_ai_tests_per_run ?? ""} onChange={num("max_ai_tests_per_run")} /></Field>
           <Field label="Data retention (days)" hint="Empty = organization default. Older runs, evidence and discovery data are deleted automatically."><Input type="number" value={f.retention_days} onChange={num("retention_days")} /></Field>
-          <div className="space-y-2">
+            <div className="space-y-2 md:col-span-2">
             <Check label="Screenshot every step" checked={f.screenshot_every_step} onChange={(v) => setF({ ...f, screenshot_every_step: v })} />
             <Check label="Keep trace for failed tests" checked={f.trace_on_failure} onChange={(v) => setF({ ...f, trace_on_failure: v })} />
             <Check label="Record video (storage cost)" checked={f.video_enabled} onChange={(v) => setF({ ...f, video_enabled: v })} />
-            <Check label="Use AI (test ideas and failure explanations)" hint="Off: only rule-based tests and analysis; the report says AI was turned off. A $0 spend limit also turns AI off." checked={f.ai_enabled !== false} onChange={(v) => setF({ ...f, ai_enabled: v })} />
             <Check label="Analyze failures automatically" checked={f.auto_analyze} onChange={(v) => setF({ ...f, auto_analyze: v })} />
             <Check label="Generate report automatically" checked={f.auto_report} onChange={(v) => setF({ ...f, auto_report: v })} />
-            <Check label="Review generated tests before they run" hint="Off (default): generated tests are approved by the platform and shown as auto-approved, so a run needs no manual step. On: they wait as drafts for a person's approval." checked={!!f.review_before_run} onChange={(v) => setF({ ...f, review_before_run: v })} />
             {can("admin") && <Check label="Allow destructive tests in runs" hint="Admins only. Destructive tests remain disabled individually until enabled." checked={f.allow_destructive} onChange={(v) => setF({ ...f, allow_destructive: v })} />}
+            </div>
           </div>
-        </div>
+        </Disclosure>
       </Card>
       <Card title="Live-site safety" actions={editable && <Button variant="primary" busy={busy === "safe"} onClick={() => run("safe", async () => {
         await api(`/projects/${project.id}`, { method: "PATCH", body: { settings: { environment_type: env, safe_mode: sm } } });
@@ -136,10 +142,14 @@ export default function ProjectSettings() {
           <div className="md:col-span-3"><Check label="Load fonts, styles, scripts and images from other hosts automatically" hint="Like a visitor's browser: download only (GET), never tracking hosts. Page visits and data sent to other hosts stay blocked." checked={disc.auto_allow_asset_hosts} onChange={(v) => setDisc({ ...disc, auto_allow_asset_hosts: v })} /></div>
           <div className="md:col-span-3"><Check label="Let pages reach the site's own sister hosts (e.g. api.example.com for shop.example.com)" hint="Only the pages' own data requests, never page visits. Off: list each such host under allowed domains." checked={disc.auto_allow_site_hosts} onChange={(v) => setDisc({ ...disc, auto_allow_site_hosts: v })} /></div>
           <div className="md:col-span-3"><Check label="Confirm age gates (only for sites whose content is for adults, e.g. alcohol)" checked={disc.confirm_age_gate} onChange={(v) => setDisc({ ...disc, confirm_age_gate: v })} /></div>
-          <Field label="Extra popup buttons to click (CSS selector, one per line)" hint="For a popup the platform does not recognise, e.g. #close-promo"><Textarea rows={3} value={disc.click_selectors} onChange={(e) => setDisc({ ...disc, click_selectors: e.target.value })} /></Field>
-          <Field label="Also the site's own hosts (one per line)" hint="e.g. a CDN that serves your files: assets.example-cdn.com. Their errors count as the site's."><Textarea rows={3} value={disc.first_party_hosts} onChange={(e) => setDisc({ ...disc, first_party_hosts: e.target.value })} /></Field>
-          <Field label="Always third-party hosts (one per line)" hint="Errors from these never fail a test (recorded as noise)."><Textarea rows={3} value={disc.third_party_hosts} onChange={(e) => setDisc({ ...disc, third_party_hosts: e.target.value })} /></Field>
         </div>
+        <Disclosure className="mt-4" title="Advanced: unusual popups and extra hosts" hint="only if discovery reports a problem">
+          <div className="grid gap-3 md:grid-cols-3">
+            <Field label="Extra popup buttons to click (CSS selector, one per line)" hint="For a popup the platform does not recognise, e.g. #close-promo"><Textarea rows={3} value={disc.click_selectors} onChange={(e) => setDisc({ ...disc, click_selectors: e.target.value })} /></Field>
+            <Field label="Also the site's own hosts (one per line)" hint="e.g. a CDN that serves your files: assets.example-cdn.com. Their errors count as the site's."><Textarea rows={3} value={disc.first_party_hosts} onChange={(e) => setDisc({ ...disc, first_party_hosts: e.target.value })} /></Field>
+            <Field label="Always third-party hosts (one per line)" hint="Errors from these never fail a test (recorded as noise)."><Textarea rows={3} value={disc.third_party_hosts} onChange={(e) => setDisc({ ...disc, third_party_hosts: e.target.value })} /></Field>
+          </div>
+        </Disclosure>
       </Card>
       <Card title="Project access (overrides organization role for this project)">
         <Table head={["User", "Role", ""]} empty="Everyone uses their organization role.">

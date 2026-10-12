@@ -5,7 +5,7 @@ import { api } from "@/lib/api";
 import { ACTIVE_JOB, useApi } from "@/lib/hooks";
 import { useMe } from "@/components/AuthProvider";
 import { useProject } from "@/components/ProjectContext";
-import { Badge, Button, Card, Check, Empty, Field, Help, Input, Modal, Progress, Select, Spinner, StatusBadge, Table, Textarea, useAction } from "@/components/ui";
+import { Badge, Button, Card, Check, Empty, Field, Help, Input, Modal, Progress, Select, Spinner, StatusBadge, Table, Textarea, useAction , cx } from "@/components/ui";
 
 const CATS = ["functional", "validation", "negative", "boundary", "navigation", "security", "regression", "authentication", "session",
   "error_handling", "responsive", "api", "accessibility", "performance", "seo", "content", "links"];
@@ -26,6 +26,7 @@ export default function Tests() {
   const [gen, setGen] = useState(false);
   const [create, setCreate] = useState(false);
   const [grouped, setGrouped] = useState(true);
+  const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({});
   const { busy, run } = useAction();
   const activeGen = jobs.data?.find((j) => ["DISCOVERY", "TEST_GENERATION", "TEST_VALIDATION", "REQUIREMENT_PROCESSING"].includes(j.job_type) && ACTIVE_JOB.includes(j.status));
   const needConversion = (tests.data || []).filter((t) => (t.tags || []).includes("needs_conversion")).length;
@@ -39,6 +40,13 @@ export default function Tests() {
 
   const rows = tests.data || [];
   const allSel = rows.length > 0 && rows.every((t) => sel.has(t.id));
+  const selDrafts = rows.filter((t) => sel.has(t.id) && t.status === "draft").length;
+  const filtering = Object.values(filters).some(Boolean);
+  // A long plan opens as a list of test conditions; a short one, or a filtered one, shows its test cases straight away.
+  const groupOpen = (c: string) => openGroups[c] ?? (rows.length <= 30 || filtering);
+  const condOf = (t: any) => t.test_condition || "Other";
+  const conds = Array.from(new Set(rows.map(condOf)));
+  const setGroup = (c: string, on: boolean) => setSel((cur) => { const n = new Set(cur); rows.filter((t) => condOf(t) === c).forEach((t) => on ? n.add(t.id) : n.delete(t.id)); return n; });
   const toggle = (id: string) => setSel((s) => { const n = new Set(s); n.has(id) ? n.delete(id) : n.add(id); return n; });
   const conflicts = useMemo(() => summary.data?.validation_job?.output?.conflicts || [], [summary.data]);
   const val = summary.data?.validation_job?.output;
@@ -69,13 +77,16 @@ export default function Tests() {
       </Card>
       <Card title={`Test cases (${rows.length})`} actions={<>
         <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={grouped} onChange={(e) => setGrouped(e.target.checked)} /> Group by test condition</label>
+        {grouped && conds.length > 1 && <Button size="sm" variant="ghost" onClick={() => { const allOpen = conds.every(groupOpen); setOpenGroups(Object.fromEntries(conds.map((c) => [c, !allOpen]))); }}>{conds.every(groupOpen) ? "Collapse all" : "Expand all"}</Button>}
         {can("editor") && sel.size === 0 && rows.some((t) => t.status === "draft") && <Button size="sm" hint="Select all draft test cases for review and approval" onClick={() => setSel(new Set(rows.filter((t) => t.status === "draft" && !t.is_destructive).map((t) => t.id)))}>Select all drafts</Button>}
+        {sel.size > 0 && <span className="text-xs text-ink-muted">{sel.size} selected</span>}
+        {sel.size > 0 && <Button size="sm" variant="ghost" onClick={() => setSel(new Set())}>Clear selection</Button>}
         {can("editor") && sel.size > 0 && (
-        <Button size="sm" variant="primary" busy={busy === "approve"} onClick={() => run("approve", async () => {
-          const r = await api(`/projects/${project.id}/tests/approve`, { body: { test_case_ids: Array.from(sel) } });
+        <Button size="sm" variant="primary" busy={busy === "approve"} disabledReason={selDrafts === 0 ? "none of the selected test cases is a draft; only drafts wait for approval" : false} onClick={() => run("approve", async () => {
+          const r = await api(`/projects/${project.id}/tests/approve`, { body: { test_case_ids: rows.filter((t) => sel.has(t.id) && t.status === "draft").map((t) => t.id) } });
           setSel(new Set()); tests.reload();
           if (r.skipped.length) throw new Error(`${r.approved.length} approved; ${r.skipped.length} skipped: ${r.skipped.slice(0, 3).map((s: any) => s.test_id + " (" + s.reason + ")").join(", ")}`);
-        }, "Approved")}>Approve {sel.size} selected</Button>
+        }, "Approved")}>Approve {selDrafts} draft{selDrafts === 1 ? "" : "s"}</Button>
       )}</>}>
         <div className="mb-3 grid gap-2 md:grid-cols-5">
           <Input placeholder="Search title or ID" value={filters.q} onChange={(e) => setFilters({ ...filters, q: e.target.value })} />
@@ -86,13 +97,29 @@ export default function Tests() {
         </div>
         {!tests.data ? <Spinner /> : rows.length === 0 ? <Empty title="No test cases">Run discovery, then generate the test plan.</Empty> : (
           <Table head={[<input key="a" type="checkbox" aria-label="Select all" checked={allSel} onChange={() => setSel(allSel ? new Set() : new Set(rows.map((t) => t.id)))} />, "ID", "Test case", "Checks", "Category", "Prio", "Status", "Origin", "Conf.", "Flags"]}>
-            {(grouped ? [...rows].sort((a, b) => (a.test_condition || "~").localeCompare(b.test_condition || "~")) : rows).map((t, i, arr) => (<Fragment key={t.id}>
-              {grouped && (i === 0 || arr[i - 1].test_condition !== t.test_condition) && (
-                <tr className="bg-surface"><td colSpan={10} className="px-2 py-1.5 text-sm font-semibold">{t.test_condition || "Other"}
-                  <span className="ml-2 text-xs font-normal text-ink-muted">{arr.filter((x) => x.test_condition === t.test_condition).length} test case(s)</span></td></tr>)}
+            {(grouped ? [...rows].sort((a, b) => (a.test_condition || "~").localeCompare(b.test_condition || "~") || a.test_key.localeCompare(b.test_key)) : rows).map((t, i, arr) => (<Fragment key={t.id}>
+              {grouped && (i === 0 || condOf(arr[i - 1]) !== condOf(t)) && (() => {
+                const c = condOf(t), mine = arr.filter((x) => condOf(x) === c), open = groupOpen(c);
+                const failed = mine.filter((x) => x.status === "failed").length, drafts = mine.filter((x) => x.status === "draft").length;
+                const picked = mine.filter((x) => sel.has(x.id)).length;
+                return (
+                  <tr className="border-b border-line bg-surface">
+                    <td className="px-2 py-1.5"><input type="checkbox" aria-label={`Select all in ${c}`} checked={picked === mine.length} ref={(el) => { if (el) el.indeterminate = picked > 0 && picked < mine.length; }} onChange={() => setGroup(c, picked !== mine.length)} /></td>
+                    <td colSpan={9} className="p-0">
+                      <button type="button" aria-expanded={open} onClick={() => setOpenGroups((g) => ({ ...g, [c]: !open }))} className="flex w-full flex-wrap items-center gap-2 px-2 py-1.5 text-left text-sm hover:bg-line/40">
+                        <span aria-hidden className={cx("inline-block w-3 text-ink-muted transition-transform", open && "rotate-90")}>›</span>
+                        <span className="font-semibold">{c}</span>
+                        <span className="text-xs font-normal text-ink-muted">{mine.length} test case{mine.length === 1 ? "" : "s"}</span>
+                        {failed > 0 && <Badge tone="bad">{failed} failed</Badge>}
+                        {drafts > 0 && <Badge tone="warn">{drafts} draft{drafts === 1 ? "" : "s"}</Badge>}
+                      </button>
+                    </td>
+                  </tr>);
+              })()}
+              {(!grouped || groupOpen(condOf(t))) && (
               <tr key={t.id} className="border-b border-line last:border-0 hover:bg-surface">
                 <td className="px-2 py-1.5"><input type="checkbox" aria-label={`Select ${t.test_key}`} checked={sel.has(t.id)} onChange={() => toggle(t.id)} /></td>
-                <td className="mono px-2 py-1.5 text-xs"><Link className="text-brand" href={`/projects/${project.id}/tests/${t.id}`}>{t.test_key}</Link><div className="text-ink-muted">v{t.current_version}</div></td>
+                <td className="mono whitespace-nowrap px-2 py-1.5 text-xs"><Link className="text-brand" href={`/projects/${project.id}/tests/${t.id}`}>{t.test_key}</Link>{t.current_version > 1 && <span className="ml-1 text-ink-muted">v{t.current_version}</span>}</td>
                 <td className="px-2 py-1.5"><Link href={`/projects/${project.id}/tests/${t.id}`} className="hover:text-brand">{t.title}</Link>
                   {!grouped && t.test_condition && <div className="text-xs text-ink-muted">{t.test_condition}</div>}</td>
                 <td className="px-2 py-1.5 tabular-nums" title="Number of checks (verifications) this test case performs">{nChecks(t)}</td>
@@ -110,7 +137,7 @@ export default function Tests() {
                   {t.duplicate_of && <Badge>dup of {t.duplicate_of}</Badge>}
                   {(t.tags || []).includes("needs_conversion") && <Badge tone="warn" title="Imported without executable steps — use 'Convert with AI' or edit it">needs steps</Badge>}
                 </td>
-              </tr>
+              </tr>)}
             </Fragment>))}
           </Table>
         )}
