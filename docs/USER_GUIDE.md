@@ -117,7 +117,7 @@ Logins that need a one-time code, a CAPTCHA or an emailed link are never worked 
 
 ## 5. Run discovery
 
-1. Open **Discovery** and click **Start discovery** (or **Run everything** to continue through tests, run and report
+1. Open **Discovery** and click **Map the site only** (or **Run everything** to continue through tests, run and report
    without further clicks).
 2. When it finishes, the **Application Map — pages** card lists every page found; **Inspect** shows a page's elements.
    The map also records the kind of site, overlays it handled, controls that would change data (never clicked), and how
@@ -200,9 +200,9 @@ site or the test is wrong.
 ## 10. Download the reports
 
 - Both PDFs are produced automatically at the end of every run.
-- On the run page: **Client PDF** (for your client: no internal settings, AI cost or internal runs) and **Full PDF**
+- On the run page: **Download client report** (for your client: no internal settings, AI cost or internal runs) and **Full PDF**
   (for your team, with the AI audit trail). **Export JSON** gives the machine-readable report.
-- Every report of the project is also on **Reports**, with **Client PDF**, **Full PDF** and **JSON** for each version.
+- Every report of the project is also on **Reports**, with **Download client report**, **Full PDF** and **JSON** for each version.
 
 ---
 
@@ -211,7 +211,7 @@ site or the test is wrong.
 | Task | Before | Now |
 |---|---|---|
 | Decide a "needs review" result | not possible at all | **Runs → run → Needs review — your decision** |
-| Download the client version of a report | API only (`?audience=client`) | **Client PDF** buttons |
+| Download the client version of a report | API only (`?audience=client`) | **Download client report** buttons |
 | Cookie-banner choice, age gates, extra popup buttons | API only | **Settings → Discovery & popups** |
 | Pages sampled per template, discovery time limit | API only | **Settings → Discovery & popups** |
 | The site's own / third-party hosts | API only | **Settings → Discovery & popups** |

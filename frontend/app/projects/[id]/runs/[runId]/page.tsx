@@ -6,7 +6,7 @@ import { api, blobUrl, download } from "@/lib/api";
 import { ACTIVE_RUN, fmtDate, fmtMs, useApi } from "@/lib/hooks";
 import { useMe } from "@/components/AuthProvider";
 import { useProject } from "@/components/ProjectContext";
-import { Badge, Button, Callout, Card, Disclosure, Help, Input, Json, Menu, Modal, Progress, Select, SeverityBadge, Spinner, Stat, StatusBadge, Table, cx, useAction } from "@/components/ui";
+import { Badge, Button, Callout, Card, Disclosure, Help, Input, Json, Menu, Modal, Progress, Select, SeverityBadge, Spinner, Stat, StatusBadge, Table, cx, useAction, useConfirm } from "@/components/ui";
 
 export default function RunPage() {
   return <Suspense><RunDetail /></Suspense>;
@@ -34,6 +34,7 @@ function RunDetail() {
   const [openResult, setOpenResult] = useState<string | null>(params.get("result"));
   const compareBase = params.get("compare");
   const { busy, run: act } = useAction();
+  const ask = useConfirm();
 
   useEffect(() => { if (run && !active) { results.reload(); analysis.reload(); recs.reload(); reports.reload(); insights.reload(); } }, [run?.status]); // eslint-disable-line react-hooks/exhaustive-deps
   if (!prog.data) return <Spinner />;
@@ -65,10 +66,10 @@ function RunDetail() {
         <h2 className="mono text-lg font-semibold">{run.run_key}</h2><StatusBadge status={run.status} />
         {run.parent_run_id && <Link className="text-xs text-brand" href={`/projects/${project.id}/runs/${run.parent_run_id}`}>re-run of {run.config.parent_run_key}</Link>}
         <div className="ml-auto flex flex-wrap gap-2">
-          {can("editor") && active && <Button variant="danger" busy={busy === "cancel"} onClick={() => act("cancel", () => api(`/runs/${runId}/cancel`, { method: "POST" }).then(prog.reload), "Cancellation requested")} hint="Stop after the tests currently running; finished results are kept and a report is still produced">Cancel run</Button>}
+          {can("editor") && active && <Button variant="danger" busy={busy === "cancel"} onClick={async () => (await ask({ title: "Stop this run?", body: "Tests that are running now finish; the rest are not run. You can resume it later.", confirmLabel: "Stop run" })) && act("cancel", () => api(`/runs/${runId}/cancel`, { method: "POST" }).then(prog.reload), "Cancellation requested")} hint="Stop after the tests currently running; finished results are kept and a report is still produced">Cancel run</Button>}
           {can("editor") && !active && run.status === "cancelled" && <Button busy={busy === "resume"} onClick={() => act("resume", () => api(`/runs/${runId}/resume`, { method: "POST" }).then(prog.reload), "Resumed")} hint="Run only the tests that were not executed; completed results stay untouched">Resume</Button>}
-          {can("editor") && !active && (run.failed + run.blocked > 0) && <Button busy={busy === "rerun"} onClick={() => doRerun("failed")} hint="Start a new run with only the failed and blocked test cases, then compare with this run">Re-run failed</Button>}
-          {latestReport?.has_client_pdf && <Button variant="primary" onClick={() => act("cpdf", () => download(`/reports/${latestReport.id}/download?format=pdf&audience=client`, `qa-report-${run.run_key}-client.pdf`))} hint="The report for your client: no internal settings, AI cost or internal runs">Client PDF</Button>}
+          {can("editor") && !active && (run.failed + run.blocked > 0) && <Button busy={busy === "rerun"} onClick={() => doRerun("failed")} hint="Start a new run with only the failed and blocked test cases, then compare with this run">Run failed tests again</Button>}
+          {latestReport?.has_client_pdf && <Button variant="primary" onClick={() => act("cpdf", () => download(`/reports/${latestReport.id}/download?format=pdf&audience=client`, `qa-report-${run.run_key}-client.pdf`))} hint="The report for your client: no internal settings, AI cost or internal runs">Download client report</Button>}
           {!active && <Menu items={[
             can("editor") && { label: "Re-run all tests", hint: "A new run with every test case of this run", onClick: () => doRerun("all") },
             can("editor") && (run.failed + run.blocked > 0) && { label: "Explain failures again", hint: "Ask the AI to analyse the failures of this run once more",
@@ -202,8 +203,8 @@ function RunDetail() {
                 <td className="px-2 py-1.5">v{r.version}</td><td className="px-2 py-1.5"><StatusBadge status={r.status} />{r.error && <div className="text-xs text-critical">{r.error}</div>}</td>
                 <td className="px-2 py-1.5">{r.summary?.overall_status}</td><td className="px-2 py-1.5 text-xs">{fmtDate(r.generated_at)}</td>
                 <td className="px-2 py-1.5 text-right">
-                  {r.has_pdf && <Button size="sm" variant="ghost" onClick={() => act("p" + r.id, () => download(`/reports/${r.id}/download?format=pdf`, `qa-report-${run.run_key}-v${r.version}.pdf`))}>PDF</Button>}
-                  {r.has_json && <Button size="sm" variant="ghost" onClick={() => act("j" + r.id, () => download(`/reports/${r.id}/download?format=json`, `qa-report-${run.run_key}-v${r.version}.json`))}>JSON</Button>}
+                  {r.has_pdf && <Button hint="Download this version of the report as a PDF" size="sm" variant="ghost" onClick={() => act("p" + r.id, () => download(`/reports/${r.id}/download?format=pdf`, `qa-report-${run.run_key}-v${r.version}.pdf`))}>PDF</Button>}
+                  {r.has_json && <Button hint="Download this version of the report as data" size="sm" variant="ghost" onClick={() => act("j" + r.id, () => download(`/reports/${r.id}/download?format=json`, `qa-report-${run.run_key}-v${r.version}.json`))}>JSON</Button>}
                 </td>
               </tr>
             ))}
@@ -358,7 +359,7 @@ function ResultModal({ resultId, onClose, onRerun }: { resultId: string; onClose
           <div className="ml-auto flex gap-2">
             <Link className="text-sm text-brand" href={`/projects/${project.id}/tests/${o.test_case_id}`}>Open test case</Link>
             {can("editor") && <Button size="sm" onClick={() => onRerun(o.test_case_id)} hint="Run just this test case again in a new run">Re-run this test</Button>}
-            {can("editor") && failing && <Button size="sm" busy={busy === "an"} onClick={() => run("an", async () => { await api(`/results/${resultId}/analyze`, { method: "POST" }); setTimeout(reload, 4000); }, "Analysis requested")}>Analyze</Button>}
+            {can("editor") && failing && <Button hint="Ask the AI to explain why this test failed" size="sm" busy={busy === "an"} onClick={() => run("an", async () => { await api(`/results/${resultId}/analyze`, { method: "POST" }); setTimeout(reload, 4000); }, "Analysis requested")}>Analyze</Button>}
             {can("editor") && failing && <Button size="sm" busy={busy === "reg"} onClick={() => run("reg", () => api(`/results/${resultId}/regression-test`, { method: "POST" }), "Regression test created (draft)")} hint="Save this scenario as a regression test case (draft) to keep checking it in future runs">Create regression test</Button>}
           </div>
         </div>
@@ -496,13 +497,13 @@ function ReviewDecisions({ runId, canEdit }: { runId: string; canEdit: boolean }
               {o.review ? (
                 <div><Badge tone={o.review.decision === "defect" ? "bad" : "info"}>{o.review.decision === "defect" ? "Site is wrong: confirmed defect" : "Test is wrong: test issue"}</Badge>
                   <div className="text-xs text-ink-muted">{o.review.by} · {fmtDate(o.review.at)}{o.review.note ? ` · ${o.review.note}` : ""}</div>
-                  {canEdit && <Button size="sm" variant="ghost" busy={busy === o.result_id + "undo"} onClick={() => undo(o)}>Undo</Button>}</div>
+                  {canEdit && <Button hint="Remove your decision so the result needs review again" size="sm" variant="ghost" busy={busy === o.result_id + "undo"} onClick={() => undo(o)}>Undo</Button>}</div>
               ) : canEdit ? (
                 <div className="space-y-1">
                   <Input placeholder="Note (optional)" value={notes[o.result_id] || ""} onChange={(e) => setNotes({ ...notes, [o.result_id]: e.target.value })} />
                   <div className="flex flex-wrap gap-1">
-                    <Button size="sm" variant="danger" busy={busy === o.result_id + "defect"} onClick={() => decide(o, "defect")}>Site is wrong (defect)</Button>
-                    <Button size="sm" busy={busy === o.result_id + "test_issue"} onClick={() => decide(o, "test_issue")}>Test is wrong (test issue)</Button>
+                    <Button hint="Record that the website is wrong: the result counts as a confirmed defect in the next report" size="sm" variant="danger" busy={busy === o.result_id + "defect"} onClick={() => decide(o, "defect")}>Site is wrong (defect)</Button>
+                    <Button hint="Record that the test is wrong: the result does not count against the website" size="sm" busy={busy === o.result_id + "test_issue"} onClick={() => decide(o, "test_issue")}>Test is wrong (test issue)</Button>
                   </div></div>
               ) : <span className="text-ink-muted">Open</span>}
             </td>

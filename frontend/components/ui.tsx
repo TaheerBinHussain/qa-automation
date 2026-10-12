@@ -21,18 +21,38 @@ export function Button({ variant = "secondary", busy, size = "md", className, ch
     danger: "bg-white text-critical border-critical/40 hover:bg-red-50",
     ghost: "bg-transparent border-transparent text-ink-soft hover:bg-surface",
   }[variant];
-  return (
+  const button = (
     <button
       className={cx("inline-flex items-center gap-2 rounded-md border font-medium transition disabled:opacity-50 disabled:cursor-not-allowed",
         size === "sm" ? "px-2.5 py-1 text-xs" : "px-3.5 py-2 text-sm", styles, className)}
       disabled={isDisabled}
-      title={tip}
       aria-label={typeof children === "string" ? undefined : tip}
+      aria-description={typeof children === "string" ? tip : undefined}
       {...rest}
     >
       {busy && <Spinner small />}
       {children}
     </button>
+  );
+  if (!tip) return button;
+  return <Tip text={tip}>{button}</Tip>;
+}
+
+/** Shows `text` under its child at once, on hover and on keyboard focus, and keeps it inside the window. */
+function Tip({ text, children }: { text: string; children: React.ReactNode }) {
+  const [side, setSide] = useState<"center" | "left" | "right">("center");
+  const place = (e: React.SyntheticEvent<HTMLSpanElement>) => {
+    const r = e.currentTarget.getBoundingClientRect(), mid = r.left + r.width / 2;
+    setSide(mid > window.innerWidth - 160 ? "right" : mid < 160 ? "left" : "center");
+  };
+  return (
+    <span className="group/tip relative inline-flex" onMouseEnter={place} onFocus={place}>
+      {children}
+      <span role="tooltip" className={cx("pointer-events-none absolute top-full z-50 mt-1.5 hidden w-max max-w-[18rem] rounded-md bg-ink px-2.5 py-1.5 text-left text-xs font-normal leading-snug text-white shadow-lg",
+        "group-hover/tip:block group-focus-within/tip:block", side === "center" ? "left-1/2 -translate-x-1/2" : side === "right" ? "right-0" : "left-0")}>
+        {text}
+      </span>
+    </span>
   );
 }
 
@@ -340,3 +360,20 @@ export function Confirm({ open, title, children, confirmLabel, danger, busy, onC
     </Modal>
   );
 }
+
+type Ask = { title: string; body?: React.ReactNode; confirmLabel?: string; danger?: boolean };
+const ConfirmCtx = createContext<(a: Ask) => Promise<boolean>>(async () => false);
+/** One confirmation dialog for the whole app: `if (await ask({ title, body, confirmLabel })) …`. */
+export function ConfirmProvider({ children }: { children: React.ReactNode }) {
+  const [st, setSt] = useState<(Ask & { resolve: (v: boolean) => void }) | null>(null);
+  const ask = useCallback((a: Ask) => new Promise<boolean>((resolve) => setSt({ ...a, resolve })), []);
+  const done = (v: boolean) => { st?.resolve(v); setSt(null); };
+  return (
+    <ConfirmCtx.Provider value={ask}>
+      {children}
+      <Confirm open={!!st} title={st?.title || ""} confirmLabel={st?.confirmLabel || "Confirm"} danger={st?.danger ?? true}
+        onConfirm={() => done(true)} onClose={() => done(false)}>{st?.body}</Confirm>
+    </ConfirmCtx.Provider>
+  );
+}
+export const useConfirm = () => useContext(ConfirmCtx);

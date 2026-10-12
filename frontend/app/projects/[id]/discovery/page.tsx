@@ -4,7 +4,7 @@ import { api, blobUrl } from "@/lib/api";
 import { ACTIVE_JOB, fmtDate, fmtMs, useApi } from "@/lib/hooks";
 import { useMe } from "@/components/AuthProvider";
 import { useProject } from "@/components/ProjectContext";
-import { Badge, Button, Callout, Card, Check, Empty, Help, Json, Modal, Progress, Select, Spinner, Stat, StatusBadge, Table, useAction, Disclosure } from "@/components/ui";
+import { Badge, Button, Callout, Card, Check, Empty, Help, Json, Modal, Progress, Select, Spinner, Stat, StatusBadge, Table, useAction, Disclosure, useConfirm } from "@/components/ui";
 
 export default function Discovery() {
   const { project } = useProject();
@@ -13,17 +13,26 @@ export default function Discovery() {
   const [sel, setSel] = useState<string | null>(null);
   const [autoGen, setAutoGen] = useState(true);
   const { busy, run } = useAction();
+  const ask = useConfirm();
   const current = list.data?.find((d) => d.id === sel) || list.data?.[0];
+  const running = !!list.data?.some((d) => ["queued", "running"].includes(d.status));
+  const live = (project.settings?.environment_type ?? "production") === "production";
+  const busyReason = running ? "a discovery is already running; wait for it or cancel it below" : false;
   return (
     <div className="space-y-4">
       <Card title="Application discovery" actions={can("editor") && (
-        <div className="flex items-center gap-3">
-          <Check label="Generate tests when done" checked={autoGen} onChange={setAutoGen} />
-          <Button variant="primary" busy={busy === "all"} onClick={() => run("all", async () => { await api(`/projects/${project.id}/discovery`, { body: { auto_generate: true, auto_run: true } }); setSel(null); list.reload(); }, "Started: discovery, then tests, then a run and its report")} hint="No manual step: map the site, generate and auto-approve the tests, run them and produce the report (unless this project holds tests for review)">Run everything</Button>
-          <Button busy={busy === "start"} onClick={() => run("start", async () => { await api(`/projects/${project.id}/discovery`, { body: { auto_generate: autoGen } }); setSel(null); list.reload(); }, "Discovery started")} hint="Open the site in an isolated browser, map pages, elements and forms, and safely click buttons to learn its behaviour">Start discovery</Button>
+        <div className="flex flex-wrap items-center justify-end gap-3">
+          <Check label="Also write tests" checked={autoGen} onChange={setAutoGen} />
+          <Button variant="primary" busy={busy === "all"} disabledReason={busyReason} onClick={async () => (await ask({ title: "Test this site now?", danger: false, confirmLabel: "Run everything",
+            body: <>The platform maps the site, writes the tests, runs them and builds the report, with no further step. This usually takes 15 to 40 minutes.
+              {live ? " The site is treated as live: nothing is bought, sent or created on it." : " This project is not marked as a live site, so tests may send forms and create data."}</> })) && run("all", async () => { await api(`/projects/${project.id}/discovery`, { body: { auto_generate: true, auto_run: true } }); setSel(null); list.reload(); }, "Started: discovery, then tests, then a run and its report")} hint="No manual step: map the site, generate and auto-approve the tests, run them and produce the report (unless this project holds tests for review)">Run everything</Button>
+          <Button busy={busy === "start"} disabledReason={busyReason} onClick={() => run("start", async () => { await api(`/projects/${project.id}/discovery`, { body: { auto_generate: autoGen } }); setSel(null); list.reload(); }, "Discovery started")} hint="Open the site in an isolated browser, map pages, elements and forms, and safely click buttons to learn its behaviour">Map the site only</Button>
         </div>
       )}>
-        <p className="text-sm text-ink-muted">An isolated browser crawls the target within the configured scope, maps pages, interactive elements, forms, observable validation, navigation, network/API calls and console errors, and produces the normalized Application Map. Destructive controls and logout links are never followed; out-of-scope requests are blocked.</p>
+        <dl className="grid gap-x-6 gap-y-1 text-sm sm:grid-cols-[auto_1fr]">
+          <dt className="font-medium">Run everything</dt><dd className="text-ink-muted">Maps the site, writes the tests, runs them and builds the report. One click, nothing else to do.</dd>
+          <dt className="font-medium">Map the site only</dt><dd className="text-ink-muted">Opens the site in an isolated browser and records its pages, forms and buttons, then stops (and writes tests if the box is ticked). Nothing is bought, sent or deleted.</dd>
+        </dl>
         {list.data && list.data.length > 1 && (
           <div className="mt-3 max-w-md"><Select value={current?.id} onChange={(e) => setSel(e.target.value)}>
             {list.data.map((d) => <option key={d.id} value={d.id}>{fmtDate(d.created_at)} — {d.status} ({d.pages_found} pages)</option>)}
@@ -43,9 +52,10 @@ function DiscoveryDetail({ dr }: { dr: any }) {
   const [page, setPage] = useState<any>(null);
   const [raw, setRaw] = useState(false);
   const { run } = useAction();
+  const ask = useConfirm();
   return (
     <div className="space-y-4">
-      <Card title={<span className="flex items-center gap-2">Discovery run <StatusBadge status={dr.status} /></span>} actions={active && <Button size="sm" variant="danger" onClick={() => run("c", () => api(`/discovery/${dr.id}/cancel`, { method: "POST" }))} hint="Stop mapping; pages found so far are kept">Cancel</Button>}>
+      <Card title={<span className="flex items-center gap-2">Discovery run <StatusBadge status={dr.status} /></span>} actions={active && <Button size="sm" variant="danger" onClick={async () => (await ask({ title: "Stop this discovery?", body: "Pages mapped so far are kept, but tests cannot be generated from a stopped discovery: you would have to start it again.", confirmLabel: "Stop discovery" })) && run("c", () => api(`/discovery/${dr.id}/cancel`, { method: "POST" }))} hint="Stop mapping; pages found so far are kept">Cancel</Button>}>
         {active && job.data && <Progress value={job.data.progress} label={job.data.progress_message || job.data.status} />}
         <div className="mt-3 grid grid-cols-2 gap-3 md:grid-cols-5">
           <Stat label="Pages" value={dr.pages_found} /><Stat label="Elements" value={dr.elements_found} /><Stat label="Forms" value={dr.forms_found} />
@@ -67,7 +77,7 @@ function DiscoveryDetail({ dr }: { dr: any }) {
             {map.data.ai_insights?.application_summary && <div className="mt-3 rounded border border-violet-200 bg-violet-50 p-2 text-sm"><Badge tone="ai">AI summary</Badge> {map.data.ai_insights.application_summary}</div>}
             {map.data.api_endpoints?.length > 0 && <Disclosure className="mt-4" title="Requests the site made" count={map.data.api_endpoints.length} hint="technical detail"><ul className="mono space-y-0.5 break-all text-xs">{map.data.api_endpoints.map((e: any) => <li key={e.method + e.path}>{e.method} {e.path} → {e.statuses.join(",")}</li>)}</ul></Disclosure>}
           </Card>
-          <Card title={`Pages mapped (${pages.data?.length ?? 0})`} className="lg:order-1 lg:col-span-2" actions={<Button size="sm" variant="ghost" onClick={() => setRaw(true)}>Raw JSON</Button>}>
+          <Card title={`Pages mapped (${pages.data?.length ?? 0})`} className="lg:order-1 lg:col-span-2" actions={<Button hint="The complete map of the site as data, for developers" size="sm" variant="ghost" onClick={() => setRaw(true)}>Technical data</Button>}>
             <Table head={["Page", "Route", "Title", "Kinds", "Auth", "Forms", "Errors", ""]}>
               {pages.data?.map((p) => (
                 <tr key={p.id} className="border-b border-line last:border-0">
@@ -78,7 +88,7 @@ function DiscoveryDetail({ dr }: { dr: any }) {
                   <td className="px-2 py-1.5">{p.requires_auth ? <Badge tone="info">login</Badge> : ""}</td>
                   <td className="px-2 py-1.5">{p.forms}</td>
                   <td className="px-2 py-1.5">{p.console_errors + p.network_errors > 0 ? <Badge tone="bad">✕ {p.console_errors + p.network_errors}</Badge> : ""}</td>
-                  <td className="px-2 py-1.5 text-right"><Button size="sm" variant="ghost" onClick={() => setPage({ ...p, detail: map.data.pages.find((x: any) => x.page_key === p.page_key) })}>Inspect</Button></td>
+                  <td className="px-2 py-1.5 text-right"><Button hint="See this page’s screenshot, forms and what its buttons do" size="sm" variant="ghost" onClick={() => setPage({ ...p, detail: map.data.pages.find((x: any) => x.page_key === p.page_key) })}>Inspect</Button></td>
                 </tr>
               ))}
             </Table>

@@ -6,7 +6,7 @@ import { fmtDate, useApi } from "@/lib/hooks";
 import { useMe } from "@/components/AuthProvider";
 import { useProject } from "@/components/ProjectContext";
 import { RecordLogin } from "@/components/RecordLogin";
-import { Badge, Button, Callout, Card, Check, ErrorBox, Field, Help, Input, Modal, PageIntro, Select, Spinner, Table, Textarea, useAction } from "@/components/ui";
+import { Badge, Button, Callout, Card, Check, ErrorBox, Field, Help, Input, Modal, PageIntro, Select, Spinner, Table, Textarea, useAction, useConfirm } from "@/components/ui";
 
 export default function SetupPage() {
   return <Suspense><Setup /></Suspense>;
@@ -74,8 +74,9 @@ function Environments({ envs, creds, reload }: { envs: any[]; creds: any[]; relo
   const { can } = useMe();
   const [edit, setEdit] = useState<any | null>(null);
   const { busy, run } = useAction();
+  const ask = useConfirm();
   return (
-    <Card title="Environments" actions={can("editor") && <Button size="sm" onClick={() => setEdit({ name: "", base_url: "", browser: "chromium", viewport_width: 1366, viewport_height: 768, is_default: envs.length === 0, credential_id: null })}>Add environment</Button>}>
+    <Card title="Environments" actions={can("editor") && <Button hint="Add another copy of the site (for example staging) with its own address and login" size="sm" onClick={() => setEdit({ name: "", base_url: "", browser: "chromium", viewport_width: 1366, viewport_height: 768, is_default: envs.length === 0, credential_id: null })}>Add environment</Button>}>
       <Table head={["Name", "Base URL", "Browser / viewport", "Auth", ""]} empty="Add an environment (e.g. staging) with its base URL.">
         {envs.map((e) => (
           <tr key={e.id} className="border-b border-line last:border-0">
@@ -85,7 +86,7 @@ function Environments({ envs, creds, reload }: { envs: any[]; creds: any[]; relo
             <td className="px-2 py-2">{creds.find((c) => c.id === e.credential_id)?.name || <span className="text-ink-muted">none</span>}</td>
             <td className="px-2 py-2 text-right">
               {can("editor") && <Button size="sm" variant="ghost" onClick={() => setEdit(e)}>Edit</Button>}
-              {can("admin") && <Button size="sm" variant="ghost" busy={busy === e.id} onClick={() => confirm(`Delete environment ${e.name}?`) && run(e.id, () => api(`/environments/${e.id}`, { method: "DELETE" }).then(reload))}>Delete</Button>}
+              {can("admin") && <Button size="sm" variant="ghost" busy={busy === e.id} onClick={async () => (await ask({ title: `Delete environment ${e.name}?`, body: "Its targets and saved login go with it.", confirmLabel: "Delete environment" })) && run(e.id, () => api(`/environments/${e.id}`, { method: "DELETE" }).then(reload))}>Delete</Button>}
             </td>
           </tr>
         ))}
@@ -134,8 +135,9 @@ function Targets({ targets, envs, reload }: { targets: any[]; envs: any[]; reloa
   const [edit, setEdit] = useState<any | null>(null);
   const [auth, setAuth] = useState<any | null>(null);
   const { busy, run } = useAction();
+  const ask = useConfirm();
   return (
-    <Card title="Target URL, scope & authorization" actions={can("editor") && envs.length > 0 && <Button size="sm" onClick={() => setEdit({ environment_id: envs[0].id, url: envs[0].base_url, target_type: "public_url", allowed_domains: [], excluded_paths: [], max_pages: 25, max_depth: 3, respect_robots: true, allow_form_probing: true, allow_destructive_discovery: false })}>Add target</Button>}>
+    <Card title="Target URL, scope & authorization" actions={can("editor") && envs.length > 0 && <Button hint="Add another address to test in this project" size="sm" onClick={() => setEdit({ environment_id: envs[0].id, url: envs[0].base_url, target_type: "public_url", allowed_domains: [], excluded_paths: [], max_pages: 25, max_depth: 3, respect_robots: true, allow_form_probing: true, allow_destructive_discovery: false })}>Add target</Button>}>
       {targets.length === 0 && <p className="text-sm text-ink-muted">Add the URL to test. Only hosts in its allowlist can ever be contacted during discovery or runs.</p>}
       <div className="space-y-3">
         {targets.map((t) => (
@@ -154,9 +156,9 @@ function Targets({ targets, envs, reload }: { targets: any[]; envs: any[]; reloa
               {t.authorization_confirmed && <div className="sm:col-span-2">Authorized {fmtDate(t.authorization_confirmed_at)}: “{t.authorization_statement}”</div>}
             </div>
             <div className="mt-2 flex flex-wrap gap-2">
-              {can("editor") && <Button size="sm" onClick={() => setEdit(t)}>Edit scope</Button>}
-              {can("admin") && !t.authorization_confirmed && <Button size="sm" variant="primary" onClick={() => setAuth(t)}>Confirm authorization</Button>}
-              {can("admin") && t.authorization_confirmed && <Button size="sm" variant="ghost" busy={busy === "rev" + t.id} onClick={() => run("rev" + t.id, () => api(`/targets/${t.id}/revoke-authorization`, { method: "POST" }).then(reload), "Authorization revoked")}>Revoke authorization</Button>}
+              {can("editor") && <Button hint="Change the start address, allowed domains, page limits and excluded paths" size="sm" onClick={() => setEdit(t)}>Edit scope</Button>}
+              {can("admin") && !t.authorization_confirmed && <Button hint="Confirm that you own this site or have written permission to test it. Nothing runs without it" size="sm" variant="primary" onClick={() => setAuth(t)}>Confirm authorization</Button>}
+              {can("admin") && t.authorization_confirmed && <Button hint="Withdraw the permission: discovery and runs stop being possible" size="sm" variant="ghost" busy={busy === "rev" + t.id} onClick={async () => (await ask({ title: "Revoke the authorization to test this site?", body: "Discovery and runs stop being possible until someone confirms it again.", confirmLabel: "Revoke authorization" })) && run("rev" + t.id, () => api(`/targets/${t.id}/revoke-authorization`, { method: "POST" }).then(reload), "Authorization revoked")}>Revoke authorization</Button>}
               {can("editor") && <Button size="sm" variant="ghost" busy={busy === "ver" + t.id} onClick={() => run("ver" + t.id, async () => {
                 const r = await api(`/targets/${t.id}/verify`, { method: "POST" });
                 reload();
@@ -226,7 +228,7 @@ function AuthorizeForm({ target, onClose, onSaved }: any) {
         <p className="text-xs text-ink-muted">Your name, time and IP address are recorded in the audit log.</p>
         <div className="flex justify-end gap-2">
           <Button onClick={onClose}>Cancel</Button>
-          <Button variant="primary" disabled={!ok} busy={busy} onClick={async () => {
+          <Button hint="Confirm that you own this site or have written permission to test it. Nothing runs without it" variant="primary" disabled={!ok} busy={busy} onClick={async () => {
             setBusy(true); setError(null);
             try { await api(`/targets/${target.id}/authorize`, { body: { confirm: true, statement } }); onSaved(); }
             catch (e: any) { setError(e.message); } finally { setBusy(false); }
@@ -249,12 +251,13 @@ function Credentials({ creds, envs, reload }: { creds: any[]; envs: any[]; reloa
   const [form, setForm] = useState<any | null>(null);
   const [recording, setRecording] = useState(false);
   const { busy, run } = useAction();
+  const ask = useConfirm();
   const stale = creds.filter((c) => c.auth_type === "recorded" && c.last_verification_status === "needs re-recording");
   return (
-    <Card title="Credentials" actions={can("editor") && <div className="flex gap-2"><Button size="sm" variant="primary" onClick={() => setRecording(true)}>Record login</Button><Button size="sm" onClick={() => setForm({})}>Add credential</Button></div>}>
+    <Card title="Credentials" actions={can("editor") && <div className="flex gap-2"><Button hint="Sign in once in a browser shown here; the platform keeps the session and repeats your steps when it expires" size="sm" variant="primary" onClick={() => setRecording(true)}>Record login</Button><Button hint="Other ways to sign in: HTTP Basic, an API token, session cookies or a saved browser session" size="sm" onClick={() => setForm({})}>Add credential</Button></div>}>
       <p className="mb-3 text-xs text-ink-muted">Secrets are encrypted in the secret store, never shown again, never logged and never sent to the AI. Tests reference them as <span className="mono">{"{{credential.username}}"}</span> / <span className="mono">{"{{credential.password}}"}</span>.</p>
       <p className="mb-3 text-xs text-ink-muted"><b>Record login</b> is the recommended way to test signed-in pages: you sign in once in a browser shown here, and every run checks and, when needed, renews that session without guessing.</p>
-      {stale.length > 0 && <Callout tone="bad" title="Record the login again" action={can("editor") && <Button size="sm" onClick={() => setRecording(true)}>Record login</Button>}>
+      {stale.length > 0 && <Callout tone="bad" title="Record the login again" action={can("editor") && <Button hint="Sign in once in a browser shown here; the platform keeps the session and repeats your steps when it expires" size="sm" onClick={() => setRecording(true)}>Record login</Button>}>
         The recorded login &ldquo;{stale[0].name}&rdquo; no longer works: its session has ended and repeating the recorded steps did not sign in (the password or the login page may have changed). Runs that need a signed-in user are not valid until it is recorded again.</Callout>}
       <Table head={["Name", "Type", "Config", "Last verified", ""]} empty="No credentials. Record a login or add one to test signed-in areas.">
         {creds.map((c) => (
@@ -273,9 +276,9 @@ function Credentials({ creds, envs, reload }: { creds: any[]; envs: any[]; reloa
                 return r;
               }, "Credential works — session established")}>Test login</Button>}
               {can("editor") && (c.auth_type === "recorded"
-                ? <Button size="sm" variant="ghost" onClick={() => setRecording(true)}>Record again</Button>
-                : <Button size="sm" variant="ghost" onClick={() => setForm({ rotate: c })}>Rotate</Button>)}
-              {can("editor") && <Button size="sm" variant="ghost" busy={busy === "d" + c.id} onClick={() => confirm("Delete this credential?") && run("d" + c.id, () => api(`/credentials/${c.id}`, { method: "DELETE" }).then(reload))}>Delete</Button>}
+                ? <Button hint="Replace the saved login by signing in once more" size="sm" variant="ghost" onClick={() => setRecording(true)}>Record again</Button>
+                : <Button hint="Replace the stored secret with a new one" size="sm" variant="ghost" onClick={() => setForm({ rotate: c })}>Rotate</Button>)}
+              {can("editor") && <Button size="sm" variant="ghost" busy={busy === "d" + c.id} onClick={async () => (await ask({ title: "Delete this login?", body: "Signed-in areas are not tested until a login is recorded again.", confirmLabel: "Delete login" })) && run("d" + c.id, () => api(`/credentials/${c.id}`, { method: "DELETE" }).then(reload))}>Delete</Button>}
             </td>
           </tr>
         ))}

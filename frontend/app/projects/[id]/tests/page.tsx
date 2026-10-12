@@ -80,7 +80,7 @@ export default function Tests() {
         {grouped && conds.length > 1 && <Button size="sm" variant="ghost" onClick={() => { const allOpen = conds.every(groupOpen); setOpenGroups(Object.fromEntries(conds.map((c) => [c, !allOpen]))); }}>{conds.every(groupOpen) ? "Collapse all" : "Expand all"}</Button>}
         {can("editor") && sel.size === 0 && rows.some((t) => t.status === "draft") && <Button size="sm" hint="Select all draft test cases for review and approval" onClick={() => setSel(new Set(rows.filter((t) => t.status === "draft" && !t.is_destructive).map((t) => t.id)))}>Select all drafts</Button>}
         {sel.size > 0 && <span className="text-xs text-ink-muted">{sel.size} selected</span>}
-        {sel.size > 0 && <Button size="sm" variant="ghost" onClick={() => setSel(new Set())}>Clear selection</Button>}
+        {sel.size > 0 && <Button hint="Untick every selected test case" size="sm" variant="ghost" onClick={() => setSel(new Set())}>Clear selection</Button>}
         {can("editor") && sel.size > 0 && (
         <Button size="sm" variant="primary" busy={busy === "approve"} disabledReason={selDrafts === 0 ? "none of the selected test cases is a draft; only drafts wait for approval" : false} onClick={() => run("approve", async () => {
           const r = await api(`/projects/${project.id}/tests/approve`, { body: { test_case_ids: rows.filter((t) => sel.has(t.id) && t.status === "draft").map((t) => t.id) } });
@@ -161,7 +161,7 @@ function GenerateModal({ open, onClose, onStarted }: any) {
         <Check label="Include rule-based baseline coverage" hint="Deterministic smoke, navigation, validation and boundary tests alongside AI tests" checked={f.include_baseline} onChange={(v) => setF({ ...f, include_baseline: v })} />
         <Check label="Regenerate: replace un-approved machine drafts" hint="Approved, manual and imported tests are kept" checked={f.replace_drafts} onChange={(v) => setF({ ...f, replace_drafts: v })} />
         <div className="flex justify-end gap-2"><Button onClick={onClose}>Cancel</Button>
-          <Button variant="primary" busy={busy === "g"} onClick={() => run("g", async () => { await api(`/projects/${project.id}/tests/${f.replace_drafts ? "regenerate" : "generate"}`, { body: f }); onStarted(); }, "Generation started")}>Generate</Button></div>
+          <Button hint="Start creating test cases now" variant="primary" busy={busy === "g"} onClick={() => run("g", async () => { await api(`/projects/${project.id}/tests/${f.replace_drafts ? "regenerate" : "generate"}`, { body: f }); onStarted(); }, "Generation started")}>Generate</Button></div>
       </div>
     </Modal>
   );

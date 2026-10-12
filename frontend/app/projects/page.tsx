@@ -20,7 +20,7 @@ export default function ProjectsPage() {
           <p className="text-sm text-ink-muted">Each project tests one application — a live website or uploaded website code — across its environments.</p>
         </div>
         <label className="flex items-center gap-1 text-sm text-ink-muted"><input type="checkbox" checked={showArchived} onChange={(e) => setShowArchived(e.target.checked)} /> Show archived</label>
-        {can("editor") && <Button variant="primary" onClick={() => setOpen(true)}>New project</Button>}
+        {can("editor") && <Button hint="Set up testing for another website" variant="primary" onClick={() => setOpen(true)}>New project</Button>}
       </div>
       <ErrorBox error={error} />
       {loading && <Spinner />}

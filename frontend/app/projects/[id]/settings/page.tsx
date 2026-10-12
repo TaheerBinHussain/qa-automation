@@ -1,11 +1,11 @@
 "use client";
 import { useRouter } from "next/navigation";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "@/lib/api";
 import { useApi } from "@/lib/hooks";
 import { useMe } from "@/components/AuthProvider";
 import { useProject } from "@/components/ProjectContext";
-import { Button, Card, Check, Field, Input, Select, Table, Textarea, useAction, Disclosure } from "@/components/ui";
+import { Badge, Button, Card, Check, Field, Input, Select, Table, Textarea, useAction, Disclosure, useConfirm } from "@/components/ui";
 
 export default function ProjectSettings() {
   const { project, reload } = useProject();
@@ -16,6 +16,7 @@ export default function ProjectSettings() {
   const orgMembers = useApi<any[]>(`/org/members`);
   const [pm, setPm] = useState({ user_id: "", role: "editor" });
   const { busy, run } = useAction();
+  const ask = useConfirm();
   const editable = can("editor");
   const num = (k: string) => (e: any) => setF({ ...f, [k]: e.target.value === "" ? "" : +e.target.value });
   // Safe by default: projects created before safe mode existed are treated as production.
@@ -37,15 +38,26 @@ export default function ProjectSettings() {
     third_party_hosts: (project.settings?.origin_rules?.third_party_hosts ?? []).join("\n") });
   const lines = (v: string) => v.split("\n").map((x) => x.trim()).filter(Boolean);
   const toggle = (list: any[], item: any, eq = (a: any, b: any) => a === b) => list.some((x) => eq(x, item)) ? list.filter((x) => !eq(x, item)) : [...list, item];
+  // What each section looks like now, and what was last saved: Save lights up only when something changed.
+  const now = { f: JSON.stringify(f), safe: JSON.stringify([env, sm]), cov: JSON.stringify(cov), disc: JSON.stringify(disc) };
+  const saved = useRef(now);
+  const dirty = { f: saved.current.f !== now.f, safe: saved.current.safe !== now.safe, cov: saved.current.cov !== now.cov, disc: saved.current.disc !== now.disc };
+  const anyDirty = Object.values(dirty).some(Boolean);
+  useEffect(() => {
+    if (!anyDirty) return;
+    const warn = (e: BeforeUnloadEvent) => { e.preventDefault(); e.returnValue = ""; };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [anyDirty]);
   return (
     <div className="space-y-4">
-      <Card title="General & execution settings" actions={editable && <Button variant="primary" busy={busy === "s"} onClick={() => run("s", async () => {
+      <Card title="General & execution settings" actions={editable && <span className="flex items-center gap-2">{dirty.f && <Badge tone="warn">Unsaved changes</Badge>}<Button variant="primary" disabledReason={!dirty.f ? "nothing in this section has changed" : false} busy={busy === "s"} onClick={() => run("s", async () => {
         const settings: any = {};
         for (const k of ["screenshot_every_step", "trace_on_failure", "video_enabled", "retries", "workers", "step_timeout_ms", "test_timeout_ms", "navigation_timeout_ms", "max_tests_per_generation", "ai_enabled", "ai_budget_usd_per_run", "max_ai_tests_per_run", "report_title", "auto_analyze", "auto_report", "review_before_run", "allow_destructive", "retry_on"]) settings[k] = (f as any)[k] === "" ? null : (f as any)[k];
         if (!can("admin")) delete settings.allow_destructive;
         await api(`/projects/${project.id}`, { method: "PATCH", body: { name: f.name, description: f.description, retention_days: f.retention_days === "" ? null : f.retention_days, settings } });
-        reload();
-      }, "Settings saved")}>Save</Button>}>
+        saved.current.f = now.f; reload();
+      }, "Settings saved")}>Save</Button></span>}>
         <div className="grid gap-3 md:grid-cols-3">
           <Field label="Name"><Input disabled={!editable} value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} /></Field>
           <div className="md:col-span-2"><Field label="Description"><Textarea disabled={!editable} rows={2} value={f.description} onChange={(e) => setF({ ...f, description: e.target.value })} /></Field></div>
@@ -85,10 +97,10 @@ export default function ProjectSettings() {
           </div>
         </Disclosure>
       </Card>
-      <Card title="Live-site safety" actions={editable && <Button variant="primary" busy={busy === "safe"} onClick={() => run("safe", async () => {
+      <Card title="Live-site safety" actions={editable && <span className="flex items-center gap-2">{dirty.safe && <Badge tone="warn">Unsaved changes</Badge>}<Button variant="primary" disabledReason={!dirty.safe ? "nothing in this section has changed" : false} busy={busy === "safe"} onClick={() => run("safe", async () => {
         await api(`/projects/${project.id}`, { method: "PATCH", body: { settings: { environment_type: env, safe_mode: sm } } });
-        reload();
-      }, "Safety settings saved")}>Save</Button>}>
+        saved.current.safe = now.safe; reload();
+      }, "Safety settings saved")}>Save</Button></span>}>
         <p className="mb-3 text-sm text-ink-muted">On a production site, tests that log in, send security probes or create data (subscriptions,
           messages, accounts) are skipped unless you opt in, and form submissions per run are capped. Loosening these needs an admin.</p>
         <div className="grid gap-3 md:grid-cols-3">
@@ -107,10 +119,10 @@ export default function ProjectSettings() {
           </div>
         </div>
       </Card>
-      <Card title="Coverage" actions={editable && <Button variant="primary" busy={busy === "cov"} onClick={() => run("cov", async () => {
+      <Card title="Coverage" actions={editable && <span className="flex items-center gap-2">{dirty.cov && <Badge tone="warn">Unsaved changes</Badge>}<Button variant="primary" disabledReason={!dirty.cov ? "nothing in this section has changed" : false} busy={busy === "cov"} onClick={() => run("cov", async () => {
         await api(`/projects/${project.id}`, { method: "PATCH", body: { settings: { coverage: cov } } });
-        reload();
-      }, "Coverage saved")}>Save</Button>}>
+        saved.current.cov = now.cov; reload();
+      }, "Coverage saved")}>Save</Button></span>}>
         <p className="mb-3 text-sm text-ink-muted">Every test runs once per selected browser and screen size (a form is only submitted once per run).
           Whatever is not selected is listed under “Not tested” in the report.</p>
         <div className="grid gap-3 md:grid-cols-3">
@@ -126,14 +138,14 @@ export default function ProjectSettings() {
               <option value="per_template">One page per page template</option><option value="key_pages">Key pages only</option></Select></Field></div>
         </div>
       </Card>
-      <Card title="Discovery & popups" actions={editable && <Button variant="primary" busy={busy === "disc"} onClick={() => run("disc", async () => {
+      <Card title="Discovery & popups" actions={editable && <span className="flex items-center gap-2">{dirty.disc && <Badge tone="warn">Unsaved changes</Badge>}<Button variant="primary" disabledReason={!dirty.disc ? "nothing in this section has changed" : false} busy={busy === "disc"} onClick={() => run("disc", async () => {
         await api(`/projects/${project.id}`, { method: "PATCH", body: { settings: {
           samples_per_template: disc.samples_per_template, discovery_max_seconds: disc.discovery_max_seconds,
           auto_allow_asset_hosts: disc.auto_allow_asset_hosts, auto_allow_site_hosts: disc.auto_allow_site_hosts,
           overlays: { dismiss: true, cookie_choice: disc.cookie_choice, confirm_age_gate: disc.confirm_age_gate, click_selectors: lines(disc.click_selectors) },
           origin_rules: { ...(project.settings?.origin_rules ?? {}), first_party_hosts: lines(disc.first_party_hosts), third_party_hosts: lines(disc.third_party_hosts) } } } });
-        reload();
-      }, "Discovery settings saved")}>Save</Button>}>
+        saved.current.disc = now.disc; reload();
+      }, "Discovery settings saved")}>Save</Button></span>}>
         <div className="grid gap-3 md:grid-cols-3">
           <Field label="Pages sampled per page template" hint="A site with 5,000 product pages is tested on a few of them; the report says how many were found."><Input type="number" min={1} max={50} value={disc.samples_per_template} onChange={(e) => setDisc({ ...disc, samples_per_template: +e.target.value || 1 })} /></Field>
           <Field label="Discovery time limit (seconds)"><Input type="number" min={60} max={7200} value={disc.discovery_max_seconds} onChange={(e) => setDisc({ ...disc, discovery_max_seconds: +e.target.value || 900 })} /></Field>
@@ -155,14 +167,14 @@ export default function ProjectSettings() {
         <Table head={["User", "Role", ""]} empty="Everyone uses their organization role.">
           {members.data?.map((m) => (
             <tr key={m.user_id} className="border-b border-line last:border-0"><td className="px-2 py-1.5">{m.email}</td><td className="px-2 py-1.5">{m.role}</td>
-              <td className="px-2 py-1.5 text-right">{can("admin") && <Button size="sm" variant="ghost" onClick={() => run("rm" + m.user_id, () => api(`/projects/${project.id}/members/${m.user_id}`, { method: "DELETE" }).then(members.reload))}>Remove</Button>}</td></tr>
+              <td className="px-2 py-1.5 text-right">{can("admin") && <Button size="sm" variant="ghost" onClick={async () => (await ask({ title: `Remove ${m.email || "this member"} from the project?`, body: "They fall back to their organization role.", confirmLabel: "Remove from project" })) && run("rm" + m.user_id, () => api(`/projects/${project.id}/members/${m.user_id}`, { method: "DELETE" }).then(members.reload))}>Remove</Button>}</td></tr>
           ))}
         </Table>
         {can("admin") && (
           <div className="mt-3 flex flex-wrap items-end gap-2">
             <Field label="Member"><Select value={pm.user_id} onChange={(e) => setPm({ ...pm, user_id: e.target.value })}><option value="">Choose…</option>{orgMembers.data?.map((m) => <option key={m.user_id} value={m.user_id}>{m.email} ({m.role})</option>)}</Select></Field>
             <Field label="Project role"><Select value={pm.role} onChange={(e) => setPm({ ...pm, role: e.target.value })}>{["viewer", "editor", "admin"].map((r) => <option key={r}>{r}</option>)}</Select></Field>
-            <Button disabled={!pm.user_id} busy={busy === "pm"} onClick={() => run("pm", () => api(`/projects/${project.id}/members`, { body: pm }).then(members.reload), "Access updated")}>Set access</Button>
+            <Button hint="Give this person a different role in this project only" disabled={!pm.user_id} busy={busy === "pm"} onClick={() => run("pm", () => api(`/projects/${project.id}/members`, { body: pm }).then(members.reload), "Access updated")}>Set access</Button>
           </div>
         )}
       </Card>
@@ -170,7 +182,7 @@ export default function ProjectSettings() {
         <Card title="Archive">
           <p className="mb-3 text-sm text-ink-muted">Archiving hides the project and frees a project slot on your plan. Runs, reports and tests are kept;
             restore it any time from Projects → “Show archived”.</p>
-          <Button busy={busy === "arch"} onClick={() => run("arch", async () => { await api(`/projects/${project.id}`, { method: "PATCH", body: { archived: true } }); router.replace("/projects"); }, "Project archived")}>Archive project</Button>
+          <Button hint="Hide the project and free a place in your plan. Nothing is deleted" busy={busy === "arch"} onClick={async () => (await ask({ title: "Archive this project?", body: "It disappears from the list and frees a place in your plan. Nothing is deleted; restore it from Projects, Show archived.", confirmLabel: "Archive project", danger: false })) && run("arch", async () => { await api(`/projects/${project.id}`, { method: "PATCH", body: { archived: true } }); router.replace("/projects"); }, "Project archived")}>Archive project</Button>
         </Card>
       )}
       {can("admin") && (

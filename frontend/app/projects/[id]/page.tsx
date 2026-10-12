@@ -25,17 +25,25 @@ function Overview() {
     { done: data.requirements > 0, label: "Optional: upload requirements, user stories or an API spec (Mode B)", href: `${base}/requirements`, optional: true },
     { done: !!data.last_discovery && ["completed", "partial"].includes(data.last_discovery.status), label: "Discover the application", href: `${base}/discovery` },
     { done: total > 0, label: "Generate the test plan", href: `${base}/tests` },
-    { done: runnable > 0, label: "Review, edit and approve test cases", href: `${base}/tests` },
+    { done: runnable > 0, label: "Test cases approved (automatic, unless review is switched on in Settings)", href: `${base}/tests` },
     { done: !!data.last_run, label: "Start a test run", href: `${base}/runs` },
   ];
   const lr = data.last_run;
+  const ld = data.last_discovery;
+  const discoveryStopped = !!ld && ["cancelled", "failed"].includes(ld.status);
+  const next = steps.find((st) => !st.done && !(st as any).optional);
   return (
     <div className="grid gap-4 lg:grid-cols-3">
       <div className="space-y-4 lg:col-span-2">
         {hosted && <Callout tone="good" title="Your website code is hosted and ready to test">Preview it at <a className="underline" href={hosted} target="_blank" rel="noreferrer">{hosted}</a>. Next: open <Link className="underline" href={`/projects/${project.id}/discovery`}>Discovery</Link> to map it.</Callout>}
+        {next && (
+          <Callout tone="info" title="Next step" action={<Link href={next.href} className="rounded-md bg-brand px-3 py-1.5 text-sm font-medium text-white hover:bg-brand-dark">Open</Link>}>
+            {next.label}{next.href.endsWith("/discovery") && ". “Run everything” there maps the site, writes the tests, runs them and builds the report."}
+          </Callout>
+        )}
         <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
           <Stat label="Test cases" value={total} sub={`${tc.draft || 0} draft · ${runnable} approved`} />
-          <Stat label="Pages mapped" value={data.last_discovery?.pages ?? "—"} sub={data.last_discovery ? fmtDate(data.last_discovery.created_at) : "No discovery yet"} />
+          <Stat label="Pages mapped" value={ld?.pages ?? "—"} sub={!ld ? "No discovery yet" : discoveryStopped ? <span className="text-amber-700">last discovery was {ld.status === "failed" ? "not completed" : "stopped early"}</span> : fmtDate(ld.created_at)} />
           <Stat label="Last run passed" value={lr ? `${lr.passed}/${lr.total}` : "—"} sub={lr?.run_key} icon={lr ? <span aria-hidden className="text-good">✓</span> : null} />
           <Stat label="Last run failed" value={lr ? lr.failed + lr.blocked : "—"} sub={lr ? `${lr.failed} failed · ${lr.blocked} blocked` : ""} icon={lr ? <span aria-hidden className="text-critical">✕</span> : null} />
         </div>
@@ -49,15 +57,15 @@ function Overview() {
         <Card title="About this project">
           <p className="text-sm text-ink-soft">{project.description || "No description."}</p>
           <div className="mt-3 text-sm">
-            Mode: <Badge tone="info">{project.mode === "requirements_context" ? "B · Requirements + application context" : "A · Discover & test from the live application"}</Badge>
+            How it tests: <Badge tone="info">{project.mode === "requirements_context" ? "From your requirements and the live site" : "From the live site alone"}</Badge>
           </div>
           <p className="mt-3 text-xs text-ink-muted">
-            A URL alone cannot reveal every business rule. Discovery tests observable behaviour; uploading requirements, user stories or API specs
-            (Mode B) gives the AI a source of truth and is the path to higher coverage.
+            From the site alone, the platform checks what it can see: pages, links, forms, layout, accessibility. It cannot know your business rules
+            (the right price, the right wording). Upload requirements or user stories under Requirements to have those tested too.
           </p>
         </Card>
       </div>
-      <Card title="Next steps">
+      <Card title="Setup checklist">
         <ol className="space-y-2">
           {steps.map((s, i) => (
             <li key={i} className="flex items-start gap-2 text-sm">

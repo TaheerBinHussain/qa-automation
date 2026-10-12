@@ -6,7 +6,7 @@ import { api } from "@/lib/api";
 import { fmtDate, useApi } from "@/lib/hooks";
 import { useMe } from "@/components/AuthProvider";
 import { useProject } from "@/components/ProjectContext";
-import { Badge, Button, Card, Field, Input, Json, Select, Spinner, StatusBadge, Table, Textarea, useAction } from "@/components/ui";
+import { Badge, Button, Card, Field, Input, Json, Select, Spinner, StatusBadge, Table, Textarea, useAction, useConfirm } from "@/components/ui";
 
 const ACTIONS = ["goto", "click", "dblclick", "fill", "clear", "type", "select_option", "check", "uncheck", "press", "hover", "upload_file",
   "wait_for", "wait_for_url", "wait", "go_back", "go_forward", "reload", "set_viewport", "clear_cookies", "scroll_into_view", "screenshot",
@@ -28,6 +28,7 @@ export default function TestDetail() {
   const [jsonMode, setJsonMode] = useState(false);
   const [jsonText, setJsonText] = useState("");
   const { busy, run } = useAction();
+  const ask = useConfirm();
   useEffect(() => { if (t.data) setDraft(structuredClone(t.data)); }, [t.data]);
   if (!t.data || !draft) return <Spinner />;
   const tc = t.data;
@@ -57,10 +58,10 @@ export default function TestDetail() {
         {tc.is_destructive && <Badge tone="bad">destructive — disabled by default</Badge>}
         {!tc.is_enabled && <Badge>disabled</Badge>}
         <div className="ml-auto flex flex-wrap gap-2">
-          {editable && <Button variant="primary" busy={busy === "ap"} onClick={() => run("ap", () => api(`/tests/${testId}/approve`, { method: "POST" }).then(reloadAll), "Approved")}>Approve</Button>}
-          {editable && <Button busy={busy === "rj"} onClick={() => run("rj", () => api(`/tests/${testId}/reject`, { method: "POST" }).then(reloadAll))}>Reject</Button>}
+          {editable && <Button hint="Let this test case run in the next run" variant="primary" busy={busy === "ap"} onClick={() => run("ap", () => api(`/tests/${testId}/approve`, { method: "POST" }).then(reloadAll), "Approved")}>Approve</Button>}
+          {editable && <Button hint="Keep this test case out of runs" busy={busy === "rj"} onClick={() => run("rj", () => api(`/tests/${testId}/reject`, { method: "POST" }).then(reloadAll))}>Reject</Button>}
           {editable && <Button busy={busy === "en"} onClick={() => run("en", () => api(`/tests/${testId}/enable?enabled=${!tc.is_enabled}`, { method: "POST" }).then(reloadAll))}>{tc.is_enabled ? "Disable" : "Enable"}</Button>}
-          {editable && <Button variant="danger" onClick={() => confirm("Delete this test case?") && run("del", () => api(`/tests/${testId}`, { method: "DELETE" }).then(reloadAll))}>Delete</Button>}
+          {editable && <Button variant="danger" onClick={async () => (await ask({ title: "Delete this test case?", body: "Its results in earlier runs are kept.", confirmLabel: "Delete test case" })) && run("del", () => api(`/tests/${testId}`, { method: "DELETE" }).then(reloadAll))}>Delete</Button>}
         </div>
       </div>
 
@@ -72,7 +73,7 @@ export default function TestDetail() {
         </div>
       )}
 
-      <Card title="Definition" actions={editable && <><Field label=""><Input placeholder="Change reason" value={draft._reason || ""} onChange={(e) => setDraft({ ...draft, _reason: e.target.value })} /></Field><Button variant="primary" busy={busy === "save"} onClick={save}>Save new version</Button></>}>
+      <Card title="Definition" actions={editable && <><Field label=""><Input placeholder="Change reason" value={draft._reason || ""} onChange={(e) => setDraft({ ...draft, _reason: e.target.value })} /></Field><Button hint="Save your changes as a new version; earlier versions are kept" variant="primary" busy={busy === "save"} onClick={save}>Save new version</Button></>}>
         <div className="grid gap-3 md:grid-cols-2">
           <Field label="Test case title"><Input disabled={!editable} value={draft.title} onChange={(e) => setDraft({ ...draft, title: e.target.value })} /></Field>
           <Field label="Test condition" hint="What this verifies, e.g. “Verify email format validation”. Test cases with the same condition are grouped in reports."><Input disabled={!editable} value={draft.test_condition || ""} onChange={(e) => setDraft({ ...draft, test_condition: e.target.value })} /></Field>
@@ -114,7 +115,7 @@ export default function TestDetail() {
                 </div>}
               </div>
             ))}
-            {editable && <Button size="sm" onClick={() => setDraft({ ...draft, steps: [...draft.steps, { action: "assert_visible", description: "", locator: { strategy: "text", value: "" } }] })}>Add step</Button>}
+            {editable && <Button hint="Add an action or a check to the end of this test case" size="sm" onClick={() => setDraft({ ...draft, steps: [...draft.steps, { action: "assert_visible", description: "", locator: { strategy: "text", value: "" } }] })}>Add step</Button>}
             <p className="text-xs text-ink-muted">Placeholders: {"{{credential.username}}"}, {"{{credential.password}}"}, {"{{unique.email}}"}, {"{{unique.id}}"}, {"{{repeat:a:256}}"}, {"{{test_data.key}}"}.</p>
           </div>
         )}

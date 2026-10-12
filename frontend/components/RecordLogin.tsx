@@ -144,7 +144,7 @@ export function RecordLogin({ projectId, envs, onSaved, onClose }: { projectId: 
           <Field label="Start page (optional)" hint="A web address only. Leave empty to start at the target address. You type the login in the browser window, not here."><Input value={startUrl} onChange={(e) => setStartUrl(e.target.value)} placeholder="https://…/login" /></Field>
         </div>
         <ErrorBox error={error} />
-        <div className="flex justify-end gap-2"><Button variant="ghost" onClick={onClose}>Cancel</Button><Button variant="primary" busy={busy} onClick={start}>Open browser</Button></div>
+        <div className="flex justify-end gap-2"><Button variant="ghost" onClick={onClose}>Cancel</Button><Button hint="Open the site in a browser shown here so you can sign in" variant="primary" busy={busy} onClick={start}>Open browser</Button></div>
       </div>
     );
   }
@@ -175,7 +175,7 @@ export function RecordLogin({ projectId, envs, onSaved, onClose }: { projectId: 
         <Field label="Type or paste text, then Send: it goes into the field you last clicked in the picture">
           <Input value={pasteBox} onChange={(e) => setPasteBox(e.target.value)} placeholder="e.g. a user name or password" autoComplete="off" />
         </Field>
-        <Button type="submit" size="sm" disabled={!pasteBox}>Send</Button>
+        <Button hint="Type this text into the field you last clicked in the picture" type="submit" size="sm" disabled={!pasteBox}>Send</Button>
       </form>
       <Callout tone="info">Click a field in the picture, then type. When you see a page that only signed-in users see, save. Your typing goes straight to
         the browser on the server; passwords are stored encrypted and never shown again.</Callout>

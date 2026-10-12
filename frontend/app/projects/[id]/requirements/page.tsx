@@ -4,7 +4,7 @@ import { api } from "@/lib/api";
 import { fmtDate, useApi } from "@/lib/hooks";
 import { useMe } from "@/components/AuthProvider";
 import { useProject } from "@/components/ProjectContext";
-import { Badge, Button, Callout, Card, ErrorBox, Field, Input, Json, Modal, Select, Spinner, StatusBadge, Table, Textarea, useAction } from "@/components/ui";
+import { Badge, Button, Callout, Card, ErrorBox, Field, Input, Json, Modal, Select, Spinner, StatusBadge, Table, Textarea, useAction, useConfirm } from "@/components/ui";
 
 const KINDS: Record<string, [string, string]> = {
   prd: ["PRD / requirements document", ".pdf, .docx, .md, .txt, .html, .json"],
@@ -26,6 +26,7 @@ export default function Requirements() {
   const [text, setText] = useState({ open: false, title: "", text: "" });
   const [view, setView] = useState<any>(null);
   const { busy, run } = useAction();
+  const ask = useConfirm();
   return (
     <div className="space-y-4">
       <Card title="Add requirements & application context">
@@ -47,7 +48,7 @@ export default function Requirements() {
             <Field label="Type" hint={KINDS[kind][1]}><Select value={kind} onChange={(e) => setKind(e.target.value)}>{Object.entries(KINDS).map(([k, v]) => <option key={k} value={k}>{v[0]}</option>)}</Select></Field>
             <Field label="Title (optional)"><Input value={title} onChange={(e) => setTitle(e.target.value)} /></Field>
             <Field label="File"><Input type="file" onChange={(e) => setFile(e.target.files?.[0] || null)} /></Field>
-            <div className="flex items-end gap-2"><Button variant="primary" busy={busy === "up"} type="submit">Upload</Button><Button type="button" onClick={() => setText({ ...text, open: true })}>Paste text</Button></div>
+            <div className="flex items-end gap-2"><Button hint="Upload the chosen file" variant="primary" busy={busy === "up"} type="submit">Upload</Button><Button hint="Type or paste requirements instead of uploading a file" type="button" onClick={() => setText({ ...text, open: true })}>Paste text</Button></div>
             <div className="md:col-span-4"><ErrorBox error={error} /></div>
           </form>
         ) : <p className="text-sm text-ink-muted">Viewer access: read only.</p>}
@@ -64,9 +65,9 @@ export default function Requirements() {
                 <td className="px-2 py-2">{r.is_active ? <Badge tone="good">✓ used</Badge> : <Badge>ignored</Badge>}</td>
                 <td className="px-2 py-2 text-xs">{fmtDate(r.created_at)}</td>
                 <td className="whitespace-nowrap px-2 py-2 text-right">
-                  <Button size="sm" variant="ghost" onClick={() => setView(r)}>View</Button>
+                  <Button hint="Open the details" size="sm" variant="ghost" onClick={() => setView(r)}>View</Button>
                   {can("editor") && <Button size="sm" variant="ghost" onClick={() => run("t" + r.id, () => api(`/requirements/${r.id}?is_active=${!r.is_active}`, { method: "PATCH" }).then(reload))}>{r.is_active ? "Disable" : "Enable"}</Button>}
-                  {can("editor") && <Button size="sm" variant="ghost" onClick={() => confirm("Delete this document?") && run("d" + r.id, () => api(`/requirements/${r.id}`, { method: "DELETE" }).then(reload))}>Delete</Button>}
+                  {can("editor") && <Button size="sm" variant="ghost" onClick={async () => (await ask({ title: "Delete this document?", body: "Tests already generated from it are kept.", confirmLabel: "Delete document" })) && run("d" + r.id, () => api(`/requirements/${r.id}`, { method: "DELETE" }).then(reload))}>Delete</Button>}
                 </td>
               </tr>
             ))}
