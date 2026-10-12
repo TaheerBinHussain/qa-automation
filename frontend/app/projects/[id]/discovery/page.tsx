@@ -67,7 +67,7 @@ function DiscoveryDetail({ dr }: { dr: any }) {
       {map.data?.blocked_hosts?.length > 0 && <BlockedHosts dr={dr} hosts={map.data.blocked_hosts} />}
       {map.data && (
         <div className="grid gap-4 lg:grid-cols-3">
-          <Card title="User journeys found" className="lg:order-2 lg:col-span-1">
+          <Card title="User journeys found" className="min-w-0 lg:order-2 lg:col-span-1">
             <ul className="space-y-2 text-sm">
               {map.data.journeys.map((j: any) => (
                 <li key={j.journey_key}><span className="font-medium">{j.name}</span> <Badge tone={j.source === "ai" ? "ai" : "neutral"}>{j.source === "ai" ? "AI-inferred" : "observed"}</Badge>{j.inferred && <Badge tone="warn">inferred</Badge>}
@@ -77,7 +77,7 @@ function DiscoveryDetail({ dr }: { dr: any }) {
             {map.data.ai_insights?.application_summary && <div className="mt-3 rounded border border-violet-200 bg-violet-50 p-2 text-sm"><Badge tone="ai">AI summary</Badge> {map.data.ai_insights.application_summary}</div>}
             {map.data.api_endpoints?.length > 0 && <Disclosure className="mt-4" title="Requests the site made" count={map.data.api_endpoints.length} hint="technical detail"><ul className="mono space-y-0.5 break-all text-xs">{map.data.api_endpoints.map((e: any) => <li key={e.method + e.path}>{e.method} {e.path} → {e.statuses.join(",")}</li>)}</ul></Disclosure>}
           </Card>
-          <Card title={`Pages mapped (${pages.data?.length ?? 0})`} className="lg:order-1 lg:col-span-2" actions={<Button hint="The complete map of the site as data, for developers" size="sm" variant="ghost" onClick={() => setRaw(true)}>Technical data</Button>}>
+          <Card title={`Pages mapped (${pages.data?.length ?? 0})`} className="min-w-0 lg:order-1 lg:col-span-2" actions={<Button hint="The complete map of the site as data, for developers" size="sm" variant="ghost" onClick={() => setRaw(true)}>Technical data</Button>}>
             <Table head={["Page", "Route", "Title", "Kinds", "Auth", "Forms", "Errors", ""]}>
               {pages.data?.map((p) => (
                 <tr key={p.id} className="border-b border-line last:border-0">
