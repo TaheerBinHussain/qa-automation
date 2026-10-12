@@ -2,7 +2,10 @@
 @tailwind components;
 @tailwind utilities;
 
-html, body { background: #f7f8fa; color: #1c2230; }
-body { font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
-.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-:focus-visible { outline: 2px solid #2f55d4; outline-offset: 2px; }
+html, body { background: #f4f6f8; color: #17212b; }
+body { font-family: var(--font-sans), ui-sans-serif, system-ui, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 15px; -webkit-font-smoothing: antialiased; }
+.mono { font-family: var(--font-mono), ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.93em; }
+h1, h2, h3 { letter-spacing: -0.01em; }
+:focus-visible { outline: 2px solid #0b5c75; outline-offset: 2px; }
+::selection { background: #cfe5ec; }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; animation-duration: 0.01ms !important; } }

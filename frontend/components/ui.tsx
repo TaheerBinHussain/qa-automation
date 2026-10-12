@@ -65,7 +65,7 @@ export function Card({ title, actions, children, className }: { title?: React.Re
     <section className={cx("rounded-lg border border-line bg-white", className)}>
       {(title || actions) && (
         <header className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-3">
-          <h2 className="text-sm font-semibold">{title}</h2>
+          <h2 className="text-[15px] font-semibold">{title}</h2>
           <div className="flex flex-wrap gap-2">{actions}</div>
         </header>
       )}
@@ -110,7 +110,7 @@ const TONES: Record<string, string> = {
   good: "bg-green-50 text-green-800 border-green-200",
   bad: "bg-red-50 text-red-800 border-red-200",
   warn: "bg-amber-50 text-amber-900 border-amber-200",
-  info: "bg-brand-soft text-brand-dark border-blue-200",
+  info: "bg-brand-soft text-brand-dark border-brand/20",
   ai: "bg-violet-50 text-violet-800 border-violet-200",
   neutral: "bg-surface text-ink-soft border-line",
 };
@@ -132,7 +132,7 @@ export function StatusBadge({ status }: { status: string }) {
   return <Badge tone={tone}><span aria-hidden>{icon}</span>{status}</Badge>;
 }
 
-const SEV: Record<string, string> = { Critical: "bg-critical text-white border-critical", High: "bg-serious text-ink border-serious", Medium: "bg-amber-100 text-ink border-amber-300", Low: "bg-surface text-ink-soft border-line" };
+const SEV: Record<string, string> = { Critical: "bg-critical text-white border-critical", High: "bg-serious text-white border-serious", Medium: "bg-amber-100 text-ink border-amber-300", Low: "bg-surface text-ink-soft border-line" };
 export function SeverityBadge({ severity }: { severity: string }) {
   if (!severity) return null;
   return <span className={cx("rounded border px-1.5 py-0.5 text-[11px] font-semibold", SEV[severity])}>{severity}</span>;
@@ -192,8 +192,8 @@ export function Json({ value, maxHeight = 360 }: { value: unknown; maxHeight?: n
 export function Stat({ label, value, sub, icon }: { label: string; value: React.ReactNode; sub?: React.ReactNode; icon?: React.ReactNode }) {
   return (
     <div className="rounded-lg border border-line bg-white px-4 py-3">
-      <div className="flex items-center gap-1 text-xs uppercase tracking-wide text-ink-muted">{icon}{label}</div>
-      <div className="mt-1 text-2xl font-semibold tabular-nums">{value}</div>
+      <div className="flex items-center gap-1.5 text-[13px] text-ink-muted">{icon}{label}</div>
+      <div className="mt-1 text-[26px] font-semibold leading-tight tabular-nums tracking-tight">{value}</div>
       {sub && <div className="text-xs text-ink-muted">{sub}</div>}
     </div>
   );
@@ -205,7 +205,7 @@ export function Table({ head, children, empty }: { head: React.ReactNode[]; chil
     <div className="overflow-x-auto">
       <table className="w-full text-sm">
         <thead>
-          <tr className="border-b border-line text-left text-xs uppercase tracking-wide text-ink-muted">
+          <tr className="border-b border-line text-left text-[13px] text-ink-muted">
             {head.map((h, i) => <th key={i} className="whitespace-nowrap px-2 py-2 font-medium">{h}</th>)}
           </tr>
         </thead>
@@ -283,7 +283,7 @@ export function PageIntro({ title, children, actions }: { title: string; childre
 
 /** Callout used for guidance, warnings and next steps. */
 export function Callout({ tone = "info", title, children, action }: { tone?: "info" | "warn" | "good" | "bad"; title?: string; children: React.ReactNode; action?: React.ReactNode }) {
-  const styles = { info: "border-blue-200 bg-brand-soft text-brand-dark", warn: "border-amber-200 bg-amber-50 text-amber-900",
+  const styles = { info: "border-brand/20 bg-brand-soft text-brand-dark", warn: "border-amber-200 bg-amber-50 text-amber-900",
                    good: "border-green-200 bg-green-50 text-green-900", bad: "border-red-200 bg-red-50 text-red-900" }[tone];
   const icon = { info: "ℹ", warn: "!", good: "✓", bad: "✕" }[tone];
   return (

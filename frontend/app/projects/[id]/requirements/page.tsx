@@ -4,7 +4,7 @@ import { api } from "@/lib/api";
 import { fmtDate, useApi } from "@/lib/hooks";
 import { useMe } from "@/components/AuthProvider";
 import { useProject } from "@/components/ProjectContext";
-import { Badge, Button, Callout, Card, ErrorBox, Field, Input, Json, Modal, Select, Spinner, StatusBadge, Table, Textarea, useAction, useConfirm } from "@/components/ui";
+import { Badge, Button, Callout, Card, ErrorBox, Field, Input, Json, Modal, PageIntro, Select, Spinner, StatusBadge, Table, Textarea, useAction, useConfirm } from "@/components/ui";
 
 const KINDS: Record<string, [string, string]> = {
   prd: ["PRD / requirements document", ".pdf, .docx, .md, .txt, .html, .json"],
@@ -15,47 +15,66 @@ const KINDS: Record<string, [string, string]> = {
   other: ["Other context", "any text document"],
 };
 
+const RULE_KINDS = ["user_stories", "prd", "openapi", "code_zip", "other"];
+const TEMPLATE_CSV = "Test Condition,Test Case,Input,Expected Result\nVerify login with valid credentials,Valid login,\"Email: ali@gmail.com, Password: 123456\",User successfully logs in\nVerify login with invalid credentials,Wrong password,Correct email + wrong password,Show \"Invalid password\"\nVerify required-field validation,Empty email,\"Email empty, password entered\",Show \"Email required\"\nVerify email format validation,Invalid email,ali@,Show \"Invalid email format\"\n";
+
+/** One upload form: a file, an optional title and, for requirements, what kind of document it is. */
+function UploadForm({ kinds, accept, onDone, extra }: { kinds: string[]; accept?: string; onDone: () => void; extra?: React.ReactNode }) {
+  const { project } = useProject();
+  const [kind, setKind] = useState(kinds[0]);
+  const [title, setTitle] = useState("");
+  const [file, setFile] = useState<File | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [inputKey, setInputKey] = useState(0);
+  const { busy, run } = useAction();
+  return (
+    <form className="space-y-3" onSubmit={async (e) => {
+      e.preventDefault(); setError(null);
+      if (!file) return setError("Choose a file first");
+      const fd = new FormData(); fd.append("kind", kind); fd.append("title", title); fd.append("file", file);
+      await run("up", async () => { await api(`/projects/${project.id}/requirements`, { form: fd }); setFile(null); setTitle(""); setInputKey((k) => k + 1); onDone(); }, "Uploaded");
+    }}>
+      {kinds.length > 1 && <Field label="What is it?" hint={KINDS[kind][1]}><Select value={kind} onChange={(e) => setKind(e.target.value)}>{kinds.map((k) => <option key={k} value={k}>{KINDS[k][0]}</option>)}</Select></Field>}
+      <Field label="File" hint={kinds.length === 1 ? KINDS[kind][1] : undefined}><Input key={inputKey} type="file" accept={accept} onChange={(e) => setFile(e.target.files?.[0] || null)} /></Field>
+      <Field label="Title (optional)"><Input value={title} placeholder="Defaults to the file name" onChange={(e) => setTitle(e.target.value)} /></Field>
+      <ErrorBox error={error} />
+      <div className="flex flex-wrap items-center gap-2">
+        <Button variant="primary" busy={busy === "up"} type="submit" disabledReason={!file ? "choose a file first" : false}>Upload</Button>
+        {extra}
+      </div>
+    </form>
+  );
+}
+
 export default function Requirements() {
   const { project } = useProject();
   const { can } = useMe();
   const { data, reload } = useApi<any[]>(`/projects/${project.id}/requirements`);
-  const [kind, setKind] = useState("user_stories");
-  const [title, setTitle] = useState("");
-  const [file, setFile] = useState<File | null>(null);
-  const [error, setError] = useState<string | null>(null);
   const [text, setText] = useState({ open: false, title: "", text: "" });
   const [view, setView] = useState<any>(null);
   const { busy, run } = useAction();
   const ask = useConfirm();
+  const template = () => { const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([TEMPLATE_CSV], { type: "text/csv" })); a.download = "test-cases-template.csv"; a.click(); };
   return (
     <div className="space-y-4">
-      <Card title="Add requirements & application context">
-        <div className="mb-3 grid gap-2 text-sm md:grid-cols-2">
-          <Callout title="Requirements, PRDs, user stories">Describe what the application <b>should</b> do. The AI uses them to design test conditions and test cases, and flags any conflict with what it observed on the site.</Callout>
-          <Callout title="Test cases you already have">Upload your table (e.g. <i>Valid login | Email: ali@gmail.com, Password: 123456 | User successfully logs in</i>) as <b>Existing test cases</b>. Each row is imported and the AI turns it into executable browser steps.
-            <button type="button" className="ml-1 underline" onClick={() => {
-              const csv = "Test Condition,Test Case,Input,Expected Result\nVerify login with valid credentials,Valid login,\"Email: ali@gmail.com, Password: 123456\",User successfully logs in\nVerify login with invalid credentials,Wrong password,Correct email + wrong password,Show \"Invalid password\"\nVerify required-field validation,Empty email,\"Email empty, password entered\",Show \"Email required\"\nVerify email format validation,Invalid email,ali@,Show \"Invalid email format\"\n";
-              const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" })); a.download = "test-cases-template.csv"; a.click();
-            }}>Download CSV template</button></Callout>
+      <PageIntro title="Requirements">Optional. Without these the platform tests what it can see on the site. With them it also tests what the site is supposed to do.</PageIntro>
+      {can("editor") ? (
+        <div className="grid gap-4 lg:grid-cols-2">
+          <Card title="Requirements and rules">
+            <p className="mb-3 text-sm text-ink-muted">Documents that say what the site <b>should</b> do: requirements, user stories, an API specification. The platform designs tests from them and reports where the site behaves differently.</p>
+            <UploadForm kinds={RULE_KINDS} onDone={reload}
+              extra={<Button hint="Type or paste requirements instead of uploading a file" type="button" onClick={() => setText({ ...text, open: true })}>Paste text instead</Button>} />
+          </Card>
+          <Card title="Existing test cases">
+            <p className="mb-3 text-sm text-ink-muted">A table of test cases you already have, one per row: test condition, test case, input, expected result. Each row is imported and turned into steps the platform can run.</p>
+            <UploadForm kinds={["manual_tests"]} accept=".csv,.json" onDone={reload}
+              extra={<Button hint="A CSV file with the right columns and three example rows" type="button" onClick={template}>Download CSV template</Button>} />
+          </Card>
         </div>
-        {can("editor") ? (
-          <form className="grid gap-3 md:grid-cols-4" onSubmit={async (e) => {
-            e.preventDefault(); setError(null);
-            if (!file) return setError("Choose a file");
-            const fd = new FormData(); fd.append("kind", kind); fd.append("title", title); fd.append("file", file);
-            await run("up", async () => { await api(`/projects/${project.id}/requirements`, { form: fd }); setFile(null); setTitle(""); reload(); }, "Uploaded");
-          }}>
-            <Field label="Type" hint={KINDS[kind][1]}><Select value={kind} onChange={(e) => setKind(e.target.value)}>{Object.entries(KINDS).map(([k, v]) => <option key={k} value={k}>{v[0]}</option>)}</Select></Field>
-            <Field label="Title (optional)"><Input value={title} onChange={(e) => setTitle(e.target.value)} /></Field>
-            <Field label="File"><Input type="file" onChange={(e) => setFile(e.target.files?.[0] || null)} /></Field>
-            <div className="flex items-end gap-2"><Button hint="Upload the chosen file" variant="primary" busy={busy === "up"} type="submit">Upload</Button><Button hint="Type or paste requirements instead of uploading a file" type="button" onClick={() => setText({ ...text, open: true })}>Paste text</Button></div>
-            <div className="md:col-span-4"><ErrorBox error={error} /></div>
-          </form>
-        ) : <p className="text-sm text-ink-muted">Viewer access: read only.</p>}
-      </Card>
-      <Card title="Documents">
+      ) : <Callout>You have read-only access: you can see the documents, but not add any.</Callout>}
+      <Card title={`Uploaded documents (${data?.length ?? 0})`}>
         {!data ? <Spinner /> : (
-          <Table head={["Title", "Type", "Status", "Extracted", "Active", "Added", ""]} empty="No requirements yet.">
+          <Table head={["Title", "Type", "Status", "Extracted", "Active", "Added", ""]} empty="Nothing uploaded yet.">
             {data.map((r) => (
               <tr key={r.id} className="border-b border-line last:border-0">
                 <td className="px-2 py-2 font-medium">{r.title}<div className="text-xs text-ink-muted">{r.filename} · {(r.size_bytes / 1024).toFixed(1)} KB</div></td>

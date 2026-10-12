@@ -122,8 +122,8 @@ function RunDetail() {
       {(compareBase || run.parent_run_id) && <Comparison runId={runId} base={compareBase || run.parent_run_id} />}
 
       <Card title={<span>Test results by test condition <Help text="A test condition is what we verify (e.g. 'Verify email format validation'). Each is covered by test cases, and each test case performs several checks." /></span>} actions={<>
-        <Select value={groupBy} onChange={(e) => setGroupBy(e.target.value as any)} aria-label="Grouping"><option value="condition">Group by test condition</option><option value="none">No grouping</option></Select>
-        <Select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} aria-label="Filter by result"><option value="">All results</option>{["PASSED", "FAILED", "BLOCKED", "SKIPPED", "ENVIRONMENT"].map((s) => <option key={s}>{s}</option>)}</Select></>}>
+        <Select className="!w-auto" value={groupBy} onChange={(e) => setGroupBy(e.target.value as any)} aria-label="Grouping"><option value="condition">Group by test condition</option><option value="none">No grouping</option></Select>
+        <Select className="!w-auto" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} aria-label="Filter by result"><option value="">All results</option>{["PASSED", "FAILED", "BLOCKED", "SKIPPED", "ENVIRONMENT"].map((s) => <option key={s}>{s}</option>)}</Select></>}>
         {!results.data ? <Spinner /> : rows.length === 0 ? <p className="py-6 text-center text-sm text-ink-muted">{active ? "Waiting for first results…" : "No results match the filter."}</p> : (
           <div className="space-y-2">
             {groups.length > 1 && (
@@ -146,7 +146,7 @@ function RunDetail() {
                     <span className="text-sm font-semibold">{cond}</span>
                     <span className="ml-auto text-xs text-ink-muted">{rs.length} test case{rs.length === 1 ? "" : "s"}{failedN > 0 && <span className="text-critical"> · {failedN} failed</span>} · {ck[0]}/{ck[1]} checks passed</span>
                   </button>
-                  {isOpen && <div className="border-t border-line px-1"><Table head={["Test case", "Result", "Checks", "Severity", "What failed", "Duration", "AI", ""]}>
+                  {isOpen && <div className="border-t border-line px-1"><Table head={["Test case", "Result", "Checks", "Severity", "What failed", "Duration", "Cause", ""]}>
                     {rs.map((r) => {
                       const a = byResult.get(r.id);
                       return (
@@ -225,10 +225,10 @@ function InsightsPanel({ data }: { data: any }) {
     <Card title={<span>Release readiness <Help text={qs.basis || "Priority-weighted pass rate minus a severity penalty."} /></span>}>
       <div className="flex flex-wrap items-center gap-5">
         <div className={cx("grid h-24 w-24 place-items-center rounded-full text-white", qs.score == null ? "bg-ink-muted" : ring)}>
-          <div className="text-center"><div className="text-3xl font-bold leading-none">{qs.score ?? "–"}</div><div className="text-[10px] font-semibold">GRADE {qs.grade}</div></div>
+          <div className="text-center"><div className="text-3xl font-bold leading-none">{qs.score ?? "–"}</div><div className="text-[11px] font-medium">Grade {qs.grade}</div></div>
         </div>
         <div className="min-w-[240px] flex-1">
-          <div className="text-xs uppercase tracking-wide text-ink-muted">Release verdict</div>
+          <div className="text-[13px] text-ink-muted">Release verdict</div>
           <div className={cx("text-xl font-bold", tone)}>{v.level === "ready" ? "✓" : v.level === "caution" ? "!" : "✕"} {v.label}</div>
           <div className="text-sm text-ink-soft">{v.reason}</div>
         </div>
@@ -376,7 +376,7 @@ function ResultModal({ resultId, onClose, onRerun }: { resultId: string; onClose
           </Callout>
         )}
         <section className="rounded-md border border-green-200">
-          <div className="border-b border-green-200 bg-green-50 px-3 py-1.5 text-xs font-semibold uppercase tracking-wide text-green-800">Observed facts</div>
+          <div className="border-b border-green-200 bg-green-50 px-3 py-1.5 text-xs font-semibold text-green-800">Observed facts</div>
           <div className="grid gap-2 p-3 text-sm md:grid-cols-2">
             <div><div className="text-xs text-ink-muted">Expected</div>{o.expected}</div>
             <div><div className="text-xs text-ink-muted">Actual</div>{o.actual || "—"}</div>
@@ -439,7 +439,7 @@ function ResultModal({ resultId, onClose, onRerun }: { resultId: string; onClose
         )}
 
         <section className="rounded-md border border-violet-200">
-          <div className="border-b border-violet-200 bg-violet-50 px-3 py-1.5 text-xs font-semibold uppercase tracking-wide text-violet-800">AI hypothesis — inferred, verify before acting</div>
+          <div className="border-b border-violet-200 bg-violet-50 px-3 py-1.5 text-xs font-semibold text-violet-800">AI hypothesis — inferred, verify before acting</div>
           <div className="p-3 text-sm">
             {data.ai_analysis.length === 0 ? <p className="text-ink-muted">{failing ? "Not analyzed yet." : "Analysis is performed for failed and blocked tests."}</p> : data.ai_analysis.slice(0, 1).map((a: any) => (
               <div key={a.id} className="space-y-2">

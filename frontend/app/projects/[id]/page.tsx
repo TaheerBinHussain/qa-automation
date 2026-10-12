@@ -14,21 +14,25 @@ function Overview() {
   const { project } = useProject();
   const hosted = useSearchParams().get("hosted");
   const { data } = useApi<any>(`/projects/${project.id}/overview`, { interval: 8000 });
+  const last = data?.last_run;
+  const outcomes = useApi<any[]>(last && !["queued", "running"].includes(last.status) ? `/runs/${last.id}/outcomes` : null);
   if (!data) return <Spinner />;
   const tc = data.test_cases || {};
   const total = Object.values(tc).reduce((a: number, b: any) => a + b, 0) as number;
   const runnable = ["approved", "passed", "failed", "blocked", "skipped", "executing"].reduce((a, k) => a + (tc[k] || 0), 0);
   const base = `/projects/${project.id}`;
   const steps = [
-    { done: data.targets > 0, label: "Add the application URL (or upload website code) and testing scope", href: `${base}/setup` },
-    { done: data.authorized, label: "Confirm you are authorized to test the application", href: `${base}/setup` },
-    { done: data.requirements > 0, label: "Optional: upload requirements, user stories or an API spec (Mode B)", href: `${base}/requirements`, optional: true },
-    { done: !!data.last_discovery && ["completed", "partial"].includes(data.last_discovery.status), label: "Discover the application", href: `${base}/discovery` },
-    { done: total > 0, label: "Generate the test plan", href: `${base}/tests` },
+    { done: data.targets > 0, label: "Add the website address and what may be tested", href: `${base}/setup` },
+    { done: data.authorized, label: "Confirm you are authorised to test the site", href: `${base}/setup` },
+    { done: data.requirements > 0, label: "Optional: upload requirements or user stories, so business rules are tested too", href: `${base}/requirements`, optional: true },
+    { done: !!data.last_discovery && ["completed", "partial"].includes(data.last_discovery.status), label: "Map the site (Discovery)", href: `${base}/discovery` },
+    { done: total > 0, label: "Write the test cases", href: `${base}/tests` },
     { done: runnable > 0, label: "Test cases approved (automatic, unless review is switched on in Settings)", href: `${base}/tests` },
-    { done: !!data.last_run, label: "Start a test run", href: `${base}/runs` },
+    { done: !!data.last_run, label: "Run the tests", href: `${base}/runs` },
   ];
   const lr = data.last_run;
+  // The same groups as the report and the run page: a failure is a confirmed defect only when a second check reproduced it.
+  const bk: Record<string, number> | null = outcomes.data?.length ? outcomes.data.reduce((a: Record<string, number>, o: any) => { a[o.bucket] = (a[o.bucket] || 0) + 1; return a; }, {}) : null;
   const ld = data.last_discovery;
   const discoveryStopped = !!ld && ["cancelled", "failed"].includes(ld.status);
   const next = steps.find((st) => !st.done && !(st as any).optional);
@@ -44,8 +48,13 @@ function Overview() {
         <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
           <Stat label="Test cases" value={total} sub={`${tc.draft || 0} draft · ${runnable} approved`} />
           <Stat label="Pages mapped" value={ld?.pages ?? "—"} sub={!ld ? "No discovery yet" : discoveryStopped ? <span className="text-amber-700">last discovery was {ld.status === "failed" ? "not completed" : "stopped early"}</span> : fmtDate(ld.created_at)} />
-          <Stat label="Last run passed" value={lr ? `${lr.passed}/${lr.total}` : "—"} sub={lr?.run_key} icon={lr ? <span aria-hidden className="text-good">✓</span> : null} />
-          <Stat label="Last run failed" value={lr ? lr.failed + lr.blocked : "—"} sub={lr ? `${lr.failed} failed · ${lr.blocked} blocked` : ""} icon={lr ? <span aria-hidden className="text-critical">✕</span> : null} />
+          {bk ? <>
+            <Stat label="Passed" value={`${bk.passed || 0}/${lr.total}`} sub={`last run · ${lr.run_key}`} icon={<span aria-hidden className="text-good">✓</span>} />
+            <Stat label="Confirmed defects" value={bk.application_defect || 0} sub={(bk.possible_issue || 0) ? `${bk.possible_issue} possible issue${bk.possible_issue === 1 ? "" : "s"}, not verified` : "reproduced by a second check"} icon={<span aria-hidden className="text-critical">✕</span>} />
+          </> : <>
+            <Stat label="Last run" value={lr ? `${lr.completed ?? lr.total}/${lr.total}` : "—"} sub={lr ? `${lr.run_key} · ${lr.status}` : "No run yet"} />
+            <Stat label="Confirmed defects" value="—" sub={lr ? "shown when the run has finished" : ""} />
+          </>}
         </div>
         {lr && (
           <Card title="Latest run" actions={<Link className="text-sm text-brand" href={`${base}/runs/${lr.id}`}>Open →</Link>}>
